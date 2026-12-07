@@ -116,6 +116,18 @@ networks:
         );
     }
 
+    #[test]
+    fn yaml_preserves_legacy_tagged_timeouts_and_plain_passwords() {
+        for timeout in ["0x11", "!!int 0X11", "!int '17'", "!!int '17'"] {
+            let yaml = format!(
+                "unifi: {{host: https://controller.invalid, username: fixture, password: 0XFF, timeout_secs: {timeout}}}"
+            );
+            let config = parse_yaml(&yaml).unwrap_or_else(|error| panic!("{timeout}: {error}"));
+            assert_eq!(config.unifi.password, "0XFF");
+            assert_eq!(config.unifi.timeout_secs, 17, "{timeout}");
+        }
+    }
+
     /// Reject duplicate keys and malformed YAML before schema validation.
     #[test]
     fn yaml_config_rejects_duplicate_keys_and_malformed_input() {
