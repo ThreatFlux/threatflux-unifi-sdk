@@ -24,9 +24,8 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<UnifiDeclarativeConfig> {
 
 /// Parse YAML config.
 pub fn parse_yaml(contents: &str) -> Result<UnifiDeclarativeConfig> {
-    let options = serde_saphyr::options! { lowercase_radix_prefixes_only: true };
-    let value: JsonValue = serde_saphyr::from_str_with_options(contents, options)
-        .map_err(|e| UnifiError::ConfigError(e.to_string()))?;
+    let value: JsonValue =
+        serde_saphyr::from_str(contents).map_err(|e| UnifiError::ConfigError(e.to_string()))?;
     parse_json_value(value)
 }
 
@@ -118,13 +117,15 @@ networks:
     }
 
     #[test]
-    fn yaml_keeps_uppercase_radix_strings_and_lowercase_radix_numbers() {
-        let config = parse_yaml(
-            "unifi: {host: https://controller.invalid, username: fixture-user, password: 0XFF, timeout_secs: 0x11}",
-        )
-        .expect("valid YAML config");
-        assert_eq!(config.unifi.password, "0XFF");
-        assert_eq!(config.unifi.timeout_secs, 17);
+    fn yaml_preserves_legacy_tagged_timeouts_and_plain_passwords() {
+        for timeout in ["0x11", "!!int 0X11", "!int '17'", "!!int '17'"] {
+            let yaml = format!(
+                "unifi: {{host: https://controller.invalid, username: fixture, password: 0XFF, timeout_secs: {timeout}}}"
+            );
+            let config = parse_yaml(&yaml).unwrap_or_else(|error| panic!("{timeout}: {error}"));
+            assert_eq!(config.unifi.password, "0XFF");
+            assert_eq!(config.unifi.timeout_secs, 17, "{timeout}");
+        }
     }
 
     /// Reject duplicate keys and malformed YAML before schema validation.
