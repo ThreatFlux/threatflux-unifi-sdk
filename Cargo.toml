@@ -34,8 +34,8 @@ clap = { version = "4.6.9", features = ["derive", "env"] }
 futures = "0.3.34"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-serde-saphyr = "2.2.0"
+serde_json = "1.0.157"
+serde-saphyr = "3.0.0"
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["large-dates"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "process", "signal"] }

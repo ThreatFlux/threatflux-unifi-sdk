@@ -30,7 +30,7 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
   RUSTUP_MAX_RETRIES: 10
-  RUST_STABLE_VERSION: 1.100.0
+  RUST_STABLE_VERSION: 1.100.1
   RUST_MSRV_VERSION: 1.96.0
 
 jobs:
@@ -95,7 +95,7 @@ jobs:
         include:
           - os: linux
             runner: ubuntu-latest
-            rust: 1.100.0
+            rust: 1.100.1
           - os: linux
             runner: ubuntu-latest
             rust: beta
@@ -104,10 +104,10 @@ jobs:
             rust: nightly
           - os: macos
             runner: macos-latest
-            rust: 1.100.0
+            rust: 1.100.1
           - os: windows
             runner: windows-latest
-            rust: 1.100.0
+            rust: 1.100.1
     continue-on-error: ${{ matrix.rust == 'nightly' }}
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
