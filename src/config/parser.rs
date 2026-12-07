@@ -24,8 +24,9 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<UnifiDeclarativeConfig> {
 
 /// Parse YAML config.
 pub fn parse_yaml(contents: &str) -> Result<UnifiDeclarativeConfig> {
-    let value: JsonValue =
-        serde_saphyr::from_str(contents).map_err(|e| UnifiError::ConfigError(e.to_string()))?;
+    let options = serde_saphyr::options! { lowercase_radix_prefixes_only: true };
+    let value: JsonValue = serde_saphyr::from_str_with_options(contents, options)
+        .map_err(|e| UnifiError::ConfigError(e.to_string()))?;
     parse_json_value(value)
 }
 
@@ -114,6 +115,16 @@ networks:
             serde_json::to_value(config).expect("JSON config"),
             serde_json::to_value(restored).expect("JSON roundtrip")
         );
+    }
+
+    #[test]
+    fn yaml_keeps_uppercase_radix_strings_and_lowercase_radix_numbers() {
+        let config = parse_yaml(
+            "unifi: {host: https://controller.invalid, username: fixture-user, password: 0XFF, timeout_secs: 0x11}",
+        )
+        .expect("valid YAML config");
+        assert_eq!(config.unifi.password, "0XFF");
+        assert_eq!(config.unifi.timeout_secs, 17);
     }
 
     /// Reject duplicate keys and malformed YAML before schema validation.
