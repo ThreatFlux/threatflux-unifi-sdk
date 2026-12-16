@@ -23,9 +23,16 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<UnifiDeclarativeConfig> {
 }
 
 /// Parse YAML config.
+///
+/// The YAML is deserialized straight into the typed config, so each field's
+/// type decides how a scalar is read. Going through an untyped value first
+/// would let serde-saphyr infer types on its own, turning a plain
+/// `password: 0XFF` into the integer 255. `${NAME}` placeholders in string
+/// values are substituted afterwards.
 pub fn parse_yaml(contents: &str) -> Result<UnifiDeclarativeConfig> {
-    let value: JsonValue =
+    let config: UnifiDeclarativeConfig =
         serde_saphyr::from_str(contents).map_err(|e| UnifiError::ConfigError(e.to_string()))?;
+    let value = serde_json::to_value(config).map_err(|e| UnifiError::ConfigError(e.to_string()))?;
     parse_json_value(value)
 }
 
@@ -126,6 +133,20 @@ networks:
             assert_eq!(config.unifi.password, "0XFF");
             assert_eq!(config.unifi.timeout_secs, 17, "{timeout}");
         }
+    }
+
+    /// Substitute set variables in string values after the typed YAML parse.
+    #[test]
+    fn yaml_config_substitutes_set_env_in_strings() {
+        let Ok(path) = std::env::var("PATH") else {
+            return;
+        };
+        let config = parse_yaml(
+            "unifi: {host: https://controller.invalid, username: fixture, password: '${PATH}'}",
+        )
+        .expect("valid YAML config");
+        assert_eq!(config.unifi.password, path);
+        assert_eq!(config.unifi.timeout_secs, 30);
     }
 
     /// Reject duplicate keys and malformed YAML before schema validation.
