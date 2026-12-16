@@ -138,15 +138,14 @@ networks:
     /// Substitute set variables in string values after the typed YAML parse.
     #[test]
     fn yaml_config_substitutes_set_env_in_strings() {
-        // SAFETY: This test runs in isolation; no other thread reads this variable.
-        unsafe { std::env::set_var("TF_UNIFI_PARSER_TEST_PASSWORD", "0XFF") };
+        let Ok(path) = std::env::var("PATH") else {
+            return;
+        };
         let config = parse_yaml(
-            "unifi: {host: https://controller.invalid, username: fixture, password: '${TF_UNIFI_PARSER_TEST_PASSWORD}'}",
+            "unifi: {host: https://controller.invalid, username: fixture, password: '${PATH}'}",
         )
         .expect("valid YAML config");
-        // SAFETY: As above.
-        unsafe { std::env::remove_var("TF_UNIFI_PARSER_TEST_PASSWORD") };
-        assert_eq!(config.unifi.password, "0XFF");
+        assert_eq!(config.unifi.password, path);
         assert_eq!(config.unifi.timeout_secs, 30);
     }
 
