@@ -15,10 +15,6 @@ updates:
     directory: /
     patterns: ["*"]
     multi-ecosystem-group: nightly-dependencies
-    ignore:
-      # Keep the legacy YAML grammar until existing configurations can be migrated.
-      - dependency-name: "serde-saphyr"
-        update-types: ["version-update:semver-major"]
     labels:
       - dependencies
       - rust
