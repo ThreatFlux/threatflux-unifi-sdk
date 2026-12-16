@@ -21,6 +21,40 @@ fn default_timeout() -> u64 {
     30
 }
 
+/// Deserialize a `u64` from an integer or from a string holding one.
+fn u64_from_int_or_str<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct U64Visitor;
+
+    impl serde::de::Visitor<'_> for U64Visitor {
+        type Value = u64;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a non-negative integer or a string holding one")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> std::result::Result<u64, E> {
+            Ok(value)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> std::result::Result<u64, E> {
+            u64::try_from(value)
+                .map_err(|_| E::invalid_value(serde::de::Unexpected::Signed(value), &self))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> std::result::Result<u64, E> {
+            value
+                .trim()
+                .parse()
+                .map_err(|_| E::invalid_value(serde::de::Unexpected::Str(value), &self))
+        }
+    }
+
+    deserializer.deserialize_any(U64Visitor)
+}
+
 /// Connection configuration for the UniFi controller.
 ///
 /// # Security
@@ -43,7 +77,10 @@ pub struct UnifiConnectionConfig {
     #[serde(default)]
     pub verify_ssl: bool,
     /// Request timeout in seconds.
-    #[serde(default = "default_timeout")]
+    ///
+    /// Also accepts the number as a string, which keeps legacy configs that
+    /// tag it with the local `!int` alias (dropped in serde-saphyr 3) loading.
+    #[serde(default = "default_timeout", deserialize_with = "u64_from_int_or_str")]
     pub timeout_secs: u64,
 }
 
