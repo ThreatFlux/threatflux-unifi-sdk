@@ -45,6 +45,120 @@ class ReleaseSourceTests(unittest.TestCase):
         with patch.object(policy, "api", side_effect=[[self.pull], self.proposal]):
             policy.require_release_proposal(REPOSITORY, SOURCE, VERSION, BASE, TREE)
 
+    def use_maintainer_proposal(self, reviews, *permissions):
+        self.pull["user"] = {"login": "wroersma"}
+        self.pull["number"] = 7
+        self.proposal["author"] = {"login": "claude"}
+        return [[self.pull], reviews, *permissions, self.proposal]
+
+    def approval(self, login="vtriple", commit=PROPOSAL, state="APPROVED"):
+        return {"user": {"login": login}, "state": state, "commit_id": commit}
+
+    def permission(self, level="write"):
+        return {"permission": level}
+
+    def test_maintainer_proposal_approved_by_another_reviewer_authorizes_release(self):
+        calls = self.use_maintainer_proposal([self.approval()], self.permission())
+        with patch.object(policy, "api", side_effect=calls) as api:
+            policy.require_release_proposal(REPOSITORY, SOURCE, VERSION, BASE, TREE)
+        self.assertIn("pulls/7/reviews", api.call_args_list[1].args[0])
+        self.assertIn("collaborators/vtriple/permission", api.call_args_list[2].args[0])
+
+    def test_maintainer_proposal_needs_a_standing_approval_of_its_head(self):
+        for reviews in (
+            [],
+            [self.approval(login="wroersma")],
+            [self.approval(commit="5" * 40)],
+            [self.approval(), self.approval(state="CHANGES_REQUESTED")],
+            [self.approval(), self.approval(state="DISMISSED")],
+        ):
+            with self.subTest(reviews=reviews):
+                self.setUp()
+                calls = self.use_maintainer_proposal(reviews)
+                with (
+                    patch.object(policy, "api", side_effect=calls),
+                    self.assertRaisesRegex(ValueError, "exact merged proposal"),
+                ):
+                    policy.require_release_proposal(
+                        REPOSITORY, SOURCE, VERSION, BASE, TREE
+                    )
+
+    def test_approver_needs_write_access_now(self):
+        for level, unreadable in (("read", False), ("triage", False), ("none", False), ("", True)):
+            with self.subTest(level=level):
+                self.setUp()
+                calls = self.use_maintainer_proposal([self.approval()])
+                permission = RuntimeError("GitHub API returned HTTP 404") if unreadable else self.permission(level)
+                calls.insert(2, permission)
+                with (
+                    patch.object(policy, "api", side_effect=calls),
+                    self.assertRaisesRegex(ValueError, "exact merged proposal"),
+                ):
+                    policy.require_release_proposal(
+                        REPOSITORY, SOURCE, VERSION, BASE, TREE
+                    )
+
+    def test_a_writer_approval_counts_beside_a_read_only_one(self):
+        reviews = [self.approval(login="reader"), self.approval()]
+        calls = self.use_maintainer_proposal(
+            reviews, self.permission("read"), self.permission("admin")
+        )
+        with patch.object(policy, "api", side_effect=calls):
+            policy.require_release_proposal(REPOSITORY, SOURCE, VERSION, BASE, TREE)
+
+    def test_a_failed_lookup_does_not_hide_a_later_writer(self):
+        reviews = [self.approval(login="first"), self.approval()]
+        calls = self.use_maintainer_proposal(
+            reviews, ConnectionResetError("reset"), self.permission("write")
+        )
+        with patch.object(policy, "api", side_effect=calls):
+            policy.require_release_proposal(REPOSITORY, SOURCE, VERSION, BASE, TREE)
+
+    def test_maintainer_proposal_needs_the_merged_tree_and_base(self):
+        for field in ("tree", "parent"):
+            with self.subTest(field=field):
+                self.setUp()
+                calls = self.use_maintainer_proposal([self.approval()], self.permission())
+                if field == "tree":
+                    self.proposal["commit"]["tree"]["sha"] = "5" * 40
+                else:
+                    self.proposal["parents"] = [{"sha": "5" * 40}]
+                with (
+                    patch.object(policy, "api", side_effect=calls),
+                    self.assertRaisesRegex(ValueError, "exact merged proposal"),
+                ):
+                    policy.require_release_proposal(
+                        REPOSITORY, SOURCE, VERSION, BASE, TREE
+                    )
+
+    def test_later_comment_keeps_an_approval(self):
+        reviews = [self.approval(), self.approval(state="COMMENTED")]
+        self.assertEqual(policy.head_approvers(reviews, PROPOSAL, "wroersma"), ["vtriple"])
+
+    def test_maintainer_proposal_still_needs_a_signed_unchanged_tree(self):
+        calls = self.use_maintainer_proposal([self.approval()], self.permission())
+        self.proposal["commit"]["verification"]["verified"] = False
+        with (
+            patch.object(policy, "api", side_effect=calls),
+            self.assertRaisesRegex(ValueError, "exact merged proposal"),
+        ):
+            policy.require_release_proposal(REPOSITORY, SOURCE, VERSION, BASE, TREE)
+
+    def test_maintainer_prerelease_keeps_the_prerelease_rules(self):
+        version = f"{VERSION}-rc1"
+        self.set_prerelease_proposal(version)
+        self.pull["user"] = {"login": "wroersma", "type": "User"}
+        self.proposal["author"] = self.pull["user"]
+        with patch.object(policy, "api", side_effect=[[self.pull], self.proposal]):
+            policy.require_release_proposal(REPOSITORY, SOURCE, version, BASE, TREE)
+
+    def test_maintainers_cannot_use_the_graduation_branch(self):
+        self.pull["user"] = {"login": "wroersma"}
+        self.pull["head"]["ref"] = f"{policy.GRADUATION_PREFIX}{BASE}/v{VERSION}"
+        self.assertFalse(
+            policy.matches_proposal(self.pull, REPOSITORY, SOURCE, VERSION, BASE)
+        )
+
     def test_later_commits_and_ordinary_version_bumps_do_not_match(self):
         self.assertFalse(
             policy.matches_proposal(self.pull, REPOSITORY, PROPOSAL, VERSION)
