@@ -12,6 +12,11 @@ from urllib.parse import urlencode
 from container_publish_policy import api
 
 RELEASE_BRANCH = "automation/release"
+AUTOMATION_AUTHOR = "threatflux-automation[bot]"
+# Maintainers who may open a stable release proposal themselves, for example
+# to finalize an untagged version the automation App cannot re-propose. Their
+# proposals also need an approval from someone else on the exact head commit.
+REVIEWED_RELEASE_AUTHORS = frozenset({"wroersma"})
 GRADUATION_PREFIX = "automation/stable-after-prerelease/"
 STABLE_VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 # Match the Release workflow's existing version format for tag publication.
@@ -37,7 +42,13 @@ def matches_proposal(
     return (
         pull["head"]["ref"]
         in {RELEASE_BRANCH, f"{GRADUATION_PREFIX}{parent}/v{version}"}
-        and pull["user"]["login"] == "threatflux-automation[bot]"
+        and (
+            pull["user"]["login"] == AUTOMATION_AUTHOR
+            or (
+                pull["head"]["ref"] == RELEASE_BRANCH
+                and pull["user"]["login"] in REVIEWED_RELEASE_AUTHORS
+            )
+        )
     )
 
 
@@ -57,16 +68,30 @@ def same_reviewed_tree(
     proposal: dict,
     parent: str,
     tree: str,
-    author: str = "threatflux-automation[bot]",
+    author: str | None = AUTOMATION_AUTHOR,
     refreshed: bool = False,
 ) -> bool:
+    """Check the proposal commit; author=None skips the commit author check."""
     return (
-        (proposal["author"] or {}).get("login") == author
+        (author is None or (proposal["author"] or {}).get("login") == author)
         and proposal["commit"]["verification"]["verified"]
         and proposal_parents_match(
             [item["sha"] for item in proposal["parents"]], parent, refreshed
         )
         and proposal["commit"]["tree"]["sha"] == tree
+    )
+
+
+def approved_by_another_reviewer(reviews: list[dict], head: str, author: str) -> bool:
+    """Require a standing approval of the exact head from someone besides the author."""
+    latest: dict[str, dict] = {}
+    for review in reviews:
+        login = (review.get("user") or {}).get("login")
+        if login and login != author and review.get("state") != "COMMENTED":
+            latest[login] = review
+    return any(
+        review.get("state") == "APPROVED" and review.get("commit_id") == head
+        for review in latest.values()
     )
 
 
@@ -78,12 +103,21 @@ def require_release_proposal(
     for candidate in candidates:
         if not matches_proposal(candidate, repository, source, version, parent):
             continue
-        proposal = api(f"{base}/commits/{candidate['head']['sha']}")
+        head = candidate["head"]["sha"]
+        author = candidate["user"]["login"]
+        maintainer = author in REVIEWED_RELEASE_AUTHORS
+        if maintainer:
+            reviews = api(
+                f"{base}/pulls/{candidate['number']}/reviews?per_page=100", pages=True
+            )
+            if not approved_by_another_reviewer(reviews, head, author):
+                continue
+        proposal = api(f"{base}/commits/{head}")
         if same_reviewed_tree(
             proposal,
             parent,
             tree,
-            candidate["user"]["login"],
+            None if maintainer else author,
             refreshed=candidate["head"]["ref"] == RELEASE_BRANCH,
         ):
             return

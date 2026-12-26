@@ -45,6 +45,60 @@ class ReleaseSourceTests(unittest.TestCase):
         with patch.object(policy, "api", side_effect=[[self.pull], self.proposal]):
             policy.require_release_proposal(REPOSITORY, SOURCE, VERSION, BASE, TREE)
 
+    def use_maintainer_proposal(self, reviews):
+        self.pull["user"] = {"login": "wroersma"}
+        self.pull["number"] = 7
+        self.proposal["author"] = {"login": "claude"}
+        return [[self.pull], reviews, self.proposal]
+
+    def approval(self, login="vtriple", commit=PROPOSAL, state="APPROVED"):
+        return {"user": {"login": login}, "state": state, "commit_id": commit}
+
+    def test_maintainer_proposal_approved_by_another_reviewer_authorizes_release(self):
+        calls = self.use_maintainer_proposal([self.approval()])
+        with patch.object(policy, "api", side_effect=calls) as api:
+            policy.require_release_proposal(REPOSITORY, SOURCE, VERSION, BASE, TREE)
+        self.assertIn("pulls/7/reviews", api.call_args_list[1].args[0])
+
+    def test_maintainer_proposal_needs_a_standing_approval_of_its_head(self):
+        for reviews in (
+            [],
+            [self.approval(login="wroersma")],
+            [self.approval(commit="5" * 40)],
+            [self.approval(), self.approval(state="CHANGES_REQUESTED")],
+            [self.approval(), self.approval(state="DISMISSED")],
+        ):
+            with self.subTest(reviews=reviews):
+                self.setUp()
+                calls = self.use_maintainer_proposal(reviews)
+                with (
+                    patch.object(policy, "api", side_effect=calls),
+                    self.assertRaisesRegex(ValueError, "exact merged proposal"),
+                ):
+                    policy.require_release_proposal(
+                        REPOSITORY, SOURCE, VERSION, BASE, TREE
+                    )
+
+    def test_later_comment_keeps_an_approval(self):
+        reviews = [self.approval(), self.approval(state="COMMENTED")]
+        self.assertTrue(policy.approved_by_another_reviewer(reviews, PROPOSAL, "wroersma"))
+
+    def test_maintainer_proposal_still_needs_a_signed_unchanged_tree(self):
+        calls = self.use_maintainer_proposal([self.approval()])
+        self.proposal["commit"]["verification"]["verified"] = False
+        with (
+            patch.object(policy, "api", side_effect=calls),
+            self.assertRaisesRegex(ValueError, "exact merged proposal"),
+        ):
+            policy.require_release_proposal(REPOSITORY, SOURCE, VERSION, BASE, TREE)
+
+    def test_maintainers_cannot_use_the_graduation_branch(self):
+        self.pull["user"] = {"login": "wroersma"}
+        self.pull["head"]["ref"] = f"{policy.GRADUATION_PREFIX}{BASE}/v{VERSION}"
+        self.assertFalse(
+            policy.matches_proposal(self.pull, REPOSITORY, SOURCE, VERSION, BASE)
+        )
+
     def test_later_commits_and_ordinary_version_bumps_do_not_match(self):
         self.assertFalse(
             policy.matches_proposal(self.pull, REPOSITORY, PROPOSAL, VERSION)

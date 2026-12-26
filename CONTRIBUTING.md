@@ -126,6 +126,13 @@ container images. Scheduled and manually dispatched branch runs still
 build and validate both architectures when main is on a version bump.
 To republish the versioned images, dispatch Docker on the release tag.
 
+A maintainer listed in `REVIEWED_RELEASE_AUTHORS` in
+`scripts/release_source.py` may also open the stable proposal from
+`automation/release`, for example to finalize a version that merged but was
+never tagged. Use the same title and a signed commit. Auto Release accepts it
+only when someone other than its author approved the exact head commit, and
+the merge keeps that commit's base and tree.
+
 For a prerelease such as `0.7.13-rc1`, open a signed version proposal titled
 `chore(release): v0.7.13-rc1` from the same repository's
 `release/prerelease/v0.7.13-rc1` branch. Use a single signed commit on the
