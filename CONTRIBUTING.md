@@ -134,12 +134,17 @@ only when someone other than its author who has write access to the
 repository approved the exact head commit, and
 the merge keeps that commit's base and tree.
 
-This change to the release check does not tag a version that already merged
-untagged. To recover one, either revert the stale bump as described above, or
-have a listed maintainer open a proposal from the current `main` that bumps the
-version to the next one. Every check requires the merge itself to introduce the
-version, so the untagged version cannot be proposed again; it is skipped and
-its changes ship in the next version.
+This change to the release check does not by itself tag a version that already
+merged untagged. To recover from an untagged version, use one of these:
+
+- Revert the stale bump through a reviewed PR, as described above, so Auto
+  Release proposes a fresh version.
+- Have a listed maintainer open a signed proposal from the current `main` that
+  keeps the untagged version, titled for that version. Once another writer
+  approves its exact head and it merges with the reviewed base and tree, Auto
+  Release can tag that version.
+- Have a listed maintainer open a proposal that bumps to the next version. The
+  untagged version is then skipped, and its changes ship in the next one.
 
 For a prerelease such as `0.7.13-rc1`, open a signed version proposal titled
 `chore(release): v0.7.13-rc1` from the same repository's
