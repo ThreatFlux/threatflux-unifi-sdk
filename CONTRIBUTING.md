@@ -125,6 +125,10 @@ the existing version tag. The tag workflow also owns the release commit's
 container images. Scheduled and manually dispatched branch runs still
 build and validate both architectures when main is on a version bump.
 To republish the versioned images, dispatch Docker on the release tag.
+Docker runs the same tagged-source check as Release before it publishes a
+tag's images, so a tag that Release would refuse publishes no image either.
+An image that was already published stays in the registry; removing it is a
+separate registry step.
 
 For a prerelease such as `0.7.13-rc1`, open a signed version proposal titled
 `chore(release): v0.7.13-rc1` from the same repository's

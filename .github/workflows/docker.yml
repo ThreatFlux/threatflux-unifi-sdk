@@ -43,12 +43,15 @@ jobs:
   source:
     name: Select container publication source
     runs-on: ${{ vars.RUST_TEMPLATE_RUNNER_UBUNTU || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      pull-requests: read # Reads the reviewed release proposal for a tag.
     outputs:
       build: ${{ steps.select.outputs.build }}
       publish: ${{ steps.select.outputs.publish }}
     steps:
       - name: Checkout source and first parent
-        if: github.event_name != 'pull_request' && github.ref_type == 'branch'
+        if: github.event_name != 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
@@ -58,11 +61,20 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == pull_request ]]; then
             printf '%s\n' build=true publish=false >> "$GITHUB_OUTPUT"
           elif [[ "$REF_TYPE" == tag ]]; then
+            # Release rechecks the tagged source against its reviewed proposal
+            # before publishing. Run the same check here, so an image is not
+            # published for a tag that Release would refuse.
+            SOURCE_SHA="$(git rev-parse --verify HEAD)"
+            SOURCE_PARENT="$(git rev-parse --verify HEAD^1)"
+            SOURCE_TREE="$(git rev-parse --verify 'HEAD^{tree}')"
+            export SOURCE_SHA SOURCE_PARENT SOURCE_TREE
+            python3 scripts/release_source.py --tagged
             printf '%s\n' build=true publish=true >> "$GITHUB_OUTPUT"
           else
             git show HEAD^1:Cargo.toml |
