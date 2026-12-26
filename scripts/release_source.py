@@ -47,11 +47,20 @@ def matches_proposal(
         in {RELEASE_BRANCH, f"{GRADUATION_PREFIX}{parent}/v{version}"}
         and (
             pull["user"]["login"] == AUTOMATION_AUTHOR
-            or (
-                pull["head"]["ref"] == RELEASE_BRANCH
-                and pull["user"]["login"] in REVIEWED_RELEASE_AUTHORS
-            )
+            or is_maintainer_proposal(pull)
         )
+    )
+
+
+def is_maintainer_proposal(pull: dict) -> bool:
+    """A stable proposal from automation/release opened by a listed maintainer.
+
+    Candidate selection and approval enforcement both use this, so the two
+    cannot drift apart. Prerelease proposals keep their own rules.
+    """
+    return (
+        pull["head"]["ref"] == RELEASE_BRANCH
+        and pull["user"]["login"] in REVIEWED_RELEASE_AUTHORS
     )
 
 
@@ -124,12 +133,7 @@ def require_release_proposal(
             continue
         head = candidate["head"]["sha"]
         author = candidate["user"]["login"]
-        # Prerelease proposals keep their own rules; only a stable proposal
-        # from automation/release takes the maintainer path.
-        maintainer = (
-            candidate["head"]["ref"] == RELEASE_BRANCH
-            and author in REVIEWED_RELEASE_AUTHORS
-        )
+        maintainer = is_maintainer_proposal(candidate)
         if maintainer:
             reviews = api(
                 f"{base}/pulls/{candidate['number']}/reviews?per_page=100", pages=True
