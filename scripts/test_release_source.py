@@ -45,27 +45,24 @@ class ReleaseSourceTests(unittest.TestCase):
         with patch.object(policy, "api", side_effect=[[self.pull], self.proposal]):
             policy.require_release_proposal(REPOSITORY, SOURCE, VERSION, BASE, TREE)
 
-    def use_maintainer_proposal(self, reviews):
+    def use_maintainer_proposal(self, reviews, *permissions):
         self.pull["user"] = {"login": "wroersma"}
         self.pull["number"] = 7
         self.proposal["author"] = {"login": "claude"}
-        return [[self.pull], reviews, self.proposal]
+        return [[self.pull], reviews, *permissions, self.proposal]
 
-    def approval(
-        self, login="vtriple", commit=PROPOSAL, state="APPROVED", association="MEMBER"
-    ):
-        return {
-            "user": {"login": login},
-            "state": state,
-            "commit_id": commit,
-            "author_association": association,
-        }
+    def approval(self, login="vtriple", commit=PROPOSAL, state="APPROVED"):
+        return {"user": {"login": login}, "state": state, "commit_id": commit}
+
+    def permission(self, level="write"):
+        return {"permission": level}
 
     def test_maintainer_proposal_approved_by_another_reviewer_authorizes_release(self):
-        calls = self.use_maintainer_proposal([self.approval()])
+        calls = self.use_maintainer_proposal([self.approval()], self.permission())
         with patch.object(policy, "api", side_effect=calls) as api:
             policy.require_release_proposal(REPOSITORY, SOURCE, VERSION, BASE, TREE)
         self.assertIn("pulls/7/reviews", api.call_args_list[1].args[0])
+        self.assertIn("collaborators/vtriple/permission", api.call_args_list[2].args[0])
 
     def test_maintainer_proposal_needs_a_standing_approval_of_its_head(self):
         for reviews in (
@@ -74,8 +71,6 @@ class ReleaseSourceTests(unittest.TestCase):
             [self.approval(commit="5" * 40)],
             [self.approval(), self.approval(state="CHANGES_REQUESTED")],
             [self.approval(), self.approval(state="DISMISSED")],
-            [self.approval(login="outsider", association="NONE")],
-            [self.approval(login="outsider", association="CONTRIBUTOR")],
         ):
             with self.subTest(reviews=reviews):
                 self.setUp()
@@ -88,12 +83,35 @@ class ReleaseSourceTests(unittest.TestCase):
                         REPOSITORY, SOURCE, VERSION, BASE, TREE
                     )
 
+    def test_approver_needs_write_access_now(self):
+        for level, unreadable in (("read", False), ("triage", False), ("none", False), ("", True)):
+            with self.subTest(level=level):
+                self.setUp()
+                calls = self.use_maintainer_proposal([self.approval()])
+                permission = RuntimeError("GitHub API returned HTTP 404") if unreadable else self.permission(level)
+                calls.insert(2, permission)
+                with (
+                    patch.object(policy, "api", side_effect=calls),
+                    self.assertRaisesRegex(ValueError, "exact merged proposal"),
+                ):
+                    policy.require_release_proposal(
+                        REPOSITORY, SOURCE, VERSION, BASE, TREE
+                    )
+
+    def test_a_writer_approval_counts_beside_a_read_only_one(self):
+        reviews = [self.approval(login="reader"), self.approval()]
+        calls = self.use_maintainer_proposal(
+            reviews, self.permission("read"), self.permission("admin")
+        )
+        with patch.object(policy, "api", side_effect=calls):
+            policy.require_release_proposal(REPOSITORY, SOURCE, VERSION, BASE, TREE)
+
     def test_later_comment_keeps_an_approval(self):
         reviews = [self.approval(), self.approval(state="COMMENTED")]
-        self.assertTrue(policy.approved_by_another_reviewer(reviews, PROPOSAL, "wroersma"))
+        self.assertEqual(policy.head_approvers(reviews, PROPOSAL, "wroersma"), ["vtriple"])
 
     def test_maintainer_proposal_still_needs_a_signed_unchanged_tree(self):
-        calls = self.use_maintainer_proposal([self.approval()])
+        calls = self.use_maintainer_proposal([self.approval()], self.permission())
         self.proposal["commit"]["verification"]["verified"] = False
         with (
             patch.object(policy, "api", side_effect=calls),

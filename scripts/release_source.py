@@ -17,8 +17,8 @@ AUTOMATION_AUTHOR = "threatflux-automation[bot]"
 # to finalize an untagged version the automation App cannot re-propose. Their
 # proposals also need an approval from someone else on the exact head commit.
 REVIEWED_RELEASE_AUTHORS = frozenset({"wroersma"})
-# Only reviewers with write access to the organization or repository count.
-TRUSTED_REVIEWER_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+# Only reviewers whose current permission on the repository is one of these count.
+WRITE_PERMISSIONS = frozenset({"admin", "write"})
 GRADUATION_PREFIX = "automation/stable-after-prerelease/"
 STABLE_VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 # Match the Release workflow's existing version format for tag publication.
@@ -84,22 +84,32 @@ def same_reviewed_tree(
     )
 
 
-def approved_by_another_reviewer(reviews: list[dict], head: str, author: str) -> bool:
-    """Require a standing approval of the exact head from a trusted reviewer besides the author."""
+def head_approvers(reviews: list[dict], head: str, author: str) -> list[str]:
+    """List reviewers besides the author whose standing review approves the exact head."""
     latest: dict[str, dict] = {}
     for review in reviews:
         login = (review.get("user") or {}).get("login")
-        if (
-            login
-            and login != author
-            and review.get("state") != "COMMENTED"
-            and review.get("author_association") in TRUSTED_REVIEWER_ASSOCIATIONS
-        ):
+        if login and login != author and review.get("state") != "COMMENTED":
             latest[login] = review
-    return any(
-        review.get("state") == "APPROVED" and review.get("commit_id") == head
-        for review in latest.values()
-    )
+    return [
+        login
+        for login, review in latest.items()
+        if review.get("state") == "APPROVED" and review.get("commit_id") == head
+    ]
+
+
+def approved_by_writer(base: str, reviews: list[dict], head: str, author: str) -> bool:
+    """Require an approval of the head from a reviewer with write access now."""
+    for login in head_approvers(reviews, head, author):
+        if not re.fullmatch(r"[A-Za-z0-9-]+(?:\[bot\])?", login):
+            continue
+        try:
+            permission = api(f"{base}/collaborators/{login}/permission")["permission"]
+        except (RuntimeError, KeyError):
+            continue
+        if permission in WRITE_PERMISSIONS:
+            return True
+    return False
 
 
 def require_release_proposal(
@@ -122,7 +132,7 @@ def require_release_proposal(
             reviews = api(
                 f"{base}/pulls/{candidate['number']}/reviews?per_page=100", pages=True
             )
-            if not approved_by_another_reviewer(reviews, head, author):
+            if not approved_by_writer(base, reviews, head, author):
                 continue
         proposal = api(f"{base}/commits/{head}")
         if same_reviewed_tree(
