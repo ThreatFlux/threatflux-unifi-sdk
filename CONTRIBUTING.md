@@ -130,7 +130,8 @@ A maintainer listed in `REVIEWED_RELEASE_AUTHORS` in
 `scripts/release_source.py` may also open the stable proposal from
 `automation/release`, for example to finalize a version that merged but was
 never tagged. Use the same title and a signed commit. Auto Release accepts it
-only when someone other than its author approved the exact head commit, and
+only when an owner, member or collaborator other than its author approved
+the exact head commit, and
 the merge keeps that commit's base and tree.
 
 For a prerelease such as `0.7.13-rc1`, open a signed version proposal titled

@@ -51,8 +51,15 @@ class ReleaseSourceTests(unittest.TestCase):
         self.proposal["author"] = {"login": "claude"}
         return [[self.pull], reviews, self.proposal]
 
-    def approval(self, login="vtriple", commit=PROPOSAL, state="APPROVED"):
-        return {"user": {"login": login}, "state": state, "commit_id": commit}
+    def approval(
+        self, login="vtriple", commit=PROPOSAL, state="APPROVED", association="MEMBER"
+    ):
+        return {
+            "user": {"login": login},
+            "state": state,
+            "commit_id": commit,
+            "author_association": association,
+        }
 
     def test_maintainer_proposal_approved_by_another_reviewer_authorizes_release(self):
         calls = self.use_maintainer_proposal([self.approval()])
@@ -67,6 +74,8 @@ class ReleaseSourceTests(unittest.TestCase):
             [self.approval(commit="5" * 40)],
             [self.approval(), self.approval(state="CHANGES_REQUESTED")],
             [self.approval(), self.approval(state="DISMISSED")],
+            [self.approval(login="outsider", association="NONE")],
+            [self.approval(login="outsider", association="CONTRIBUTOR")],
         ):
             with self.subTest(reviews=reviews):
                 self.setUp()

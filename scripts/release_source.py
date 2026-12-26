@@ -17,6 +17,8 @@ AUTOMATION_AUTHOR = "threatflux-automation[bot]"
 # to finalize an untagged version the automation App cannot re-propose. Their
 # proposals also need an approval from someone else on the exact head commit.
 REVIEWED_RELEASE_AUTHORS = frozenset({"wroersma"})
+# Only reviewers with write access to the organization or repository count.
+TRUSTED_REVIEWER_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 GRADUATION_PREFIX = "automation/stable-after-prerelease/"
 STABLE_VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 # Match the Release workflow's existing version format for tag publication.
@@ -83,11 +85,16 @@ def same_reviewed_tree(
 
 
 def approved_by_another_reviewer(reviews: list[dict], head: str, author: str) -> bool:
-    """Require a standing approval of the exact head from someone besides the author."""
+    """Require a standing approval of the exact head from a trusted reviewer besides the author."""
     latest: dict[str, dict] = {}
     for review in reviews:
         login = (review.get("user") or {}).get("login")
-        if login and login != author and review.get("state") != "COMMENTED":
+        if (
+            login
+            and login != author
+            and review.get("state") != "COMMENTED"
+            and review.get("author_association") in TRUSTED_REVIEWER_ASSOCIATIONS
+        ):
             latest[login] = review
     return any(
         review.get("state") == "APPROVED" and review.get("commit_id") == head
