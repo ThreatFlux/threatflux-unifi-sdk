@@ -92,6 +92,14 @@ class ReleaseSourceTests(unittest.TestCase):
         ):
             policy.require_release_proposal(REPOSITORY, SOURCE, VERSION, BASE, TREE)
 
+    def test_maintainer_prerelease_keeps_the_prerelease_rules(self):
+        version = f"{VERSION}-rc1"
+        self.set_prerelease_proposal(version)
+        self.pull["user"] = {"login": "wroersma", "type": "User"}
+        self.proposal["author"] = self.pull["user"]
+        with patch.object(policy, "api", side_effect=[[self.pull], self.proposal]):
+            policy.require_release_proposal(REPOSITORY, SOURCE, version, BASE, TREE)
+
     def test_maintainers_cannot_use_the_graduation_branch(self):
         self.pull["user"] = {"login": "wroersma"}
         self.pull["head"]["ref"] = f"{policy.GRADUATION_PREFIX}{BASE}/v{VERSION}"

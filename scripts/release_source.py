@@ -105,7 +105,12 @@ def require_release_proposal(
             continue
         head = candidate["head"]["sha"]
         author = candidate["user"]["login"]
-        maintainer = author in REVIEWED_RELEASE_AUTHORS
+        # Prerelease proposals keep their own rules; only a stable proposal
+        # from automation/release takes the maintainer path.
+        maintainer = (
+            candidate["head"]["ref"] == RELEASE_BRANCH
+            and author in REVIEWED_RELEASE_AUTHORS
+        )
         if maintainer:
             reviews = api(
                 f"{base}/pulls/{candidate['number']}/reviews?per_page=100", pages=True
