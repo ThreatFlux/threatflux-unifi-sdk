@@ -125,6 +125,10 @@ the existing version tag. The tag workflow also owns the release commit's
 container images. Scheduled and manually dispatched branch runs still
 build and validate both architectures when main is on a version bump.
 To republish the versioned images, dispatch Docker on the release tag.
+Docker runs the same tagged-source check as Release before it publishes a
+tag's images, so a tag that Release would refuse publishes no image either.
+An image that was already published stays in the registry; removing it is a
+separate registry step.
 
 A maintainer listed in `REVIEWED_RELEASE_AUTHORS` in
 `scripts/release_source.py` may also open the stable proposal from
