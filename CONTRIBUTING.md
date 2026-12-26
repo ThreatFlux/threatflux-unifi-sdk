@@ -126,6 +126,26 @@ container images. Scheduled and manually dispatched branch runs still
 build and validate both architectures when main is on a version bump.
 To republish the versioned images, dispatch Docker on the release tag.
 
+A maintainer listed in `REVIEWED_RELEASE_AUTHORS` in
+`scripts/release_source.py` may also open the stable proposal from
+`automation/release`, for example to finalize a version that merged but was
+never tagged. Use the same title and a signed commit. Auto Release accepts it
+only when someone other than its author who has write access to the
+repository approved the exact head commit, and
+the merge keeps that commit's base and tree.
+
+This change to the release check does not by itself tag a version that already
+merged untagged. To recover from an untagged version, use one of these:
+
+- Revert the stale bump through a reviewed PR, as described above, so Auto
+  Release proposes a fresh version.
+- Have a listed maintainer open a signed proposal from the current `main` that
+  keeps the untagged version, titled for that version. Once another writer
+  approves its exact head and it merges with the reviewed base and tree, Auto
+  Release can tag that version.
+- Have a listed maintainer open a proposal that bumps to the next version. The
+  untagged version is then skipped, and its changes ship in the next one.
+
 For a prerelease such as `0.7.13-rc1`, open a signed version proposal titled
 `chore(release): v0.7.13-rc1` from the same repository's
 `release/prerelease/v0.7.13-rc1` branch. Use a single signed commit on the

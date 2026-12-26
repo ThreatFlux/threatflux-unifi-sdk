@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import os
 import re
 import sys
@@ -12,6 +13,13 @@ from urllib.parse import urlencode
 from container_publish_policy import api
 
 RELEASE_BRANCH = "automation/release"
+AUTOMATION_AUTHOR = "threatflux-automation[bot]"
+# Maintainers who may open a stable release proposal themselves, for example
+# to finalize an untagged version the automation App cannot re-propose. Their
+# proposals also need an approval from someone else on the exact head commit.
+REVIEWED_RELEASE_AUTHORS = frozenset({"wroersma"})
+# Only reviewers whose current permission on the repository is one of these count.
+WRITE_PERMISSIONS = frozenset({"admin", "write"})
 GRADUATION_PREFIX = "automation/stable-after-prerelease/"
 STABLE_VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 # Match the Release workflow's existing version format for tag publication.
@@ -37,7 +45,22 @@ def matches_proposal(
     return (
         pull["head"]["ref"]
         in {RELEASE_BRANCH, f"{GRADUATION_PREFIX}{parent}/v{version}"}
-        and pull["user"]["login"] == "threatflux-automation[bot]"
+        and (
+            pull["user"]["login"] == AUTOMATION_AUTHOR
+            or is_maintainer_proposal(pull)
+        )
+    )
+
+
+def is_maintainer_proposal(pull: dict) -> bool:
+    """A stable proposal from automation/release opened by a listed maintainer.
+
+    Candidate selection and approval enforcement both use this, so the two
+    cannot drift apart. Prerelease proposals keep their own rules.
+    """
+    return (
+        pull["head"]["ref"] == RELEASE_BRANCH
+        and pull["user"]["login"] in REVIEWED_RELEASE_AUTHORS
     )
 
 
@@ -57,17 +80,47 @@ def same_reviewed_tree(
     proposal: dict,
     parent: str,
     tree: str,
-    author: str = "threatflux-automation[bot]",
+    author: str | None = AUTOMATION_AUTHOR,
     refreshed: bool = False,
 ) -> bool:
+    """Check the proposal commit; author=None skips the commit author check."""
     return (
-        (proposal["author"] or {}).get("login") == author
+        (author is None or (proposal["author"] or {}).get("login") == author)
         and proposal["commit"]["verification"]["verified"]
         and proposal_parents_match(
             [item["sha"] for item in proposal["parents"]], parent, refreshed
         )
         and proposal["commit"]["tree"]["sha"] == tree
     )
+
+
+def head_approvers(reviews: list[dict], head: str, author: str) -> list[str]:
+    """List reviewers besides the author whose standing review approves the exact head."""
+    latest: dict[str, dict] = {}
+    for review in reviews:
+        login = (review.get("user") or {}).get("login")
+        if login and login != author and review.get("state") != "COMMENTED":
+            latest[login] = review
+    return [
+        login
+        for login, review in latest.items()
+        if review.get("state") == "APPROVED" and review.get("commit_id") == head
+    ]
+
+
+def approved_by_writer(base: str, reviews: list[dict], head: str, author: str) -> bool:
+    """Require an approval of the head from a reviewer with write access now."""
+    for login in head_approvers(reviews, head, author):
+        if not re.fullmatch(r"[A-Za-z0-9-]+(?:\[bot\])?", login):
+            continue
+        try:
+            permission = api(f"{base}/collaborators/{login}/permission")["permission"]
+        except (RuntimeError, KeyError, OSError, http.client.HTTPException, ValueError):
+            # An unreadable permission never counts; later approvers still can.
+            continue
+        if permission in WRITE_PERMISSIONS:
+            return True
+    return False
 
 
 def require_release_proposal(
@@ -78,12 +131,21 @@ def require_release_proposal(
     for candidate in candidates:
         if not matches_proposal(candidate, repository, source, version, parent):
             continue
-        proposal = api(f"{base}/commits/{candidate['head']['sha']}")
+        head = candidate["head"]["sha"]
+        author = candidate["user"]["login"]
+        maintainer = is_maintainer_proposal(candidate)
+        if maintainer:
+            reviews = api(
+                f"{base}/pulls/{candidate['number']}/reviews?per_page=100", pages=True
+            )
+            if not approved_by_writer(base, reviews, head, author):
+                continue
+        proposal = api(f"{base}/commits/{head}")
         if same_reviewed_tree(
             proposal,
             parent,
             tree,
-            candidate["user"]["login"],
+            None if maintainer else author,
             refreshed=candidate["head"]["ref"] == RELEASE_BRANCH,
         ):
             return
