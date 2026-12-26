@@ -134,6 +134,13 @@ only when someone other than its author who has write access to the
 repository approved the exact head commit, and
 the merge keeps that commit's base and tree.
 
+This change to the release check does not tag a version that already merged
+untagged. To recover one, either revert the stale bump as described above, or
+have a listed maintainer open a proposal from the current `main` that bumps the
+version to the next one. Every check requires the merge itself to introduce the
+version, so the untagged version cannot be proposed again; it is skipped and
+its changes ship in the next version.
+
 For a prerelease such as `0.7.13-rc1`, open a signed version proposal titled
 `chore(release): v0.7.13-rc1` from the same repository's
 `release/prerelease/v0.7.13-rc1` branch. Use a single signed commit on the
