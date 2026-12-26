@@ -106,6 +106,31 @@ class ReleaseSourceTests(unittest.TestCase):
         with patch.object(policy, "api", side_effect=calls):
             policy.require_release_proposal(REPOSITORY, SOURCE, VERSION, BASE, TREE)
 
+    def test_a_failed_lookup_does_not_hide_a_later_writer(self):
+        reviews = [self.approval(login="first"), self.approval()]
+        calls = self.use_maintainer_proposal(
+            reviews, ConnectionResetError("reset"), self.permission("write")
+        )
+        with patch.object(policy, "api", side_effect=calls):
+            policy.require_release_proposal(REPOSITORY, SOURCE, VERSION, BASE, TREE)
+
+    def test_maintainer_proposal_needs_the_merged_tree_and_base(self):
+        for field in ("tree", "parent"):
+            with self.subTest(field=field):
+                self.setUp()
+                calls = self.use_maintainer_proposal([self.approval()], self.permission())
+                if field == "tree":
+                    self.proposal["commit"]["tree"]["sha"] = "5" * 40
+                else:
+                    self.proposal["parents"] = [{"sha": "5" * 40}]
+                with (
+                    patch.object(policy, "api", side_effect=calls),
+                    self.assertRaisesRegex(ValueError, "exact merged proposal"),
+                ):
+                    policy.require_release_proposal(
+                        REPOSITORY, SOURCE, VERSION, BASE, TREE
+                    )
+
     def test_later_comment_keeps_an_approval(self):
         reviews = [self.approval(), self.approval(state="COMMENTED")]
         self.assertEqual(policy.head_approvers(reviews, PROPOSAL, "wroersma"), ["vtriple"])

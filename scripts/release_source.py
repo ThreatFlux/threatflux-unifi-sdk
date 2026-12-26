@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import os
 import re
 import sys
@@ -105,7 +106,8 @@ def approved_by_writer(base: str, reviews: list[dict], head: str, author: str) -
             continue
         try:
             permission = api(f"{base}/collaborators/{login}/permission")["permission"]
-        except (RuntimeError, KeyError):
+        except (RuntimeError, KeyError, OSError, http.client.HTTPException, ValueError):
+            # An unreadable permission never counts; later approvers still can.
             continue
         if permission in WRITE_PERMISSIONS:
             return True
