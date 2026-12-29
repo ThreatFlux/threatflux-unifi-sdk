@@ -86,11 +86,8 @@ impl<'a> VpnService<'a> {
         &self,
         server_id: &str,
     ) -> Result<Vec<WireGuardPeer>> {
-        let path = format!("wireguard/{}/users", path_segment(server_id)?);
-        let query = [("networkId", server_id.to_string())];
-        let peers: Vec<Value> =
-            self.client.request(Method::GET, ApiScope::SiteV2, &path, &query, None).await?;
-        peers
+        self.peer_records(server_id)
+            .await?
             .into_iter()
             .map(|peer| {
                 let mut peer = WireGuardPeer::from_record(peer)?;
@@ -98,6 +95,25 @@ impl<'a> VpnService<'a> {
                 Ok(peer)
             })
             .collect()
+    }
+
+    async fn peer_records(&self, server_id: &str) -> Result<Vec<Value>> {
+        let path = format!("wireguard/{}/users", path_segment(server_id)?);
+        let query = [("networkId", server_id.to_string())];
+        self.client.request(Method::GET, ApiScope::SiteV2, &path, &query, None).await
+    }
+
+    /// Find the peer whose `field` is `value` after a write with an empty
+    /// reply. The record stays as listed, so that a field it leaves out isn't
+    /// taken for an empty one.
+    async fn find_peer_record(
+        &self,
+        server_id: &str,
+        field: &str,
+        value: &str,
+    ) -> Result<Option<Value>> {
+        let records = self.peer_records(server_id).await?;
+        Ok(records.into_iter().find(|record| record[field] == value))
     }
 
     /// Get a WireGuard peer by ID.
@@ -119,15 +135,14 @@ impl<'a> VpnService<'a> {
             .client
             .write_v2(Method::POST, &path, &Value::Array(vec![peer.to_record()?]))
             .await?;
-        if let Some(record) = created {
-            return stored_peer(peer, record);
-        }
         // Without a record in the reply, find it by its key.
-        let peers = self.list_wireguard_peers_for_server(server_id).await?;
-        let created = peers.into_iter().find(|created| created.public_key == peer.public_key);
-        let created =
-            created.ok_or_else(|| UnifiError::InvalidResponse("No peer returned".to_string()))?;
-        stored_peer(peer, created.to_record()?)
+        let record = match created {
+            Some(record) => Some(record),
+            None => self.find_peer_record(server_id, "public_key", &peer.public_key).await?,
+        };
+        let record =
+            record.ok_or_else(|| UnifiError::InvalidResponse("No peer returned".to_string()))?;
+        stored_peer(peer, record)
     }
 
     /// Update a WireGuard peer.
@@ -145,15 +160,14 @@ impl<'a> VpnService<'a> {
             .client
             .write_v2(Method::PUT, &path, &Value::Array(vec![peer.to_record()?]))
             .await?;
-        if let Some(record) = updated {
-            return stored_peer(&peer, record);
-        }
         // An empty reply doesn't say whether the peer still exists.
-        let peers = self.list_wireguard_peers_for_server(server_id).await?;
-        let stored = peers.into_iter().find(|stored| stored.id.as_deref() == Some(id));
-        let stored =
-            stored.ok_or_else(|| UnifiError::NotFound(format!("WireGuard peer {id} not found")))?;
-        stored_peer(&peer, stored.to_record()?)
+        let record = match updated {
+            Some(record) => Some(record),
+            None => self.find_peer_record(server_id, "_id", id).await?,
+        };
+        let record =
+            record.ok_or_else(|| UnifiError::NotFound(format!("WireGuard peer {id} not found")))?;
+        stored_peer(&peer, record)
     }
 
     /// Delete a WireGuard peer.

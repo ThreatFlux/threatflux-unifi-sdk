@@ -160,6 +160,38 @@ async fn an_update_without_a_reply_fails_if_the_peer_is_gone() {
 }
 
 #[tokio::test]
+async fn a_listed_peer_only_replaces_the_fields_it_has() {
+    let listings = [
+        ("partial", json!({ "_id": "p1", "public_key": "peer-public" }), vec!["10.7.0.0/24"]),
+        ("cleared", json!({ "_id": "p1", "public_key": "peer-public", "allowed_ips": [] }), vec![]),
+    ];
+    let server = unifi_os().await;
+    let client = connect(&server).await;
+    let vpn = VpnService::new(&client);
+    for (id, listed, routes) in listings {
+        reply(&server, GET, format!("{SITE_V2}/wireguard/{id}/users"), json!([listed])).await;
+        for method in [POST, PUT] {
+            server
+                .mock_async(|when, then| {
+                    when.method(method).path(format!("{SITE_V2}/wireguard/{id}/users/batch"));
+                    then.status(204);
+                })
+                .await;
+        }
+        let mut phone = WireGuardPeer::new("Phone", "peer-public")
+            .with_allowed_ips(vec!["10.7.0.0/24".to_string()]);
+        phone.server_id = Some(id.to_string());
+        for stored in [
+            vpn.create_wireguard_peer(&phone).await.unwrap(),
+            vpn.update_wireguard_peer("p1", &phone).await.unwrap(),
+        ] {
+            assert_eq!((stored.id.as_deref(), stored.name.as_str()), (Some("p1"), "Phone"));
+            assert_eq!(stored.allowed_ips, routes, "{id}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn peers_use_the_v2_api() {
     let server = unifi_os().await;
     reply(&server, GET, format!("{SITE}/rest/networkconf"), envelope(networks())).await;
