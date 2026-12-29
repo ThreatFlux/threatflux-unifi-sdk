@@ -136,10 +136,14 @@ async fn sync_wireguard_peers(
         |(config, desired), current| {
             let unmanaged: &[&str] =
                 if config.allowed_ips.is_empty() { &["allowed_ips"] } else { &[] };
-            // A config has no field for this address. Without it, an IPv6
-            // address in `allowed_ips` would be taken for it.
+            // Only a new peer's addresses are taken from `allowed_ips`. One
+            // that exists keeps those that the config leaves out.
             let mut desired = desired.clone();
+            desired.id.clone_from(&current.id);
             desired.interface_ipv6.clone_from(&current.interface_ipv6);
+            if desired.interface_ip.is_none() {
+                desired.interface_ip.clone_from(&current.interface_ip);
+            }
             updated_vpn(&desired, current, unmanaged)
         },
     )?;

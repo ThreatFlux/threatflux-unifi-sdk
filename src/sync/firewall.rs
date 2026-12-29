@@ -218,7 +218,15 @@ fn traffic_rule_update(
         if config.schedule.is_none() && current.schedule.is_none() { &["schedule"] } else { &[] };
     // A config can't hold ranges, so they would match more than it says.
     let cleared: &[&str] = if desired.matching_target == "IP" { &["ip_ranges"] } else { &[] };
-    Desired::new(desired)?.without(unmanaged).clearing(cleared).update(current)
+    let mut desired = desired.clone();
+    if desired.bandwidth_limit.is_none() {
+        // A limit that stays on would contradict the new action.
+        desired.bandwidth_limit = current.bandwidth_limit.clone().filter(|limit| limit.enabled);
+        if let Some(limit) = &mut desired.bandwidth_limit {
+            limit.enabled = false;
+        }
+    }
+    Desired::new(&desired)?.without(unmanaged).clearing(cleared).update(current)
 }
 
 fn traffic_rule_model(config: &TrafficRuleConfig, networks: &References) -> Result<TrafficRule> {

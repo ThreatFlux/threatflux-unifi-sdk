@@ -209,3 +209,45 @@ async fn an_address_rule_keeps_no_ranges_and_a_txt_record_is_compared_as_text() 
     assert_eq!(writes[1].0, "PUT static-dns/d1");
     assert_eq!(writes[1].1["value"], MAC);
 }
+
+#[tokio::test]
+async fn a_peer_keeps_its_tunnel_address_if_the_config_has_none() {
+    let peer = |address: &str, allowed: Value| {
+        json!({
+            "networkconf": [{ "_id": "wg", "name": "WireGuard", "purpose": "remote-user-vpn",
+                "vpn_type": "wireguard-server", "enabled": true, "ip_subnet": "10.9.0.1/24",
+                "local_port": 51820 }],
+            "wireguard/users": [{ "_id": "p1", "networkId": "wg", "name": "phone",
+                "public_key": "k", "interface_ip": address, "allowed_ips": allowed }]
+        })
+    };
+    let config = |network: &str| {
+        json!({ "vpn": { "wireguard": { "enabled": true, "network": "10.9.0.1/24", "clients": [
+            { "name": "phone", "public_key": "k", "allowed_ips": [network] }] } } })
+    };
+    // The address that a new peer took from the list is no change later.
+    assert_eq!(write(peer("10.9.0.2", json!([])), config("10.9.0.2/32"), APPLY).await, []);
+
+    // A route to a single host is not the address of a peer that has one.
+    let writes = write(peer("10.9.0.2", json!([])), config("192.168.7.5/32"), APPLY).await;
+    assert_eq!(writes.len(), 1);
+    let update = writes[0].1.as_array().map_or(&writes[0].1, |peers| &peers[0]);
+    assert_eq!(update["interface_ip"], "10.9.0.2");
+    assert_eq!(update["allowed_ips"], json!(["192.168.7.5/32"]));
+}
+
+#[tokio::test]
+async fn a_rule_that_no_longer_limits_turns_its_limit_off() {
+    let limited = traffic_rule(json!({ "description": "t", "action": "RATE_LIMIT",
+        "bandwidth_limit": { "enabled": true, "download_limit_kbps": 5, "x": 1 } }));
+    let config = json!({ "traffic_rules": [{ "description": "t", "enabled": true,
+        "action": "block", "target_devices": "all_clients", "matching_target": "all_traffic" }] });
+    let writes = write(json!({ "trafficrules": [limited] }), config.clone(), APPLY).await;
+    assert_eq!(writes[0].1["action"], "BLOCK");
+    let limit = json!({ "enabled": false, "download_limit_kbps": 5, "x": 1 });
+    assert_eq!(writes[0].1["bandwidth_limit"], limit);
+
+    // The rule that was written is what the config asks for.
+    let written = writes[0].1.clone();
+    assert_eq!(write(json!({ "trafficrules": [written] }), config, APPLY).await, []);
+}

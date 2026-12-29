@@ -488,6 +488,8 @@ pub struct WireGuardClientConfig {
     pub public_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preshared_key: Option<String>,
+    /// The peer's IPv4 address in the tunnel. Without it, a new peer gets the
+    /// first single address in `allowed_ips`, and an existing one keeps its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
