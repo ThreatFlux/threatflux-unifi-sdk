@@ -9,7 +9,7 @@ use super::{
     List, NetworkApi, NetworkReferences, NetworkSpec, PolicyOrder, Reference,
     TrafficMatchingListSpec, Voucher, VoucherRequest, WifiSpec,
 };
-use crate::client::path_segment;
+use crate::client::{path_segment, take_field};
 use crate::error::{Result, UnifiError};
 
 /// The part of the official API that belongs to one site.
@@ -119,10 +119,10 @@ impl<'a> SiteApi<'a> {
         ReadOnly { items: self.items("switching/switch-stacks") }
     }
 
-    /// WAN interfaces.
+    /// WAN interfaces. The API has no filter for them, so this list refuses one.
     #[must_use]
     pub fn wans(&self) -> List<'a, Reference> {
-        self.items("wans")
+        self.items("wans").without_filters()
     }
 
     /// VPN servers.
@@ -187,7 +187,7 @@ impl Collection<'_, FirewallPolicySpec> {
     ) -> Result<PolicyOrder> {
         let query = zone_pair(source_zone_id, destination_zone_id);
         let reply = self.items.api.request(Method::GET, &self.order_path(), &query, None).await?;
-        policy_order(reply)
+        take_field(reply, "orderedFirewallPolicyIds")
     }
 
     /// Set the order of the user-defined policies between two zones.
@@ -203,7 +203,7 @@ impl Collection<'_, FirewallPolicySpec> {
         let body = json!({ "orderedFirewallPolicyIds": order });
         let path = self.order_path();
         let reply = self.items.api.request(Method::PUT, &path, &query, Some(&body)).await?;
-        policy_order(reply)
+        take_field(reply, "orderedFirewallPolicyIds")
     }
 
     fn order_path(&self) -> String {
@@ -218,15 +218,12 @@ fn zone_pair(source: &str, destination: &str) -> [(&'static str, String); 2] {
     ]
 }
 
-fn policy_order(mut reply: Value) -> Result<PolicyOrder> {
-    Ok(serde_json::from_value(reply["orderedFirewallPolicyIds"].take())?)
-}
-
 impl Collection<'_, AclRuleSpec> {
     /// Get the IDs of the user-defined rules in the order in which they apply.
     pub async fn order(&self) -> Result<Vec<String>> {
         let path = format!("{}/ordering", self.items.path);
-        rule_order(self.items.api.request(Method::GET, &path, &[], None).await?)
+        let reply = self.items.api.request(Method::GET, &path, &[], None).await?;
+        take_field(reply, "orderedAclRuleIds")
     }
 
     /// Set the order of the user-defined rules.
@@ -235,12 +232,9 @@ impl Collection<'_, AclRuleSpec> {
     pub async fn set_order(&self, rule_ids: &[String]) -> Result<Vec<String>> {
         let path = format!("{}/ordering", self.items.path);
         let body = json!({ "orderedAclRuleIds": rule_ids });
-        rule_order(self.items.api.request(Method::PUT, &path, &[], Some(&body)).await?)
+        let reply = self.items.api.request(Method::PUT, &path, &[], Some(&body)).await?;
+        take_field(reply, "orderedAclRuleIds")
     }
-}
-
-fn rule_order(mut reply: Value) -> Result<Vec<String>> {
-    Ok(serde_json::from_value(reply["orderedAclRuleIds"].take())?)
 }
 
 /// Give a type the methods of the [`List`] it holds.
@@ -371,6 +365,9 @@ impl Guests<'_> {
 
     /// End the access of all guests that match a filter, and return how many
     /// there were.
+    ///
+    /// If the reply does not say how many, this fails with
+    /// [`UnifiError::InvalidResponse`] although the request was accepted.
     pub async fn unauthorize_matching(&self, filter: &str) -> Result<u64> {
         delete_matching(&self.items, filter, "unauthorizedGuestDeviceCount").await
     }
@@ -402,9 +399,9 @@ impl Vouchers<'_> {
     /// Create vouchers.
     pub async fn create(&self, request: &VoucherRequest) -> Result<Vec<Voucher>> {
         let body = serde_json::to_value(request)?;
-        let mut reply: Value =
+        let reply =
             self.items.api.request(Method::POST, &self.items.path, &[], Some(&body)).await?;
-        Ok(serde_json::from_value(reply["vouchers"].take())?)
+        take_field(reply, "vouchers")
     }
 
     /// Delete a voucher.
@@ -416,6 +413,9 @@ impl Vouchers<'_> {
 
     /// Delete all vouchers that match a filter, such as `expired.eq(true)`, and
     /// return how many there were.
+    ///
+    /// If the reply does not say how many, this fails with
+    /// [`UnifiError::InvalidResponse`] although the request was accepted.
     pub async fn delete_matching(&self, filter: &str) -> Result<u64> {
         delete_matching(&self.items, filter, "vouchersDeleted").await
     }
@@ -433,5 +433,9 @@ async fn delete_matching<T: serde::de::DeserializeOwned>(
     }
     let query = [("filter", filter.to_string())];
     let reply: Value = items.api.request(Method::DELETE, &items.path, &query, None).await?;
-    Ok(reply[count].as_u64().unwrap_or_default())
+    reply[count].as_u64().ok_or_else(|| {
+        UnifiError::InvalidResponse(format!(
+            "the request was accepted, but the reply has no count of what it removed ({count})"
+        ))
+    })
 }

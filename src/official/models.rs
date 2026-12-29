@@ -711,7 +711,10 @@ pub struct AclRuleSpec {
     /// `ALLOW` or `BLOCK`.
     pub action: String,
 
-    /// Place in the order of rules.
+    /// Place in the order of rules, as the API reports it.
+    ///
+    /// Deprecated in the API, which ignores it in a create or update. Change
+    /// the order with `set_order` of [`SiteApi::acl_rules`](super::SiteApi::acl_rules).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<u32>,
 

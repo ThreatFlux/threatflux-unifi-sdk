@@ -590,3 +590,68 @@ async fn errors() {
     let err = NetworkApi::new(&session).info().await.unwrap_err();
     assert!(matches!(err, UnifiError::NotSupported(_)), "{err}");
 }
+
+#[tokio::test]
+async fn a_name_that_fits_two_sites_is_refused() {
+    let server = console().await;
+    let sites = json!([
+        { "id": "s0", "internalReference": "abc1", "name": "Office" },
+        { "id": "s1", "internalReference": "abc2", "name": "Office" },
+        { "id": "s2", "internalReference": "abc3", "name": "Shop" },
+        { "id": "s3", "internalReference": "abc4", "name": "abc2" }
+    ]);
+    reply(&server, GET, format!("{API}/sites"), page(sites)).await;
+    let used = reply(&server, GET, format!("{ON_SITE}/networks"), page(json!([]))).await;
+    let client = connect(&server).await;
+    let api = NetworkApi::new(&client);
+
+    let err = api.site_by_name("Office").await.unwrap_err();
+    assert!(matches!(err, UnifiError::InvalidInput(_)), "{err}");
+    assert!(err.to_string().contains("use the site's ID"), "{err}");
+    api.site_by_name("Shop").await.unwrap();
+    // The private API's name is unique and goes first.
+    let site = api.site_by_name("abc2").await.unwrap();
+    site.networks().list_all(None).await.unwrap();
+    used.assert_async().await;
+}
+
+#[tokio::test]
+async fn unexpected_replies_are_errors() {
+    let server = console().await;
+    let client = connect(&server).await;
+    let site = site(&client);
+    let voucher = VoucherRequest::new("Visitors", 60);
+    for body in [json!([]), json!("x"), json!(1), json!(null), json!({})] {
+        let mock = server
+            .mock_async(|when, then| {
+                when.path_prefix(ON_SITE);
+                then.status(200).json_body(body.clone());
+            })
+            .await;
+        let policies = site.firewall_policies();
+        let errors = [
+            policies.order("a", "b").await.unwrap_err(),
+            policies.set_order("a", "b", &PolicyOrder::default()).await.unwrap_err(),
+            site.acl_rules().order().await.unwrap_err(),
+            site.acl_rules().set_order(&[]).await.unwrap_err(),
+            site.vouchers().create(&voucher).await.unwrap_err(),
+            // Nothing says how many were deleted, which is not the same as none.
+            site.vouchers().delete_matching("expired.eq(true)").await.unwrap_err(),
+            site.guests().unauthorize_matching("expired.eq(true)").await.unwrap_err(),
+        ];
+        for err in errors {
+            assert!(matches!(err, UnifiError::InvalidResponse(_)), "{body}: {err}");
+        }
+        mock.delete_async().await;
+    }
+}
+
+#[tokio::test]
+async fn wans_can_not_be_filtered() {
+    let server = console().await;
+    let wans = reply(&server, GET, format!("{ON_SITE}/wans"), page(json!([]))).await;
+    let client = connect(&server).await;
+    let err = site(&client).wans().list_all(Some("name.eq('x')")).await.unwrap_err();
+    assert!(matches!(err, UnifiError::InvalidInput(_)), "{err}");
+    wans.assert_calls_async(0).await;
+}
