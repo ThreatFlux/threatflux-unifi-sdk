@@ -1,10 +1,11 @@
 //! Device management service.
 
+use serde_json::{Map, Value};
 use tracing::instrument;
 
 use crate::client::UnifiClient;
 use crate::error::{Result, UnifiError};
-use crate::models::device::{Device, PortOverride};
+use crate::models::device::Device;
 use crate::types::{DeviceType, PoeMode};
 
 /// Service for managing UniFi devices.
@@ -201,6 +202,11 @@ impl<'a> DeviceService<'a> {
     }
 
     /// Update or create a port override entry.
+    ///
+    /// The controller replaces the whole `port_overrides` array on every
+    /// write, so the entries are edited as raw JSON. A typed round trip would
+    /// drop every setting this crate does not model (tagged VLANs, 802.1X,
+    /// storm control, link speed, mirroring) from all overridden ports.
     #[instrument(skip(self))]
     async fn update_port_override(
         &self,
@@ -210,37 +216,38 @@ impl<'a> DeviceService<'a> {
         poe_mode: Option<PoeMode>,
         name: Option<&str>,
     ) -> Result<()> {
-        let device = self.get(mac).await?;
+        let devices: Vec<Value> = self.client.get(&format!("stat/device/{mac}")).await?;
+        let device = devices
+            .first()
+            .ok_or_else(|| UnifiError::NotFound(format!("Device {mac} not found")))?;
         let id = device
-            .id
+            .get("_id")
+            .and_then(Value::as_str)
             .ok_or_else(|| UnifiError::InvalidResponse("Device ID missing".to_string()))?;
-        let mut overrides = device.port_overrides;
+        let mut overrides = match device.get("port_overrides") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(entries)) => entries.clone(),
+            Some(_) => {
+                return Err(UnifiError::InvalidResponse(
+                    "port_overrides is not a list; refusing to replace it".to_string(),
+                ));
+            }
+        };
 
-        let entry = overrides.iter_mut().find(|o| o.port_idx == port_idx);
-        if let Some(existing) = entry {
-            if let Some(profile) = port_profile_id {
-                existing.portconf_id = Some(profile.to_string());
-            }
-            if let Some(mode) = poe_mode {
-                existing.poe_mode = Some(mode.to_string());
-            }
-            if let Some(name) = name {
-                existing.name = Some(name.to_string());
-            }
-        } else {
-            overrides.push(PortOverride {
-                port_idx,
-                name: name.map(str::to_string),
-                portconf_id: port_profile_id.map(str::to_string),
-                poe_mode: poe_mode.map(|m| m.to_string()),
-                aggregate_num_ports: None,
-            });
+        let mut changes = Map::new();
+        if let Some(profile) = port_profile_id {
+            changes.insert("portconf_id".to_string(), Value::from(profile));
         }
+        if let Some(mode) = poe_mode {
+            changes.insert("poe_mode".to_string(), Value::from(mode.to_string()));
+        }
+        if let Some(name) = name {
+            changes.insert("name".to_string(), Value::from(name));
+        }
+        apply_port_changes(&mut overrides, port_idx, changes)?;
 
-        let payload = serde_json::json!({
-            "port_overrides": overrides
-        });
-        let _: serde_json::Value = self.client.put(&format!("rest/device/{id}"), &payload).await?;
+        let payload = serde_json::json!({ "port_overrides": overrides });
+        let _: Value = self.client.put(&format!("rest/device/{id}"), &payload).await?;
         Ok(())
     }
 
@@ -264,4 +271,35 @@ impl<'a> DeviceService<'a> {
         let devices = self.list().await?;
         Ok(devices.into_iter().filter(|d| d.is_online()).collect())
     }
+}
+
+/// Apply `changes` to the override of one port and leave all others untouched.
+fn apply_port_changes(
+    overrides: &mut Vec<Value>,
+    port_idx: u32,
+    changes: Map<String, Value>,
+) -> Result<()> {
+    let is_port =
+        |entry: &Value| entry.get("port_idx").and_then(Value::as_u64) == Some(u64::from(port_idx));
+    match overrides.iter().filter(|entry| is_port(entry)).count() {
+        0 => {
+            let mut entry = Map::new();
+            entry.insert("port_idx".to_string(), Value::from(port_idx));
+            entry.extend(changes);
+            overrides.push(Value::Object(entry));
+        }
+        1 => {
+            if let Some(Value::Object(entry)) = overrides.iter_mut().find(|entry| is_port(entry)) {
+                entry.extend(changes);
+            }
+        }
+        // Stacked switches repeat a port index once per unit.
+        _ => {
+            return Err(UnifiError::NotSupported(format!(
+                "port {port_idx} has several overrides on this device; \
+                 change it in the controller"
+            )));
+        }
+    }
+    Ok(())
 }

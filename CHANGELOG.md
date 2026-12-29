@@ -24,6 +24,12 @@ This file records changes that need more context than a commit subject.
 
 ### Fixed
 
+- `DeviceService::set_poe_mode` and `configure_port` no longer erase settings
+  on other switch ports. The controller replaces the whole `port_overrides`
+  list on each write, and the SDK used to send back only the five fields it
+  models, dropping tagged VLANs, 802.1X, storm control, speed, aggregation and
+  mirroring from every overridden port. If you changed ports with an earlier
+  version, compare the switch's port settings with a controller backup.
 - `release.yml` writes the Windows archive's `.sha256` file with an LF line
   ending, like the Unix archives' files. The `0.7.6`
   `unifi-cli-windows-amd64.zip.sha256` asset ends in CRLF, so
