@@ -515,11 +515,11 @@ open_enum! {
     DnsRecordType {
         /// A record (IPv4).
         #[default]
-        A = "A",
+        A = "A" | "a",
         /// AAAA record (IPv6).
-        Aaaa = "AAAA" | "Aaaa",
+        Aaaa = "AAAA" | "Aaaa" | "aaaa",
         /// CNAME record.
-        Cname = "CNAME" | "Cname",
+        Cname = "CNAME" | "Cname" | "cname",
         /// MX record.
         Mx = "MX",
         /// NS record.

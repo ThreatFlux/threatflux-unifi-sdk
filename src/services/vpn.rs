@@ -1,10 +1,14 @@
 //! VPN management service.
 
+use std::net::Ipv6Addr;
+
+use reqwest::Method;
+use serde_json::Value;
 use tracing::instrument;
 
-use crate::client::UnifiClient;
+use crate::client::{ApiScope, UnifiClient, path_segment};
 use crate::error::{Result, UnifiError};
-use crate::models::vpn::{SiteVpn, WireGuardPeer, WireGuardServer};
+use crate::models::vpn::{SiteVpn, VpnRecord, WireGuardPeer, WireGuardServer};
 
 /// Service for managing VPN configurations.
 pub struct VpnService<'a> {
@@ -21,17 +25,19 @@ impl<'a> VpnService<'a> {
     /// List WireGuard servers.
     #[instrument(skip(self))]
     pub async fn list_wireguard_servers(&self) -> Result<Vec<WireGuardServer>> {
-        self.client.get("rest/wg/server").await
+        self.list_networks(|network| {
+            network["purpose"] == "remote-user-vpn" && network["vpn_type"] == "wireguard-server"
+        })
+        .await
     }
 
     /// Get a WireGuard server by ID.
     #[instrument(skip(self))]
     pub async fn get_wireguard_server(&self, id: &str) -> Result<WireGuardServer> {
-        let servers: Vec<WireGuardServer> =
-            self.client.get(&format!("rest/wg/server/{id}")).await?;
-        servers
+        self.list_wireguard_servers()
+            .await?
             .into_iter()
-            .next()
+            .find(|server| server.id.as_deref() == Some(id))
             .ok_or_else(|| UnifiError::NotFound(format!("WireGuard server {id} not found")))
     }
 
@@ -41,11 +47,7 @@ impl<'a> VpnService<'a> {
         &self,
         server: &WireGuardServer,
     ) -> Result<WireGuardServer> {
-        let servers: Vec<WireGuardServer> = self.client.post("rest/wg/server", server).await?;
-        servers
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No server returned".to_string()))
+        self.create_network(server).await
     }
 
     /// Update a WireGuard server.
@@ -55,24 +57,22 @@ impl<'a> VpnService<'a> {
         id: &str,
         server: &WireGuardServer,
     ) -> Result<WireGuardServer> {
-        let servers: Vec<WireGuardServer> =
-            self.client.put(&format!("rest/wg/server/{id}"), server).await?;
-        servers
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No server returned".to_string()))
+        self.update_network(id, server).await
     }
 
     /// Delete a WireGuard server.
     #[instrument(skip(self))]
     pub async fn delete_wireguard_server(&self, id: &str) -> Result<()> {
-        self.client.delete(&format!("rest/wg/server/{id}")).await
+        // Servers share a collection with LANs, so check what the ID names.
+        self.get_wireguard_server(id).await?;
+        self.client.delete(&format!("rest/networkconf/{}", path_segment(id)?)).await
     }
 
     /// List WireGuard peers.
     #[instrument(skip(self))]
     pub async fn list_wireguard_peers(&self) -> Result<Vec<WireGuardPeer>> {
-        self.client.get("rest/wg/peer").await
+        let peers: Vec<Value> = self.client.get_v2("wireguard/users").await?;
+        peers.into_iter().map(WireGuardPeer::from_record).collect()
     }
 
     /// List peers for a specific server.
@@ -81,27 +81,49 @@ impl<'a> VpnService<'a> {
         &self,
         server_id: &str,
     ) -> Result<Vec<WireGuardPeer>> {
-        let peers = self.list_wireguard_peers().await?;
-        Ok(peers.into_iter().filter(|p| p.server_id.as_deref() == Some(server_id)).collect())
+        let path = format!("wireguard/{}/users", path_segment(server_id)?);
+        let query = [("networkId", server_id.to_string())];
+        let peers: Vec<Value> =
+            self.client.request(Method::GET, ApiScope::SiteV2, &path, &query, None).await?;
+        peers
+            .into_iter()
+            .map(|peer| {
+                let mut peer = WireGuardPeer::from_record(peer)?;
+                peer.server_id.get_or_insert_with(|| server_id.to_string());
+                Ok(peer)
+            })
+            .collect()
     }
 
     /// Get a WireGuard peer by ID.
     #[instrument(skip(self))]
     pub async fn get_wireguard_peer(&self, id: &str) -> Result<WireGuardPeer> {
-        let peers: Vec<WireGuardPeer> = self.client.get(&format!("rest/wg/peer/{id}")).await?;
-        peers
+        self.list_wireguard_peers()
+            .await?
             .into_iter()
-            .next()
+            .find(|peer| peer.id.as_deref() == Some(id))
             .ok_or_else(|| UnifiError::NotFound(format!("WireGuard peer {id} not found")))
     }
 
-    /// Create a WireGuard peer.
+    /// Create a WireGuard peer on the server that its `server_id` names.
     #[instrument(skip(self, peer))]
     pub async fn create_wireguard_peer(&self, peer: &WireGuardPeer) -> Result<WireGuardPeer> {
-        let peers: Vec<WireGuardPeer> = self.client.post("rest/wg/peer", peer).await?;
-        peers
+        let server_id = peer_server(peer)?;
+        let path = format!("wireguard/{}/users/batch", path_segment(server_id)?);
+        let created: Option<Value> = self
+            .client
+            .write_v2(Method::POST, &path, &Value::Array(vec![peer.to_record()?]))
+            .await?;
+        if let Some(record) = created {
+            let mut created = WireGuardPeer::from_record(record)?;
+            created.server_id.get_or_insert_with(|| server_id.to_string());
+            return Ok(created);
+        }
+        // Without a record in the reply, find it by its key.
+        self.list_wireguard_peers_for_server(server_id)
+            .await?
             .into_iter()
-            .next()
+            .find(|created| created.public_key == peer.public_key)
             .ok_or_else(|| UnifiError::InvalidResponse("No peer returned".to_string()))
     }
 
@@ -112,21 +134,32 @@ impl<'a> VpnService<'a> {
         id: &str,
         peer: &WireGuardPeer,
     ) -> Result<WireGuardPeer> {
-        let peers: Vec<WireGuardPeer> =
-            self.client.put(&format!("rest/wg/peer/{id}"), peer).await?;
-        peers
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No peer returned".to_string()))
+        let mut peer = peer.clone();
+        peer.id = Some(id.to_string());
+        let path = format!("wireguard/{}/users/batch", path_segment(peer_server(&peer)?)?);
+        let updated: Option<Value> = self
+            .client
+            .write_v2(Method::PUT, &path, &Value::Array(vec![peer.to_record()?]))
+            .await?;
+        updated.map_or(Ok(peer), WireGuardPeer::from_record)
     }
 
     /// Delete a WireGuard peer.
     #[instrument(skip(self))]
     pub async fn delete_wireguard_peer(&self, id: &str) -> Result<()> {
-        self.client.delete(&format!("rest/wg/peer/{id}")).await
+        let peer = self.get_wireguard_peer(id).await?;
+        let path = format!("wireguard/{}/users/batch_delete", path_segment(peer_server(&peer)?)?);
+        let ids = serde_json::json!([id]);
+        let _: Value =
+            self.client.request(Method::POST, ApiScope::SiteV2, &path, &[], Some(&ids)).await?;
+        Ok(())
     }
 
     /// Enable or disable a WireGuard peer.
+    ///
+    /// Returns [`UnifiError::NotSupported`] when the controller has no such
+    /// switch, which is the case for the releases this SDK was checked
+    /// against.
     #[instrument(skip(self))]
     pub async fn set_wireguard_peer_enabled(
         &self,
@@ -141,40 +174,37 @@ impl<'a> VpnService<'a> {
     /// List site-to-site VPNs.
     #[instrument(skip(self))]
     pub async fn list_site_vpns(&self) -> Result<Vec<SiteVpn>> {
-        self.client.get("rest/vpn").await
+        self.list_networks(|network| network["purpose"] == "site-vpn").await
     }
 
     /// Get a site-to-site VPN by ID.
     #[instrument(skip(self))]
     pub async fn get_site_vpn(&self, id: &str) -> Result<SiteVpn> {
-        let vpns: Vec<SiteVpn> = self.client.get(&format!("rest/vpn/{id}")).await?;
-        vpns.into_iter()
-            .next()
+        self.list_site_vpns()
+            .await?
+            .into_iter()
+            .find(|vpn| vpn.id.as_deref() == Some(id))
             .ok_or_else(|| UnifiError::NotFound(format!("Site VPN {id} not found")))
     }
 
     /// Create a site-to-site VPN.
     #[instrument(skip(self, vpn))]
     pub async fn create_site_vpn(&self, vpn: &SiteVpn) -> Result<SiteVpn> {
-        let vpns: Vec<SiteVpn> = self.client.post("rest/vpn", vpn).await?;
-        vpns.into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No VPN returned".to_string()))
+        self.create_network(vpn).await
     }
 
     /// Update a site-to-site VPN.
     #[instrument(skip(self, vpn))]
     pub async fn update_site_vpn(&self, id: &str, vpn: &SiteVpn) -> Result<SiteVpn> {
-        let vpns: Vec<SiteVpn> = self.client.put(&format!("rest/vpn/{id}"), vpn).await?;
-        vpns.into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No VPN returned".to_string()))
+        self.update_network(id, vpn).await
     }
 
     /// Delete a site-to-site VPN.
     #[instrument(skip(self))]
     pub async fn delete_site_vpn(&self, id: &str) -> Result<()> {
-        self.client.delete(&format!("rest/vpn/{id}")).await
+        // VPNs share a collection with LANs, so check what the ID names.
+        self.get_site_vpn(id).await?;
+        self.client.delete(&format!("rest/networkconf/{}", path_segment(id)?)).await
     }
 
     /// Enable or disable a site-to-site VPN.
@@ -185,31 +215,159 @@ impl<'a> VpnService<'a> {
         self.update_site_vpn(id, &vpn).await
     }
 
+    async fn list_networks<T: VpnRecord>(
+        &self,
+        matches: impl Fn(&Value) -> bool + Send,
+    ) -> Result<Vec<T>> {
+        let networks: Vec<Value> = self.client.get("rest/networkconf").await?;
+        networks.into_iter().filter(matches).map(T::from_record).collect()
+    }
+
+    async fn create_network<T: VpnRecord + Sync>(&self, vpn: &T) -> Result<T> {
+        let networks: Vec<Value> = self.client.post("rest/networkconf", &vpn.to_record()?).await?;
+        first_record(networks)
+    }
+
+    async fn update_network<T: VpnRecord + Sync>(&self, id: &str, vpn: &T) -> Result<T> {
+        let path = format!("rest/networkconf/{}", path_segment(id)?);
+        let networks: Vec<Value> = self.client.put(&path, &vpn.to_record()?).await?;
+        first_record(networks)
+    }
+
     /// Get VPN status summary.
     #[instrument(skip(self))]
     pub async fn get_status(&self) -> Result<Vec<serde_json::Value>> {
         self.client.get("stat/vpn").await
     }
 
-    /// Generate WireGuard client configuration for a peer.
+    /// Generate the WireGuard configuration file for a peer.
+    ///
+    /// Uses the site's WAN address as the endpoint and the private key that the
+    /// controller stores for the peer. Use [`Self::wireguard_client_config`] to
+    /// give a DNS name or a key that only the client has.
     #[instrument(skip(self))]
     pub async fn generate_wireguard_peer_config(&self, id: &str) -> Result<String> {
-        let candidates = [
-            format!("rest/wg/peer/{id}/config"),
-            format!("rest/wg/peer/{id}/download"),
-            format!("rest/wg/peer/{id}/configfile"),
-        ];
+        let health: Vec<Value> = self.client.get("stat/health").await?;
+        let wan_ip = health
+            .iter()
+            .filter(|entry| entry["subsystem"] == "wan")
+            .find_map(|entry| entry["wan_ip"].as_str())
+            .filter(|address| !address.is_empty())
+            .ok_or_else(|| {
+                UnifiError::NotFound(
+                    "the site's WAN address is unknown; use wireguard_client_config".to_string(),
+                )
+            })?;
+        self.wireguard_client_config(id, wan_ip, None).await
+    }
 
-        let mut last_err = None;
-        for path in candidates {
-            match self.client.get_raw(&path).await {
-                Ok(config) => return Ok(config),
-                Err(err) => last_err = Some(err),
-            }
-        }
+    /// Generate the WireGuard configuration file for a peer that connects to
+    /// `host`.
+    ///
+    /// `private_key` is needed when the client made its own key pair, because
+    /// the controller then has only the public key.
+    #[instrument(skip(self, private_key))]
+    pub async fn wireguard_client_config(
+        &self,
+        id: &str,
+        host: &str,
+        private_key: Option<&str>,
+    ) -> Result<String> {
+        let peer = self.get_wireguard_peer(id).await?;
+        let server = self.get_wireguard_server(peer_server(&peer)?).await?;
+        client_config(&server, &peer, host, private_key)
+    }
+}
 
-        Err(last_err.unwrap_or_else(|| {
-            UnifiError::NotFound(format!("WireGuard peer {id} config not found"))
-        }))
+/// The server that a peer belongs to.
+fn peer_server(peer: &WireGuardPeer) -> Result<&str> {
+    peer.server_id.as_deref().filter(|id| !id.is_empty()).ok_or_else(|| {
+        UnifiError::InvalidInput(format!("WireGuard peer {:?} has no server_id", peer.name))
+    })
+}
+
+fn first_record<T: VpnRecord>(records: Vec<Value>) -> Result<T> {
+    let record = records
+        .into_iter()
+        .next()
+        .ok_or_else(|| UnifiError::InvalidResponse("No VPN record returned".to_string()))?;
+    T::from_record(record)
+}
+
+/// Write a WireGuard configuration file for the client side of a peer.
+fn client_config(
+    server: &WireGuardServer,
+    peer: &WireGuardPeer,
+    host: &str,
+    private_key: Option<&str>,
+) -> Result<String> {
+    let missing = |what: &str| UnifiError::InvalidInput(format!("{what} is unknown"));
+    let private_key = private_key
+        .or(peer.private_key.as_deref())
+        .ok_or_else(|| missing("the peer's private key"))?;
+    let public_key =
+        server.public_key.as_deref().ok_or_else(|| missing("the server's public key"))?;
+    let addresses: Vec<String> = [(&peer.interface_ip, 32), (&peer.interface_ipv6, 128)]
+        .into_iter()
+        .filter_map(|(address, prefix)| {
+            address.as_ref().map(|address| {
+                if address.contains('/') { address.clone() } else { format!("{address}/{prefix}") }
+            })
+        })
+        .collect();
+    if addresses.is_empty() {
+        return Err(missing("the peer's tunnel address"));
+    }
+    let host = if host.parse::<Ipv6Addr>().is_ok() { format!("[{host}]") } else { host.into() };
+    let routes = if server.allowed_networks.is_empty() {
+        "0.0.0.0/0, ::/0".to_string()
+    } else {
+        server.allowed_networks.join(", ")
+    };
+
+    let mut lines = vec![
+        "[Interface]".to_string(),
+        format!("PrivateKey = {private_key}"),
+        format!("Address = {}", addresses.join(", ")),
+    ];
+    if !server.dns_servers.is_empty() {
+        lines.push(format!("DNS = {}", server.dns_servers.join(", ")));
+    }
+    lines.extend([String::new(), "[Peer]".to_string(), format!("PublicKey = {public_key}")]);
+    if let Some(key) = &peer.preshared_key {
+        lines.push(format!("PresharedKey = {key}"));
+    }
+    lines.push(format!("AllowedIPs = {routes}"));
+    lines.push(format!("Endpoint = {host}:{}", server.port));
+    if let Some(seconds) = peer.persistent_keepalive {
+        lines.push(format!("PersistentKeepalive = {seconds}"));
+    }
+    if lines.iter().any(|line| line.contains(['\n', '\r'])) {
+        return Err(UnifiError::InvalidInput("a value has a line break in it".to_string()));
+    }
+    Ok(lines.join("\n") + "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_config_has_what_the_client_needs() {
+        let mut server =
+            WireGuardServer::new("VPN", "10.9.0.1/24").with_dns(vec!["10.9.0.1".to_string()]);
+        server.public_key = Some("server-public".to_string());
+        let mut peer = WireGuardPeer::new("Phone", "peer-public").with_preshared_key("shared");
+        peer.interface_ip = Some("10.9.0.2".to_string());
+
+        assert!(client_config(&server, &peer, "vpn.example.com", None).is_err());
+        assert_eq!(
+            client_config(&server, &peer, "2001:db8::1", Some("private")).unwrap(),
+            "[Interface]\nPrivateKey = private\nAddress = 10.9.0.2/32\nDNS = 10.9.0.1\n\n\
+             [Peer]\nPublicKey = server-public\nPresharedKey = shared\n\
+             AllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = [2001:db8::1]:51820\n\
+             PersistentKeepalive = 25\n"
+        );
+        assert!(client_config(&server, &peer, "a\nPostUp = x", Some("private")).is_err());
     }
 }

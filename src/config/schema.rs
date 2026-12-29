@@ -498,7 +498,7 @@ pub struct WireGuardClientConfig {
     pub assigned_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_ips: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
@@ -549,6 +549,15 @@ pub struct DnsRecordConfig {
     pub record_type: crate::types::DnsRecordType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<u32>,
+    /// Priority of an MX or SRV record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u16>,
+    /// Weight of an SRV record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u16>,
+    /// Port of an SRV record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -669,36 +678,20 @@ impl TrafficRuleConfig {
             }
         }
 
-        match &self.matching_target {
-            MatchingTargetConfig::AllTraffic => {
-                rule.matching_target = "all_traffic".to_string();
-            }
-            MatchingTargetConfig::App { app_id } => {
-                rule.matching_target = "app".to_string();
-                rule.app_ids = vec![app_id.clone()];
-            }
+        rule = match &self.matching_target {
+            MatchingTargetConfig::AllTraffic => rule,
+            MatchingTargetConfig::App { app_id } => rule.blocking_apps(vec![app_id.clone()]),
             MatchingTargetConfig::AppCategory { category_id } => {
-                rule.matching_target = "app_category".to_string();
-                rule.app_category_ids = vec![category_id.clone()];
+                rule.blocking_categories(vec![category_id.clone()])
             }
-            MatchingTargetConfig::Domain { domains } => {
-                rule.matching_target = "domain".to_string();
-                rule.domains.clone_from(domains);
-            }
-            MatchingTargetConfig::IpAddress { addresses } => {
-                rule.matching_target = "ip_address".to_string();
-                rule.ip_addresses.clone_from(addresses);
-            }
-            MatchingTargetConfig::Region { regions } => {
-                rule.matching_target = "region".to_string();
-                rule.regions.clone_from(regions);
-            }
-        }
+            MatchingTargetConfig::Domain { domains } => rule.blocking_domains(domains.clone()),
+            MatchingTargetConfig::IpAddress { addresses } => rule.blocking_ips(addresses.clone()),
+            MatchingTargetConfig::Region { regions } => rule.blocking_regions(regions.clone()),
+        };
 
         if let Some(schedule) = &self.schedule {
-            rule.schedule_days.clone_from(&schedule.days);
-            rule.schedule_start = Some(schedule.start_time.clone());
-            rule.schedule_end = Some(schedule.end_time.clone());
+            rule =
+                rule.with_schedule(schedule.days.clone(), &schedule.start_time, &schedule.end_time);
         }
 
         rule
@@ -728,11 +721,8 @@ impl WireGuardConfig {
             .map(|client| {
                 let mut peer = WireGuardPeer::new(client.name.clone(), client.public_key.clone());
                 peer.preshared_key.clone_from(&client.preshared_key);
-                peer.allowed_ips = if client.allowed_ips.is_empty() {
-                    client.assigned_ip.clone().map(|ip| vec![ip]).unwrap_or_default()
-                } else {
-                    client.allowed_ips.clone()
-                };
+                peer.interface_ip.clone_from(&client.assigned_ip);
+                peer.allowed_ips.clone_from(&client.allowed_ips);
                 peer.enabled = client.enabled;
                 peer
             })
@@ -745,7 +735,11 @@ impl SiteToSiteConfig {
     pub fn to_model(&self) -> SiteVpn {
         let mut vpn = SiteVpn::new(self.name.clone(), self.remote_ip.clone().unwrap_or_default());
         vpn.enabled = self.enabled;
-        vpn.vpn_type = self.vpn_type;
+        // A tunnel to a given address is an IPsec one; `auto` links two sites
+        // of the same controller.
+        if self.remote_ip.is_none() || self.vpn_type != SiteVpnType::Auto {
+            vpn.vpn_type = self.vpn_type;
+        }
         vpn.remote_subnets.clone_from(&self.remote_subnets);
         vpn.local_subnets.clone_from(&self.local_subnets);
         vpn.psk.clone_from(&self.psk);
@@ -773,6 +767,9 @@ impl DnsRecordConfig {
         let mut record = DnsRecord::a_record(self.key.clone(), self.value.clone());
         record.record_type = self.record_type;
         record.ttl = self.ttl;
+        record.priority = self.priority;
+        record.weight = self.weight;
+        record.port = self.port;
         record
     }
 }

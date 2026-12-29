@@ -8,10 +8,11 @@ use tracing::warn;
 
 use crate::client::UnifiClient;
 use crate::config::schema::{
-    ClientsConfig, DnsConfig, FirewallRuleConfig, NetworkConfig, UnifiDeclarativeConfig,
-    WireGuardConfig,
+    ClientsConfig, DnsConfig, FirewallRuleConfig, NetworkConfig, TrafficRuleConfig,
+    UnifiDeclarativeConfig, WireGuardConfig,
 };
 use crate::error::{Result, UnifiError};
+use crate::models::vpn::VpnRecord;
 use crate::models::{
     Client, ClientGroup, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, Network,
     PortForward, SiteVpn, TrafficRule, WireGuardPeer, WireGuardServer,
@@ -148,7 +149,7 @@ async fn apply_all(
     let firewall_groups = sync_firewall_groups(client, config, options, report).await?;
     sync_firewall_rules(client, config, options, report, &networks, &firewall_groups).await?;
     sync_port_forwards(client, config, options, report).await?;
-    sync_traffic_rules(client, config, options, report).await?;
+    sync_traffic_rules(client, config, options, report, &networks).await?;
     sync_vpn(client, config, options, report).await?;
     sync_dhcp_reservations(client, config, options, report, &networks).await?;
     sync_dns(client, config, options, report).await?;
@@ -598,6 +599,7 @@ async fn sync_traffic_rules(
     config: &UnifiDeclarativeConfig,
     options: SyncOptions,
     report: &mut SyncReport,
+    network_ids: &HashMap<String, String>,
 ) -> Result<()> {
     if config.traffic_rules.is_empty() && !options.prune {
         return Ok(());
@@ -607,9 +609,25 @@ async fn sync_traffic_rules(
     let by_desc: HashMap<String, TrafficRule> =
         existing.into_iter().map(|rule| (rule.description.clone(), rule)).collect();
 
-    let seen = upsert_traffic_rules(&service, config, options, report, &by_desc).await?;
+    let seen =
+        upsert_traffic_rules(&service, config, options, report, &by_desc, network_ids).await?;
     prune_traffic_rules(&service, options, report, &by_desc, &seen).await?;
     Ok(())
+}
+
+fn traffic_rule_model(
+    config: &TrafficRuleConfig,
+    network_ids: &HashMap<String, String>,
+) -> Result<TrafficRule> {
+    let mut rule = config.to_model();
+    let owner = format!("traffic rule {:?}", config.description);
+    for network in rule.target_devices.iter_mut().filter_map(|target| target.network_id.as_mut()) {
+        check_reference(&owner, "network", network, network_ids)?;
+        if let Some(id) = network_ids.get(network) {
+            network.clone_from(id);
+        }
+    }
+    Ok(rule)
 }
 
 async fn upsert_traffic_rules(
@@ -618,10 +636,11 @@ async fn upsert_traffic_rules(
     options: SyncOptions,
     report: &mut SyncReport,
     by_desc: &HashMap<String, TrafficRule>,
+    network_ids: &HashMap<String, String>,
 ) -> Result<HashSet<String>> {
     let mut seen = HashSet::new();
     for desired in &config.traffic_rules {
-        let desired_model = desired.to_model();
+        let desired_model = traffic_rule_model(desired, network_ids)?;
         if let Some(current) = by_desc.get(&desired.description) {
             seen.insert(current.description.clone());
             if let Some(update) = Desired::new(&desired_model)?.update(current)? {
@@ -673,6 +692,8 @@ async fn prune_traffic_rules(
     }
     for (desc, current) in by_desc {
         if !seen.contains(desc)
+            // Leave rules alone that a config can't hold.
+            && traffic_rule_config(current, &HashMap::new()).is_some()
             && let Some(id) = current.id.clone()
         {
             report.changes.push(SyncChange {
@@ -693,6 +714,15 @@ async fn prune_traffic_rules(
     Ok(())
 }
 
+/// Compare VPN records as the controller stores them.
+fn updated_vpn<T: VpnRecord>(desired: &T, current: &T, unmanaged: &[&str]) -> Result<Option<T>> {
+    Desired::new(&desired.to_record()?)?
+        .without(unmanaged)
+        .update(&current.to_record()?)?
+        .map(T::from_record)
+        .transpose()
+}
+
 async fn sync_vpn(
     client: &UnifiClient,
     config: &UnifiDeclarativeConfig,
@@ -708,6 +738,9 @@ async fn sync_vpn(
         sync_wireguard(client, wireguard, options, report).await?;
     }
 
+    if vpn_config.site_to_site.is_empty() && !options.prune {
+        return Ok(());
+    }
     let existing = service.list_site_vpns().await?;
     let by_name: HashMap<String, SiteVpn> =
         existing.into_iter().map(|vpn| (vpn.name.clone(), vpn)).collect();
@@ -715,9 +748,10 @@ async fn sync_vpn(
 
     for desired in &vpn_config.site_to_site {
         let desired_model = desired.to_model();
+        desired_model.to_record()?;
         if let Some(current) = by_name.get(&desired.name) {
             seen.insert(current.name.clone());
-            if let Some(update) = Desired::new(&desired_model)?.update(current)? {
+            if let Some(update) = updated_vpn(&desired_model, current, &[])? {
                 report.changes.push(SyncChange {
                     resource: ResourceKind::SiteVpn,
                     name: desired.name.clone(),
@@ -800,11 +834,19 @@ async fn sync_wireguard_server(
         existing_servers.into_iter().map(|server| (server.name.clone(), server)).collect();
 
     let desired_server = wireguard.to_server();
+    desired_server.to_record()?;
     let server_name = desired_server.name.clone();
     let current = by_name.get(&server_name);
 
+    // Without DNS servers in the config, leave those of the controller.
+    let unmanaged: &[&str] = if wireguard.dns.is_empty() {
+        &["dhcpd_dns_enabled", "dhcpd_dns_1", "dhcpd_dns_2", "dhcpd_dns_3", "dhcpd_dns_4"]
+    } else {
+        &[]
+    };
+
     if let Some(current) = current {
-        if let Some(update) = Desired::new(&desired_server)?.update(current)? {
+        if let Some(update) = updated_vpn(&desired_server, current, unmanaged)? {
             report.changes.push(SyncChange {
                 resource: ResourceKind::WireGuardServer,
                 name: server_name.clone(),
@@ -851,7 +893,12 @@ async fn sync_wireguard_peers(
     options: SyncOptions,
     report: &mut SyncReport,
 ) -> Result<()> {
-    let existing_peers = service.list_wireguard_peers().await?;
+    // Peers of other servers are not this config's to change. A server that
+    // the plan only creates has none.
+    let existing_peers = match &server_id {
+        Some(server_id) => service.list_wireguard_peers_for_server(server_id).await?,
+        None => Vec::new(),
+    };
     let peers_by_name: HashMap<String, WireGuardPeer> =
         existing_peers.into_iter().map(|peer| (peer.name.clone(), peer)).collect();
     let mut seen = HashSet::new();
@@ -860,9 +907,11 @@ async fn sync_wireguard_peers(
         if let Some(server_id) = server_id.as_ref() {
             desired_peer.server_id = Some(server_id.clone());
         }
+        // Reject what the controller can't store before anything is written.
+        desired_peer.to_record()?;
         if let Some(current) = peers_by_name.get(&desired_peer.name) {
             seen.insert(current.name.clone());
-            if let Some(update) = Desired::new(&desired_peer)?.update(current)? {
+            if let Some(update) = updated_vpn(&desired_peer, current, &[])? {
                 report.changes.push(SyncChange {
                     resource: ResourceKind::WireGuardPeer,
                     name: desired_peer.name.clone(),
@@ -1015,15 +1064,34 @@ async fn sync_dns(
 
     let service = DnsService::new(client);
     let existing = service.list().await?;
-    let by_key: HashMap<String, DnsRecord> =
-        existing.into_iter().map(|record| (record.key.clone(), record)).collect();
     let mut seen = HashSet::new();
 
     for desired in &dns.records {
         let desired_model = desired.to_model();
-        if let Some(current) = by_key.get(&desired.key) {
-            seen.insert(current.key.clone());
-            if let Some(update) = Desired::new(&desired_model)?.update(current)? {
+        // A name can have several records of one type.
+        let same_name = |record: &&DnsRecord| {
+            record.key == desired_model.key && record.record_type == desired_model.record_type
+        };
+        let current = existing
+            .iter()
+            .filter(same_name)
+            .find(|record| record.value == desired_model.value)
+            .or_else(|| {
+                existing.iter().filter(same_name).find(|record| {
+                    !seen.contains(&record.id)
+                        && !dns.records.iter().any(|other| {
+                            other.key == record.key
+                                && other.record_type == record.record_type
+                                && other.value == record.value
+                        })
+                })
+            });
+        if let Some(current) = current {
+            seen.insert(current.id.clone());
+            // Config records have no switch, so a disabled record stays so.
+            if let Some(update) =
+                Desired::new(&desired_model)?.without(&["enabled"]).update(current)?
+            {
                 report.changes.push(SyncChange {
                     resource: ResourceKind::DnsRecord,
                     name: desired.key.clone(),
@@ -1059,25 +1127,30 @@ async fn sync_dns(
     }
 
     if options.prune {
-        for (key, current) in by_key {
-            if !seen.contains(&key)
+        for current in &existing {
+            if !seen.contains(&current.id)
                 && let Some(id) = current.id.clone()
             {
                 report.changes.push(SyncChange {
                     resource: ResourceKind::DnsRecord,
-                    name: key.clone(),
+                    name: current.key.clone(),
                     action: SyncAction::Delete,
                     details: None,
                 });
                 if !options.dry_run {
                     report.rollback.push(RollbackAction::Upsert {
                         resource: ResourceKind::DnsRecord,
-                        payload: serde_json::to_value(&current).map_err(UnifiError::JsonError)?,
+                        payload: serde_json::to_value(current).map_err(UnifiError::JsonError)?,
                     });
                     service.delete(&id).await?;
                 }
             }
         }
+    }
+
+    if options.dry_run && (!dns.upstream.is_empty() || dns.filtering.is_some()) {
+        // Fail in the plan if the settings can't be read.
+        service.get_settings().await?;
     }
 
     if !dns.upstream.is_empty() && !options.dry_run {
@@ -1594,40 +1667,107 @@ fn export_port_forwards(
 }
 
 fn export_traffic_rules(
-    traffic_rules: Vec<TrafficRule>,
-) -> Vec<crate::config::schema::TrafficRuleConfig> {
+    traffic_rules: &[TrafficRule],
+    networks: &HashMap<String, String>,
+) -> Vec<TrafficRuleConfig> {
     traffic_rules
-        .into_iter()
-        .map(|rule| {
-            let schedule = if rule.schedule_days.is_empty() {
-                None
-            } else {
-                Some(crate::config::schema::ScheduleConfig {
-                    days: rule.schedule_days,
-                    start_time: rule.schedule_start.unwrap_or_else(|| "00:00".to_string()),
-                    end_time: rule.schedule_end.unwrap_or_else(|| "23:59".to_string()),
-                })
-            };
-            crate::config::schema::TrafficRuleConfig {
-                description: rule.description,
-                enabled: rule.enabled,
-                action: match rule.action.as_str() {
-                    "ALLOW" => crate::config::schema::TrafficActionConfig::Allow,
-                    "RATE_LIMIT" => crate::config::schema::TrafficActionConfig::Limit,
-                    _ => crate::config::schema::TrafficActionConfig::Block,
-                },
-                matching_target: crate::config::schema::MatchingTargetConfig::AllTraffic,
-                target_devices: crate::config::schema::TargetDevicesConfig::AllClients,
-                schedule,
-                bandwidth_limit: rule.bandwidth_limit.map(|limit| {
-                    crate::config::schema::BandwidthLimitConfig {
-                        download_kbps: limit.download_kbps,
-                        upload_kbps: limit.upload_kbps,
-                    }
-                }),
+        .iter()
+        .filter_map(|rule| {
+            let config = traffic_rule_config(rule, networks);
+            if config.is_none() {
+                warn!("Not exporting traffic rule {:?}: a config can't hold it", rule.description);
             }
+            config
         })
         .collect()
+}
+
+/// Describe a traffic rule in a config, or return `None` if the config could
+/// only describe a different rule.
+fn traffic_rule_config(
+    rule: &TrafficRule,
+    networks: &HashMap<String, String>,
+) -> Option<TrafficRuleConfig> {
+    use crate::config::schema::{
+        BandwidthLimitConfig, MatchingTargetConfig, ScheduleConfig, TargetDevicesConfig,
+        TrafficActionConfig,
+    };
+
+    let limit = rule.bandwidth_limit.as_ref().filter(|limit| limit.enabled);
+    let action = match (rule.action.as_str(), limit) {
+        ("BLOCK", None) => TrafficActionConfig::Block,
+        ("ALLOW", None) => TrafficActionConfig::Allow,
+        ("RATE_LIMIT", Some(_)) => TrafficActionConfig::Limit,
+        _ => return None,
+    };
+    let [target] = rule.target_devices.as_slice() else {
+        return None;
+    };
+    let target_devices = match (target.target_type.as_str(), &target.network_id, &target.client_mac)
+    {
+        ("ALL_CLIENTS", _, _) => TargetDevicesConfig::AllClients,
+        ("NETWORK", Some(id), _) => {
+            TargetDevicesConfig::Network { network: name_of(id.clone(), networks) }
+        }
+        ("CLIENT", _, Some(mac)) => TargetDevicesConfig::Client { mac: mac.clone() },
+        _ => return None,
+    };
+    let matching_target = match rule.matching_target.as_str() {
+        "INTERNET" => MatchingTargetConfig::AllTraffic,
+        "APP" => {
+            let [app] = rule.app_ids.as_slice() else { return None };
+            MatchingTargetConfig::App { app_id: app.to_string() }
+        }
+        "APP_CATEGORY" => {
+            let [category] = rule.app_category_ids.as_slice() else { return None };
+            MatchingTargetConfig::AppCategory { category_id: category.to_string() }
+        }
+        "DOMAIN" if rule.domains.iter().all(|d| d.ports.is_empty() && d.port_ranges.is_empty()) => {
+            MatchingTargetConfig::Domain {
+                domains: rule.domains.iter().map(|domain| domain.domain.clone()).collect(),
+            }
+        }
+        "IP" if rule
+            .ip_addresses
+            .iter()
+            .all(|address| address.ports.is_empty() && address.port_ranges.is_empty())
+            && rule
+                .extra
+                .get("ip_ranges")
+                .and_then(|ranges| ranges.as_array())
+                .is_none_or(Vec::is_empty) =>
+        {
+            MatchingTargetConfig::IpAddress {
+                addresses: rule.ip_addresses.iter().map(|ip| ip.ip_or_subnet.clone()).collect(),
+            }
+        }
+        "REGION" => MatchingTargetConfig::Region { regions: rule.regions.clone() },
+        _ => return None,
+    };
+    let schedule = match &rule.schedule {
+        None => None,
+        Some(schedule) if schedule.mode == "ALWAYS" => None,
+        Some(schedule) if schedule.mode == "EVERY_WEEK" && schedule.time_all_day != Some(true) => {
+            Some(ScheduleConfig {
+                days: schedule.repeat_on_days.clone(),
+                start_time: schedule.time_range_start.clone()?,
+                end_time: schedule.time_range_end.clone()?,
+            })
+        }
+        Some(_) => return None,
+    };
+    Some(TrafficRuleConfig {
+        description: rule.description.clone(),
+        enabled: rule.enabled,
+        action,
+        matching_target,
+        target_devices,
+        schedule,
+        bandwidth_limit: limit.map(|limit| BandwidthLimitConfig {
+            download_kbps: limit.download_kbps,
+            upload_kbps: limit.upload_kbps,
+        }),
+    })
 }
 
 fn export_vpn(
@@ -1635,14 +1775,18 @@ fn export_vpn(
     wireguard_peers: &[WireGuardPeer],
     site_vpns: Vec<SiteVpn>,
 ) -> crate::config::schema::VpnConfig {
+    if wireguard_servers.len() > 1 {
+        warn!("Exporting only the first of {} WireGuard servers", wireguard_servers.len());
+    }
     let wireguard = wireguard_servers.first().map(|server| {
         let allowed_ips = wireguard_peers
             .iter()
+            .filter(|peer| peer.server_id == server.id)
             .map(|peer| crate::config::schema::WireGuardClientConfig {
                 name: peer.name.clone(),
                 public_key: peer.public_key.clone(),
                 preshared_key: peer.preshared_key.clone(),
-                assigned_ip: peer.allowed_ips.first().cloned(),
+                assigned_ip: peer.interface_ip.clone(),
                 allowed_ips: peer.allowed_ips.clone(),
                 enabled: peer.enabled,
             })
@@ -1739,6 +1883,9 @@ async fn export_dns_config(
                     value: record.value,
                     record_type: record.record_type,
                     ttl: record.ttl,
+                    priority: record.priority,
+                    weight: record.weight,
+                    port: record.port,
                 })
                 .collect(),
             upstream,
@@ -1786,7 +1933,7 @@ pub async fn export_config(client: &UnifiClient) -> Result<UnifiDeclarativeConfi
         firewall_groups: export_firewall_groups(firewall_groups),
         firewall: firewall_config,
         port_forward: export_port_forwards(port_forwards),
-        traffic_rules: export_traffic_rules(traffic_rules),
+        traffic_rules: export_traffic_rules(&traffic_rules, &network_names),
         vpn: Some(export_vpn(&wireguard_servers, &wireguard_peers, site_vpns)),
         dhcp_reservations: export_dhcp_reservations(dhcp_reservations, &network_names),
         dns: dns_settings,

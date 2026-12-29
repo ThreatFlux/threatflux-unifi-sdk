@@ -537,6 +537,37 @@ impl UnifiClient {
         self.call(method, url, body).await
     }
 
+    /// Write a record through the v2 API and return it.
+    ///
+    /// The v2 API replies with the record itself, a list that holds it, or
+    /// nothing. `None` is a reply without a record.
+    pub(crate) async fn write_v2<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &Value,
+    ) -> Result<Option<T>> {
+        let reply = self.request(method, ApiScope::SiteV2, path, &[], Some(body)).await?;
+        let record = match reply {
+            Value::Array(records) => records.into_iter().next().unwrap_or_default(),
+            record => record,
+        };
+        if record.as_object().is_some_and(|fields| fields.contains_key("_id")) {
+            Ok(Some(serde_json::from_value(record)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) async fn get_v2<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.request(Method::GET, ApiScope::SiteV2, path, &[], None).await
+    }
+
+    pub(crate) async fn delete_v2(&self, path: &str) -> Result<()> {
+        let _: Value = self.request(Method::DELETE, ApiScope::SiteV2, path, &[], None).await?;
+        Ok(())
+    }
+
     /// Download a file, such as a backup archive.
     #[instrument(skip(self), fields(path = %path))]
     pub async fn get_bytes(&self, scope: ApiScope, path: &str) -> Result<Vec<u8>> {

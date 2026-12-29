@@ -1,0 +1,134 @@
+use super::*;
+use threatflux_unifi_sdk::{
+    SiteVpn, SiteVpnType, UnifiError, VpnService, WireGuardPeer, WireGuardServer,
+};
+
+fn networks() -> Value {
+    json!([
+        { "_id": "lan", "name": "LAN", "purpose": "corporate" },
+        { "_id": "wg", "name": "Home VPN", "enabled": true, "purpose": "remote-user-vpn",
+          "vpn_type": "wireguard-server", "ip_subnet": "10.9.0.1/24", "local_port": 51820,
+          "x_wireguard_private_key": "server-private", "wireguard_public_key": "server-public",
+          "dhcpd_dns_enabled": true, "dhcpd_dns_1": "10.9.0.1", "dhcpd_dns_2": "",
+          "wireguard_interface": "wan" },
+        { "_id": "l2tp", "name": "L2TP", "purpose": "remote-user-vpn", "vpn_type": "l2tp-server" },
+        { "_id": "s2s", "name": "Office", "enabled": true, "purpose": "site-vpn",
+          "vpn_type": "ipsec-vpn", "ipsec_peer_ip": "203.0.113.1", "ipsec_key_exchange": "ikev1",
+          "remote_vpn_subnets": ["10.2.0.0/24"], "x_ipsec_pre_shared_key": "psk",
+          "ipsec_dh_group": 14 }
+    ])
+}
+
+fn peer() -> Value {
+    json!({ "_id": "p1", "networkId": "wg", "name": "Phone", "interface_ip": "10.9.0.2",
+            "interface_ipv6": "", "public_key": "peer-public", "preshared_key": "",
+            "allowed_ips": [] })
+}
+
+#[tokio::test]
+async fn servers_and_tunnels_are_network_records() {
+    let server = unifi_os().await;
+    reply(&server, GET, format!("{SITE}/rest/networkconf"), envelope(networks())).await;
+    let update = server
+        .mock_async(|when, then| {
+            when.method(PUT).path(format!("{SITE}/rest/networkconf/s2s")).json_body(json!({
+                "_id": "s2s", "name": "Office", "enabled": false, "purpose": "site-vpn",
+                "vpn_type": "ipsec-vpn", "ipsec_peer_ip": "203.0.113.1",
+                "ipsec_key_exchange": "ikev1", "remote_vpn_subnets": ["10.2.0.0/24"],
+                "x_ipsec_pre_shared_key": "psk", "ipsec_dh_group": 14
+            }));
+            then.status(200).json_body(envelope(json!([networks()[3]])));
+        })
+        .await;
+    let create = server
+        .mock_async(|when, then| {
+            when.method(POST).path(format!("{SITE}/rest/networkconf")).json_body_includes(
+                r#"{"name":"New","purpose":"remote-user-vpn","vpn_type":"wireguard-server",
+                    "ip_subnet":"10.8.0.1/24","local_port":51821,"dhcpd_dns_enabled":true,
+                    "dhcpd_dns_1":"1.1.1.1","dhcpd_dns_2":""}"#,
+            );
+            then.status(200).json_body(envelope(json!([networks()[1]])));
+        })
+        .await;
+    let client = connect(&server).await;
+    let vpn = VpnService::new(&client);
+
+    let servers = vpn.list_wireguard_servers().await.unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].address, "10.9.0.1/24");
+    assert_eq!(servers[0].dns_servers, ["10.9.0.1"]);
+
+    let tunnel = vpn.get_site_vpn("s2s").await.unwrap();
+    assert_eq!((tunnel.vpn_type, tunnel.ike_version), (SiteVpnType::Manual, 1));
+    vpn.set_site_vpn_enabled("s2s", false).await.unwrap();
+    update.assert_async().await;
+
+    let new = WireGuardServer::new("New", "10.8.0.1/24")
+        .with_port(51821)
+        .with_dns(vec!["1.1.1.1".to_string()]);
+    vpn.create_wireguard_server(&new).await.unwrap();
+    create.assert_async().await;
+
+    // A LAN has the same kind of ID and must not be deleted as a VPN.
+    assert!(matches!(vpn.delete_site_vpn("lan").await.unwrap_err(), UnifiError::NotFound(_)));
+    let restricted =
+        SiteVpn::new("Branch", "203.0.113.2").with_local_subnets(vec!["10.0.0.0/24".to_string()]);
+    let err = vpn.create_site_vpn(&restricted).await.unwrap_err();
+    assert!(matches!(err, UnifiError::NotSupported(_)), "{err}");
+}
+
+#[tokio::test]
+async fn peers_use_the_v2_api() {
+    let server = unifi_os().await;
+    reply(&server, GET, format!("{SITE}/rest/networkconf"), envelope(networks())).await;
+    reply(
+        &server,
+        GET,
+        format!("{SITE}/stat/health"),
+        envelope(json!([{ "subsystem": "wlan" }, { "subsystem": "wan", "wan_ip": "203.0.113.9" }])),
+    )
+    .await;
+    reply(&server, GET, format!("{SITE_V2}/wireguard/users"), json!([peer()])).await;
+    let create = server
+        .mock_async(|when, then| {
+            when.method(POST).path(format!("{SITE_V2}/wireguard/wg/users/batch")).json_body(
+                json!([{
+                    "networkId": "wg", "name": "Laptop", "public_key": "laptop-public",
+                    "interface_ip": "10.9.0.3", "allowed_ips": ["192.168.7.0/24"]
+                }]),
+            );
+            then.status(200).json_body(json!([{
+                "_id": "p2", "name": "Laptop", "public_key": "laptop-public",
+                "interface_ip": "10.9.0.3", "allowed_ips": ["192.168.7.0/24"]
+            }]));
+        })
+        .await;
+    let delete = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(format!("{SITE_V2}/wireguard/wg/users/batch_delete"))
+                .json_body(json!(["p1"]));
+            then.status(200);
+        })
+        .await;
+    let client = connect(&server).await;
+    let vpn = VpnService::new(&client);
+
+    let mut laptop = WireGuardPeer::new("Laptop", "laptop-public")
+        .with_allowed_ips(vec!["10.9.0.3/32".to_string(), "192.168.7.0/24".to_string()]);
+    assert!(vpn.create_wireguard_peer(&laptop).await.is_err(), "no server given");
+    laptop.server_id = Some("wg".to_string());
+    let created = vpn.create_wireguard_peer(&laptop).await.unwrap();
+    assert_eq!((created.id.as_deref(), created.server_id.as_deref()), (Some("p2"), Some("wg")));
+    create.assert_async().await;
+
+    let err = vpn.set_wireguard_peer_enabled("p1", false).await.unwrap_err();
+    assert!(matches!(err, UnifiError::NotSupported(_)), "{err}");
+    let err = vpn.generate_wireguard_peer_config("p1").await.unwrap_err();
+    assert!(err.to_string().contains("private key"), "{err}");
+    let config = vpn.wireguard_client_config("p1", "vpn.example.com", Some("mine")).await.unwrap();
+    assert!(config.contains("Endpoint = vpn.example.com:51820"), "{config}");
+
+    vpn.delete_wireguard_peer("p1").await.unwrap();
+    delete.assert_async().await;
+}

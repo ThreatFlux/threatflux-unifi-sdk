@@ -1,8 +1,9 @@
 //! Traffic rule management service.
 
+use reqwest::Method;
 use tracing::instrument;
 
-use crate::client::UnifiClient;
+use crate::client::{UnifiClient, path_segment};
 use crate::error::{Result, UnifiError};
 use crate::models::traffic::TrafficRule;
 use crate::types::Timeframe;
@@ -22,44 +23,44 @@ impl<'a> TrafficService<'a> {
     /// List all traffic rules.
     #[instrument(skip(self))]
     pub async fn list(&self) -> Result<Vec<TrafficRule>> {
-        self.client.get("rest/trafficrule").await
+        self.client.get_v2("trafficrules").await
     }
 
     /// Get a traffic rule by ID.
     #[instrument(skip(self))]
     pub async fn get(&self, id: &str) -> Result<TrafficRule> {
-        let rules: Vec<TrafficRule> = self.client.get(&format!("rest/trafficrule/{id}")).await?;
-        rules
+        // The API has no path for reading one rule.
+        self.list()
+            .await?
             .into_iter()
-            .next()
+            .find(|rule| rule.id.as_deref() == Some(id))
             .ok_or_else(|| UnifiError::NotFound(format!("Traffic rule {id} not found")))
     }
 
     /// Create a traffic rule.
     #[instrument(skip(self, rule))]
     pub async fn create(&self, rule: &TrafficRule) -> Result<TrafficRule> {
-        let rules: Vec<TrafficRule> = self.client.post("rest/trafficrule", rule).await?;
-        rules
-            .into_iter()
-            .next()
+        let body = serde_json::to_value(rule)?;
+        self.client
+            .write_v2(Method::POST, "trafficrules", &body)
+            .await?
             .ok_or_else(|| UnifiError::InvalidResponse("No rule returned".to_string()))
     }
 
     /// Update a traffic rule.
     #[instrument(skip(self, rule))]
     pub async fn update(&self, id: &str, rule: &TrafficRule) -> Result<TrafficRule> {
-        let rules: Vec<TrafficRule> =
-            self.client.put(&format!("rest/trafficrule/{id}"), rule).await?;
-        rules
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No rule returned".to_string()))
+        let mut rule = rule.clone();
+        rule.id = Some(id.to_string());
+        let path = format!("trafficrules/{}", path_segment(id)?);
+        let body = serde_json::to_value(&rule)?;
+        Ok(self.client.write_v2(Method::PUT, &path, &body).await?.unwrap_or(rule))
     }
 
     /// Delete a traffic rule.
     #[instrument(skip(self))]
     pub async fn delete(&self, id: &str) -> Result<()> {
-        self.client.delete(&format!("rest/trafficrule/{id}")).await
+        self.client.delete_v2(&format!("trafficrules/{}", path_segment(id)?)).await
     }
 
     /// Enable or disable a traffic rule.

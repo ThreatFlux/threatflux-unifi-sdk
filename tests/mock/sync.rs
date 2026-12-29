@@ -1,7 +1,7 @@
 use super::*;
 use threatflux_unifi_sdk::config::UnifiDeclarativeConfig;
 use threatflux_unifi_sdk::sync::{
-    ResourceKind, SyncAction, SyncOptions, SyncReport, apply, apply_into, diff,
+    ResourceKind, SyncAction, SyncOptions, SyncReport, apply, apply_into, diff, export_config,
 };
 
 fn config(sections: Value) -> UnifiDeclarativeConfig {
@@ -166,4 +166,81 @@ async fn reservations_update_the_client_record() {
     let report = apply(&client, &config, APPLY).await.unwrap();
     assert_eq!(actions(&report.changes), [(ResourceKind::DhcpReservation, SyncAction::Create)]);
     update.assert_async().await;
+}
+
+const PRUNE: SyncOptions = SyncOptions { dry_run: true, prune: true };
+
+/// Serve every collection that a prune or an export reads.
+async fn site(server: &MockServer, rules: Value, traffic: Value) {
+    list(server, "networkconf", networks()).await;
+    list(
+        server,
+        "firewallgroup",
+        json!([{
+            "_id": "g1", "name": "Admins", "group_type": "address-group", "group_members": []
+        }]),
+    )
+    .await;
+    list(server, "firewallrule", rules).await;
+    list(server, "portforward", json!([])).await;
+    list(server, "user", json!([])).await;
+    list(server, "usergroup", json!([])).await;
+    list(server, "setting/dns", json!([])).await;
+    reply(server, GET, format!("{SITE_V2}/trafficrules"), traffic).await;
+    reply(server, GET, format!("{SITE_V2}/static-dns"), json!([])).await;
+    reply(server, GET, format!("{SITE_V2}/wireguard/users"), json!([])).await;
+}
+
+fn traffic_rules() -> Value {
+    json!([
+        { "_id": "t1", "description": "simple", "action": "BLOCK", "matching_target": "DOMAIN",
+          "domains": [{ "domain": "ads.example" }], "schedule": { "mode": "ALWAYS" },
+          "target_devices": [{ "type": "NETWORK", "network_id": "lan" }] },
+        { "_id": "t2", "description": "one port", "action": "BLOCK", "matching_target": "DOMAIN",
+          "domains": [{ "domain": "web.example", "ports": [80] }],
+          "target_devices": [{ "type": "ALL_CLIENTS" }] }
+    ])
+}
+
+fn firewall_rules() -> Value {
+    json!([
+        { "_id": "r1", "name": "admin", "ruleset": "LAN_IN", "action": "accept", "protocol": "",
+          "src_networkconf_id": "lan", "src_networkconf_type": "NETv4", "src_firewallgroup_ids": ["g1"], "dst_address": "" },
+        { "_id": "r2", "name": "v6", "ruleset": "WANv6_IN", "action": "drop",
+          "protocol_v6": "all" }
+    ])
+}
+
+#[tokio::test]
+async fn pruning_leaves_what_a_config_cannot_hold() {
+    let server = unifi_os().await;
+    site(&server, firewall_rules(), traffic_rules()).await;
+    let client = connect(&server).await;
+    let report = apply(&client, &config(json!({})), PRUNE).await.unwrap();
+    let mut deleted: Vec<&str> = report.changes.iter().map(|change| change.name.as_str()).collect();
+    deleted.sort_unstable();
+    assert_eq!(deleted, ["Admins", "LAN", "admin", "simple"]);
+}
+
+#[tokio::test]
+async fn an_export_describes_the_same_site() {
+    let server = unifi_os().await;
+    site(&server, firewall_rules(), traffic_rules()).await;
+    let client = connect(&server).await;
+    let export = export_config(&client).await.unwrap();
+
+    let yaml = serde_json::to_string(&export).unwrap();
+    assert!(!yaml.contains("secret-key"), "the networks section must not hold VPN keys");
+    let rule = &export.firewall.lan_in[0];
+    assert_eq!(rule.src_network.as_deref(), Some("LAN"));
+    assert_eq!(rule.src_firewallgroup, ["Admins"]);
+    assert_eq!(export.traffic_rules.len(), 1, "a rule that would change is left out");
+
+    let again: UnifiDeclarativeConfig = serde_json::from_str(&yaml).unwrap();
+    let plan = diff(&client, &again).await.unwrap();
+    let changes = actions(&plan.changes);
+    assert!(
+        changes.iter().all(|(resource, _)| *resource == ResourceKind::WireGuardServer),
+        "{changes:?}"
+    );
 }

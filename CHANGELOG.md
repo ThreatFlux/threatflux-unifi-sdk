@@ -8,6 +8,9 @@ This file records changes that need more context than a commit subject.
 
 ### Added
 
+- DNS records of type MX, NS, PTR, SOA, SRV and TXT.
+- `VpnService::wireguard_client_config` writes a client's configuration file
+  for a given endpoint and private key.
 - `sync::apply_into` records changes in a report that the caller keeps when a
   later change fails, so that they can be rolled back.
 - `UnifiClient::connect_with_api_key` signs in with an `X-API-KEY` header
@@ -19,6 +22,18 @@ This file records changes that need more context than a commit subject.
 
 ### Changed
 
+- **Breaking:** `TrafficRule` follows the controller's shape. `schedule_days`,
+  `schedule_start` and `schedule_end` are now `schedule`; `domains`,
+  `ip_addresses`, `app_ids` and `app_category_ids` hold `TrafficDomain`,
+  `TrafficAddress` and `TrafficAppId`; `BandwidthLimit` has `enabled`. The
+  builder methods take the same arguments as before.
+- **Breaking:** `DnsRecord` has `priority`, `weight`, `port` and `extra`,
+  `WireGuardPeer` has `private_key`, `interface_ip`, `interface_ipv6` and
+  `extra`, and `WireGuardServer` and `SiteVpn` have `extra`. Use the
+  constructors instead of struct literals.
+- Settings that no controller stores are refused instead of dropped: a
+  disabled WireGuard peer and local subnets of a site-to-site VPN. WireGuard
+  clients in a config file are now enabled unless it says otherwise.
 - **Breaking:** `Protocol`, `FirewallAction`, `FirewallRuleset`,
   `FirewallGroupType`, `NetworkPurpose`, `PoeMode`, `DayOfWeek`, `IpsecMatch`,
   `DnsRecordType` and `SiteVpnType` are `#[non_exhaustive]` and have an `Other`
@@ -48,6 +63,15 @@ This file records changes that need more context than a commit subject.
 
 ### Fixed
 
+- DNS records and traffic rules use the v2 API (`static-dns`,
+  `trafficrules`), where controllers keep them. WireGuard servers and
+  site-to-site VPNs are read from the network collection, and WireGuard peers
+  from the v2 API. The earlier paths are not known to exist on any controller,
+  and made `diff`, `sync` and `export` fail.
+- `generate_wireguard_peer_config` writes the file itself instead of asking the
+  controller for one.
+- `export` leaves out traffic rules that a config file can't describe. It used
+  to write every rule as one for all traffic of all clients.
 - One value that the SDK does not know no longer makes a whole list
   unreadable. This broke `NetworkService::list` on any site with a VPN client
   network, and the firewall list on sites with IPv6 rules. `vlan` and other

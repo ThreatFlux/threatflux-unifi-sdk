@@ -171,7 +171,8 @@ traffic_rules:
     action: block
     matching_target:
       app_category:
-        category_id: social-network
+        # Numeric ID from the controller's application catalogue.
+        category_id: "24"
     target_devices:
       network:
         network: IoT
@@ -192,29 +193,25 @@ vpn:
     name: ThreatFlux VPN
     enabled: true
     port: 51820
-    network: 10.10.10.0/24
+    network: 10.10.10.1/24
     dns:
       - 1.1.1.1
     clients:
       - name: Mobile Phone
         public_key: "abc123..."
         assigned_ip: 10.10.10.2/32
-        allowed_ips:
-          - 192.168.0.0/16
       - name: Laptop
         public_key: "def456..."
         assigned_ip: 10.10.10.3/32
+        # Networks behind this client that the site should reach.
         allowed_ips:
-          - 0.0.0.0/0
+          - 192.168.77.0/24
   site_to_site:
     - name: Office VPN
       enabled: true
       remote_ip: 203.0.113.1
       remote_subnets:
         - 10.0.0.0/24
-      local_subnets:
-        - 192.168.20.0/24
-
 
 dhcp_reservations:
   - name: ThreatFlux API Server
