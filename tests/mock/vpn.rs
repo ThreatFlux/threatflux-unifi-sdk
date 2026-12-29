@@ -113,7 +113,9 @@ async fn a_peer_is_created_on_its_server() {
 #[tokio::test]
 async fn a_peer_created_without_a_reply_keeps_its_client_settings() {
     let server = unifi_os().await;
-    reply(&server, GET, format!("{SITE_V2}/wireguard/wg/users"), json!([peer()])).await;
+    let mut listed = peer();
+    listed.as_object_mut().unwrap().remove("preshared_key");
+    reply(&server, GET, format!("{SITE_V2}/wireguard/wg/users"), json!([listed])).await;
     let create = server
         .mock_async(|when, then| {
             when.method(POST).path(format!("{SITE_V2}/wireguard/wg/users/batch"));
@@ -124,6 +126,7 @@ async fn a_peer_created_without_a_reply_keeps_its_client_settings() {
     let mut phone = WireGuardPeer::new("Phone", "peer-public");
     phone.server_id = Some("wg".to_string());
     phone.persistent_keepalive = Some(15);
+    phone.preshared_key = Some("shared".to_string());
     let mut created = VpnService::new(&client).create_wireguard_peer(&phone).await.unwrap();
     create.assert_async().await;
     assert_eq!(created.id.as_deref(), Some("p1"));
@@ -134,6 +137,26 @@ async fn a_peer_created_without_a_reply_keeps_its_client_settings() {
     let config =
         VpnService::wireguard_client_config(&wg, &created, "vpn.example.com", None).unwrap();
     assert!(config.contains("PersistentKeepalive = 15"), "{config}");
+    assert!(config.contains("PresharedKey = shared"), "{config}");
+}
+
+#[tokio::test]
+async fn an_update_without_a_reply_fails_if_the_peer_is_gone() {
+    let server = unifi_os().await;
+    reply(&server, GET, format!("{SITE_V2}/wireguard/wg/users"), json!([peer()])).await;
+    server
+        .mock_async(|when, then| {
+            when.method(PUT).path(format!("{SITE_V2}/wireguard/wg/users/batch"));
+            then.status(204);
+        })
+        .await;
+    let client = connect(&server).await;
+    let vpn = VpnService::new(&client);
+    let mut phone = WireGuardPeer::new("Phone", "peer-public");
+    phone.server_id = Some("wg".to_string());
+    assert_eq!(vpn.update_wireguard_peer("p1", &phone).await.unwrap().id.as_deref(), Some("p1"));
+    let err = vpn.update_wireguard_peer("gone", &phone).await.unwrap_err();
+    assert!(matches!(err, UnifiError::NotFound(_)), "{err}");
 }
 
 #[tokio::test]

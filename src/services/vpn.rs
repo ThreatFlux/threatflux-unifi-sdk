@@ -127,7 +127,7 @@ impl<'a> VpnService<'a> {
         let created = peers.into_iter().find(|created| created.public_key == peer.public_key);
         let created =
             created.ok_or_else(|| UnifiError::InvalidResponse("No peer returned".to_string()))?;
-        Ok(with_client_settings(created, peer))
+        stored_peer(peer, created.to_record()?)
     }
 
     /// Update a WireGuard peer.
@@ -145,10 +145,15 @@ impl<'a> VpnService<'a> {
             .client
             .write_v2(Method::PUT, &path, &Value::Array(vec![peer.to_record()?]))
             .await?;
-        match updated {
-            Some(record) => stored_peer(&peer, record),
-            None => Ok(peer),
+        if let Some(record) = updated {
+            return stored_peer(&peer, record);
         }
+        // An empty reply doesn't say whether the peer still exists.
+        let peers = self.list_wireguard_peers_for_server(server_id).await?;
+        let stored = peers.into_iter().find(|stored| stored.id.as_deref() == Some(id));
+        let stored =
+            stored.ok_or_else(|| UnifiError::NotFound(format!("WireGuard peer {id} not found")))?;
+        stored_peer(&peer, stored.to_record()?)
     }
 
     /// Delete a WireGuard peer.
@@ -355,14 +360,10 @@ fn stored_peer(sent: &WireGuardPeer, reply: Value) -> Result<WireGuardPeer> {
         (Value::Object(record), Value::Object(reply)) => record.extend(reply),
         (record, reply) => *record = reply,
     }
-    Ok(with_client_settings(WireGuardPeer::from_record(record)?, sent))
-}
-
-/// Keep the settings of a peer that only its client config has. The controller
-/// doesn't store them.
-const fn with_client_settings(mut stored: WireGuardPeer, sent: &WireGuardPeer) -> WireGuardPeer {
-    stored.persistent_keepalive = sent.persistent_keepalive;
-    stored
+    let mut peer = WireGuardPeer::from_record(record)?;
+    // The controller doesn't store it.
+    peer.persistent_keepalive = sent.persistent_keepalive;
+    Ok(peer)
 }
 
 fn first_record<T: VpnRecord>(records: Vec<Value>) -> Result<T> {
