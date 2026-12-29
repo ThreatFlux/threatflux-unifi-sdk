@@ -2,6 +2,7 @@ use httpmock::prelude::*;
 use serde_json::{Value, json};
 use threatflux_unifi_sdk::{UnifiClient, UnifiConfig};
 
+mod cli;
 mod client;
 mod devices;
 mod dns;

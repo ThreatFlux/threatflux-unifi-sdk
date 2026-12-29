@@ -1550,10 +1550,13 @@ async fn upsert_client_group(client: &UnifiClient, payload: &serde_json::Value) 
 
 fn export_unifi_config(client: &UnifiClient) -> crate::config::schema::UnifiConnectionConfig {
     let config = client.config();
+    let with_key = client.uses_api_key();
+    let login = |variable: &str| if with_key { String::new() } else { variable.to_string() };
     crate::config::schema::UnifiConnectionConfig {
         host: config.host.clone(),
-        username: "${UNIFI_USERNAME}".to_string(),
-        password: "${UNIFI_PASSWORD}".to_string(),
+        username: login("${UNIFI_USERNAME}"),
+        password: login("${UNIFI_PASSWORD}"),
+        api_key: with_key.then(|| "${UNIFI_API_KEY}".to_string()),
         site: config.site.clone(),
         verify_ssl: config.verify_ssl,
         timeout_secs: config.timeout_secs,

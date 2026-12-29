@@ -18,23 +18,25 @@ cargo run --locked --bin unifi-cli -- --help
 
 ## Secure connection setup
 
-Connection-based commands accept `--host`, `--username`, `--password`,
-`--site`, `--verify-ssl`, and `--timeout-secs`. The equivalent environment
-variables are:
+Connection-based commands accept `--host`, `--api-key`, `--username`,
+`--password`, `--site`, `--verify-ssl`, and `--timeout-secs`. The equivalent
+environment variables are:
 
 ```bash
 export UNIFI_HOST=unifi.example.net
-export UNIFI_USERNAME=automation
-export UNIFI_PASSWORD='retrieve-this-from-a-secret-manager'
+export UNIFI_API_KEY='retrieve-this-from-a-secret-manager'
 export UNIFI_SITE=default
 export UNIFI_VERIFY_SSL=true
 export UNIFI_TIMEOUT=30
 ```
 
-TLS verification currently defaults to false. Always set
-`UNIFI_VERIFY_SSL=true` in production after configuring a trusted controller
+Set `UNIFI_USERNAME` and `UNIFI_PASSWORD` instead of `UNIFI_API_KEY` to sign in
+with an account. `--two-factor-code` adds a code if the account needs one.
+
+TLS verification defaults to true with an API key and to false otherwise. Always
+set `UNIFI_VERIFY_SSL=true` in production after configuring a trusted controller
 certificate. Prefer an environment/secret injection mechanism over
-`--password`, which can be retained in shell history or process metadata.
+`--password` and `--api-key`, which can be retained in shell history or process metadata.
 
 ## Commands
 
@@ -50,8 +52,11 @@ certificate. Prefer an environment/secret injection mechanism over
 | `vpn status` | Show VPN status |
 | `vpn wireguard list-clients` | List WireGuard peers |
 | `vpn wireguard add-client` | Add a WireGuard peer |
-| `firewall list-rules` | List firewall rules, optionally filtered by ruleset |
-| `firewall add-rule` | Add a basic firewall rule |
+| `firewall list-zones` | List zones of the zone-based firewall; needs an API key |
+| `firewall list-policies` | List policies of the zone-based firewall; needs an API key |
+| `firewall list-rules` | List legacy firewall rules, optionally filtered by ruleset |
+| `firewall add-rule` | Add a basic legacy firewall rule |
+| `wifi list` | List WiFi networks; needs an API key |
 | `port-forward list` | List port-forward rules |
 | `port-forward add` | Add a port-forward rule |
 | `traffic stats HOURS` | Query traffic statistics for the requested period |

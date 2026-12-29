@@ -8,6 +8,9 @@ This file records changes that need more context than a commit subject.
 
 ### Added
 
+- `unifi-cli` takes `--api-key` (`UNIFI_API_KEY`) and `--two-factor-code`, and
+  has `wifi list`, `firewall list-zones` and `firewall list-policies`. Config
+  files take `api_key` instead of `username` and `password`.
 - `official::NetworkApi`, a client for Ubiquiti's documented Network API as of
   release 11.1: sites, devices, clients, networks, WiFi, hotspot vouchers and
   guests, firewall zones and policies, ACL rules, DNS policies, traffic
@@ -31,6 +34,14 @@ This file records changes that need more context than a commit subject.
 
 ### Changed
 
+- **Breaking:** `UnifiConnectionConfig` has `api_key`, `WireGuardClientConfig`
+  defaults to enabled, and `DnsRecordConfig` has `priority`, `weight` and
+  `port`. Add them to struct literals.
+- `unifi-cli --verify-ssl` also takes a value, as in `--verify-ssl=false`, and is
+  on by default with an API key. `vpn wireguard add-client` finds the only
+  server by itself, takes `--address`, and no longer sends `--tunnel full` to the
+  controller, where it would route all traffic to that client.
+- Requests follow redirects only within the same origin.
 - **Breaking:** `TrafficRule` follows the controller's shape. `schedule_days`,
   `schedule_start` and `schedule_end` are now `schedule`; `domains`,
   `ip_addresses`, `app_ids` and `app_category_ids` hold `TrafficDomain`,

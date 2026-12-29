@@ -20,13 +20,16 @@ real-world coverage grows.
 
 ## What it covers
 
-- Session login, cookie and CSRF handling, and UniFi OS/classic URL routing
+- API-key, password and two-factor sign-in, and UniFi OS/classic URL routing
+- Ubiquiti's official Network API: sites, devices, clients, networks, WiFi,
+  hotspot, zone-based firewall, ACL rules, DNS policies, and switching
+- Ubiquiti's Site Manager API, and the Network API through the cloud
 - Networks and VLANs, firewall rules and groups, and port forwarding
 - Clients, devices, DHCP reservations, local DNS, and traffic controls
 - WireGuard and site-to-site VPNs, static routes, backups, and site information
 - YAML/JSON diff, apply, export, optional pruning, and best-effort rollback
 - The `unifi-cli` command-line interface for common operations
-- Typed models plus low-level GET, POST, PUT, DELETE, and command requests
+- Typed models plus low-level requests to any endpoint of these APIs
 
 See [API coverage](docs/api-coverage.md) for the source-derived surface and its
 boundaries.
@@ -40,6 +43,16 @@ and a firewall-group lifecycle against whichever controller the maintainer
 configures; they do not establish a controller-model or firmware support
 matrix.
 
+| UniFi Network | What to use |
+| ------------- | ----------- |
+| 11 and later | The official API (`official`) where it covers the task. Every site has the zone-based firewall, so `FirewallService` refuses legacy rules, and events and alarms come from the system log. There is no classic controller any more. |
+| 9 and 10 | Either API. The SDK detects which firewall a site uses. |
+| Before 9 | The typed services. The official API is missing or covers little. |
+
+This table and the endpoints come from Ubiquiti's documentation, release notes
+and other clients. They are tested against replies in the documented form, not
+against each release.
+
 Many controller endpoints are internal, undocumented, or reverse-engineered.
 Treat an implemented operation as available in the SDK, not as a guarantee
 that every UniFi Network release exposes it. Validate read and write workflows
@@ -49,7 +62,8 @@ against a non-production site before deployment.
 
 - Rust 1.96.0 or newer (MSRV: 1.96.0)
 - Network access to a UniFi Network controller
-- Controller credentials accepted by its local login endpoint
+- An API key from the controller (Integrations page), or credentials for its
+  local login endpoint
 - A controller certificate trusted by the client host for secure TLS
 
 ## Installation
@@ -141,26 +155,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 <!-- END QUICKSTART -->
 
+With an API key, use `UnifiClient::connect_with_api_key`. The official API works
+only with one:
+
+```rust,no_run
+use threatflux_unifi_sdk::official::NetworkApi;
+use threatflux_unifi_sdk::{UnifiClient, UnifiConfig};
+
+async fn list_wifi(host: &str, api_key: &str) -> threatflux_unifi_sdk::Result<()> {
+    let config = UnifiConfig::for_api_key(host);
+    let client = UnifiClient::connect_with_api_key(config, api_key).await?;
+    let site = NetworkApi::new(&client).site_by_name("default").await?;
+    for wifi in site.wifi().list_all(None).await? {
+        println!("{}", wifi.name);
+    }
+    Ok(())
+}
+```
+
 The environment loading above belongs to the application. `UnifiConfig` does
 not read environment variables. Pass values from your preferred secret/config
 provider instead of hardcoding credentials.
 
 ## Service surface
 
-| Service | Implemented operations |
+| Client or service | Implemented operations |
 | ------- | ---------------------- |
+| `official::NetworkApi` | The documented Network API: see [API coverage](docs/api-coverage.md#official-network-api) |
+| `site_manager::SiteManagerClient` | Hosts, sites, devices, internet metrics, SD-WAN, and requests to consoles |
 | `NetworkService` | Network/VLAN list, lookup, create, update, delete, DHCP, DNS, and enablement |
-| `FirewallService` | Rules, rulesets, groups, ordering, state toggles, and common rule helpers |
+| `FirewallService` | Groups, and legacy rules on sites without the zone-based firewall |
 | `PortForwardService` | Port-forward CRUD, state toggles, and TCP/UDP helpers |
 | `ClientService` | Client lookup, block, kick, guest access, fixed IPs, groups, and statistics |
 | `DeviceService` | Device lookup, adoption, restart, provisioning, upgrades, ports, PoE, and LEDs |
 | `DhcpService` | Reservation and lease operations |
-| `DnsService` | Local records, upstream servers, and filtering settings |
+| `DnsService` | Local records of all types, upstream servers, and filtering settings |
 | `TrafficService` | Traffic rules, domain/IP blocking, rate limits, and statistics |
 | `VpnService` | WireGuard servers/peers, site-to-site VPNs, status, and peer configs |
 | `RoutingService` | Static-route CRUD and route-table queries |
 | `BackupService` | Backup lifecycle, settings, downloads, restore, export, and pruning |
-| `SiteService` | Sites, health, system information, events, alarms, and DPI statistics |
+| `SiteService` | Sites, health, system information, events, alarms, system log, and DPI statistics |
 
 The service modules and models are always exported. The Cargo service-name
 features do not currently gate this surface.
@@ -178,12 +212,15 @@ features do not currently gate this surface.
 | `verify_ssl` | `false` | Security-sensitive compatibility default; enable in production |
 | `timeout_secs` | `30` | reqwest request timeout |
 
-`UnifiClient::connect` detects a controller path and logs in. Typed
-GET/POST/PUT and raw GET paths mark the session unauthenticated on 401 and
-return `UnifiError::SessionExpired`; the failed request is not replayed. If
-the caller explicitly retries, the next request attempts login first. DELETE
-currently uses a separate error path and does not clear session state on 401.
-Do not blindly retry mutations whose outcome is unknown.
+`UnifiConfig::for_api_key(host)` leaves the username and password empty and
+turns certificate verification on.
+
+`UnifiClient::connect` detects a controller path and logs in. An account that
+needs a two-factor code gets `UnifiError::TwoFactorRequired`; use
+`connect_with_two_factor`. Every request marks the session unauthenticated on
+401 and returns `UnifiError::SessionExpired`; the failed request is not
+replayed. If the caller explicitly retries, the next request attempts login
+first. Do not blindly retry mutations whose outcome is unknown.
 
 There is no SDK-level retry/backoff policy. Use
 `UnifiError::is_retryable()` as classification input for an
@@ -209,7 +246,9 @@ unifi-cli sync --config config/unifi.example.yaml --dry-run
 Review [the example configuration](config/unifi.example.yaml) and the
 [configuration guide](docs/configuration.md). `--prune` enables destructive
 deletion of managed resource types that are absent from the desired config; it
-is off by default.
+is off by default. The sync engine manages legacy firewall rules only: on a site
+with the zone-based firewall it stops before it writes anything if the file has
+some.
 
 ## CLI
 
@@ -317,7 +356,8 @@ handling and only special-case 401; callers must interpret other HTTP statuses.
 
 `UnifiClient` also exposes typed low-level `get`, `get_with_query`,
 `post`, `put`, `delete`, and `command` methods for endpoints not yet
-covered by a service. Endpoint strings remain controller-version-sensitive.
+covered by a service. `request` takes an `ApiScope` and reaches the v2 and
+official APIs as well. Endpoint strings remain controller-version-sensitive.
 
 ## Documentation
 

@@ -92,10 +92,15 @@ where
 pub struct UnifiConnectionConfig {
     /// Controller URL, hostname, or IP address.
     pub host: String,
-    /// Controller username.
+    /// Controller username. Not needed with an API key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub username: String,
-    /// Controller password.
+    /// Controller password. Not needed with an API key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password: String,
+    /// API key, used instead of the username and password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
     /// Active site name.
     #[serde(default = "default_site")]
     pub site: String,
@@ -118,6 +123,20 @@ impl UnifiConnectionConfig {
             .with_site(self.site.clone())
             .with_verify_ssl(self.verify_ssl)
             .with_timeout(self.timeout_secs)
+    }
+
+    /// Connect with the API key, or else with the username and password.
+    pub async fn connect(&self) -> crate::error::Result<crate::client::UnifiClient> {
+        let config = self.to_client_config();
+        match &self.api_key {
+            Some(api_key) => {
+                crate::client::UnifiClient::connect_with_api_key(config, api_key).await
+            }
+            None if self.username.is_empty() => Err(crate::error::UnifiError::InvalidInput(
+                "the config needs an api_key, or a username and password".to_string(),
+            )),
+            None => crate::client::UnifiClient::connect(config).await,
+        }
     }
 }
 

@@ -786,9 +786,18 @@ pub(crate) fn path_segment(value: &str) -> Result<String> {
     Ok(encoded.to_string())
 }
 
+/// Describe a failed connection with its causes, such as a certificate error.
 pub(crate) fn connection_error(error: reqwest::Error) -> UnifiError {
     // The URL can hold identifiers and adds nothing the caller doesn't know.
-    UnifiError::ConnectionError(error.without_url().to_string())
+    let error = error.without_url();
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    UnifiError::ConnectionError(message)
 }
 
 pub(crate) fn retry_after(headers: &HeaderMap) -> Option<u64> {

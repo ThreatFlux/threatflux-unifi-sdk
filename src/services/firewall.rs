@@ -13,7 +13,7 @@ const ZONES_NOT_CONFIGURED: &str = "zone-based-firewall-not-configured";
 
 /// The index of current controllers for one of the range that older ones use.
 pub(crate) fn current_rule_index(index: i32) -> Option<i32> {
-    (2000..5000).contains(&index).then_some(index * 10)
+    matches!(index, 2000..=2999 | 4000..=4999).then_some(index * 10)
 }
 
 /// Service for managing firewall groups and the legacy firewall rules.

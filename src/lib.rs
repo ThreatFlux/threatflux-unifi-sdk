@@ -13,8 +13,12 @@
 //!
 //! It provides a low-level [`UnifiClient`], typed service modules, models, a
 //! declarative configuration/sync engine, and the packaged `unifi-cli`
-//! binary. Controller endpoints are partly undocumented or reverse-engineered
+//! binary. Their controller endpoints are undocumented or reverse-engineered
 //! and can change independently of this crate.
+//!
+//! For the APIs that Ubiquiti documents, use [`official::NetworkApi`] and
+//! [`site_manager::SiteManagerClient`]. Network 11 and later manage the
+//! firewall only through the former.
 //!
 //! ## Security-sensitive TLS default
 //!
@@ -57,8 +61,7 @@
 //!
 //! ## Runtime boundaries
 //!
-//! - Controller-type detection is a login-endpoint heuristic, not version
-//!   negotiation.
+//! - Controller-type detection is a heuristic, not version negotiation.
 //! - The SDK has no automatic request replay or backoff policy.
 //! - Every request returns [`UnifiError::SessionExpired`] on 401 without
 //!   being replayed. A caller retry causes login before the next request. With

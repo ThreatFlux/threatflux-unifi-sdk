@@ -1,8 +1,10 @@
+use clap::builder::FalseyValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use threatflux_unifi_sdk::config::load_config;
+use threatflux_unifi_sdk::official::NetworkApi;
 use threatflux_unifi_sdk::sync::{
-    SyncOptions, apply as sync_apply, diff as sync_diff, export_config,
+    SyncOptions, SyncReport, apply_into, diff as sync_diff, export_config,
 };
 use threatflux_unifi_sdk::types::{FirewallAction, FirewallRuleset, Protocol, Timeframe};
 use threatflux_unifi_sdk::{
@@ -32,16 +34,32 @@ struct ConnectionArgs {
     username: Option<String>,
 
     /// `UniFi` password
-    #[arg(long, env = "UNIFI_PASSWORD")]
+    #[arg(long, env = "UNIFI_PASSWORD", hide_env_values = true)]
     password: Option<String>,
+
+    /// API key, used instead of a username and password
+    #[arg(long, env = "UNIFI_API_KEY", hide_env_values = true)]
+    api_key: Option<String>,
+
+    /// Two-factor code, if the account needs one
+    #[arg(long, conflicts_with = "api_key")]
+    two_factor_code: Option<String>,
 
     /// `UniFi` site (default: default)
     #[arg(long, env = "UNIFI_SITE", default_value = "default")]
     site: String,
 
-    /// Verify SSL certificates
-    #[arg(long, env = "UNIFI_VERIFY_SSL", default_value_t = false)]
-    verify_ssl: bool,
+    /// Verify SSL certificates (default: only with an API key)
+    #[arg(
+        long,
+        env = "UNIFI_VERIFY_SSL",
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = FalseyValueParser::new()
+    )]
+    verify_ssl: Option<bool>,
 
     /// Request timeout seconds
     #[arg(long, env = "UNIFI_TIMEOUT", default_value_t = 30)]
@@ -52,19 +70,32 @@ impl ConnectionArgs {
     fn to_config(&self) -> anyhow::Result<UnifiConfig> {
         let host =
             self.host.clone().ok_or_else(|| anyhow::anyhow!("UNIFI_HOST or --host is required"))?;
-        let username = self
-            .username
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("UNIFI_USERNAME or --username is required"))?;
-        let password = self
-            .password
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("UNIFI_PASSWORD or --password is required"))?;
-
-        Ok(UnifiConfig::new(host, username, password)
+        let config = if self.api_key.is_some() {
+            UnifiConfig::for_api_key(host)
+        } else {
+            let username = self.username.clone().ok_or_else(|| {
+                anyhow::anyhow!("UNIFI_USERNAME or --username is required without an API key")
+            })?;
+            let password = self.password.clone().ok_or_else(|| {
+                anyhow::anyhow!("UNIFI_PASSWORD or --password is required without an API key")
+            })?;
+            UnifiConfig::new(host, username, password)
+        };
+        let verify_ssl = self.verify_ssl.unwrap_or(config.verify_ssl);
+        Ok(config
             .with_site(self.site.clone())
-            .with_verify_ssl(self.verify_ssl)
+            .with_verify_ssl(verify_ssl)
             .with_timeout(self.timeout_secs))
+    }
+
+    async fn connect(&self) -> anyhow::Result<UnifiClient> {
+        let config = self.to_config()?;
+        let client = match (&self.api_key, &self.two_factor_code) {
+            (Some(api_key), _) => UnifiClient::connect_with_api_key(config, api_key).await?,
+            (None, Some(code)) => UnifiClient::connect_with_two_factor(config, code).await?,
+            (None, None) => UnifiClient::connect(config).await?,
+        };
+        Ok(client)
     }
 }
 
@@ -93,6 +124,9 @@ enum UnifiCommand {
 
     /// Firewall management
     Firewall(FirewallArgs),
+
+    /// `WiFi` networks (needs an API key)
+    Wifi(WifiArgs),
 
     /// Port forwarding management
     PortForward(PortForwardArgs),
@@ -175,8 +209,14 @@ enum WireGuardCommand {
         name: String,
         #[arg(long)]
         public_key: String,
+        /// Server ID (default: the only server)
         #[arg(long)]
         server_id: Option<String>,
+        /// Address of the client in the tunnel
+        #[arg(long)]
+        address: Option<String>,
+        /// Not sent: what a client routes through the tunnel is a setting of
+        /// the client
         #[arg(long, default_value = "split")]
         tunnel: TunnelMode,
     },
@@ -261,10 +301,16 @@ struct FirewallArgs {
 
 #[derive(Debug, Subcommand)]
 enum FirewallCommand {
+    /// List zones of the zone-based firewall (needs an API key)
+    ListZones,
+    /// List policies of the zone-based firewall (needs an API key)
+    ListPolicies,
+    /// List legacy rules
     ListRules {
         #[arg(long)]
         ruleset: Option<FirewallRulesetArg>,
     },
+    /// Add a legacy rule
     AddRule {
         name: String,
         #[arg(long)]
@@ -276,6 +322,18 @@ enum FirewallCommand {
         #[arg(long)]
         dst: Option<String>,
     },
+}
+
+#[derive(Debug, Args)]
+struct WifiArgs {
+    #[command(subcommand)]
+    command: WifiCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum WifiCommand {
+    /// List `WiFi` networks
+    List,
 }
 
 #[derive(Debug, Args)]
@@ -324,22 +382,27 @@ async fn main() -> anyhow::Result<()> {
         UnifiCommand::Devices(args) => handle_devices(&cli.connection, args).await,
         UnifiCommand::Vpn(args) => handle_vpn(&cli.connection, args).await,
         UnifiCommand::Firewall(args) => handle_firewall(&cli.connection, args).await,
+        UnifiCommand::Wifi(args) => handle_wifi(&cli.connection, args).await,
         UnifiCommand::PortForward(args) => handle_port_forward(&cli.connection, args).await,
         UnifiCommand::Traffic(args) => handle_traffic(&cli.connection, args).await,
     }
 }
 
-async fn connect_from_args(connection: &ConnectionArgs) -> anyhow::Result<UnifiClient> {
-    let client = UnifiClient::connect(connection.to_config()?).await?;
-    Ok(client)
-}
-
 async fn handle_sync(args: SyncArgs) -> anyhow::Result<()> {
     let config = load_config(&args.config)?;
-    let client = UnifiClient::connect(config.unifi.to_client_config()).await?;
-    let report =
-        sync_apply(&client, &config, SyncOptions { dry_run: args.dry_run, prune: args.prune })
-            .await?;
+    let client = config.unifi.connect().await?;
+    let options = SyncOptions { dry_run: args.dry_run, prune: args.prune };
+    let mut report = SyncReport::default();
+    if let Err(error) = apply_into(&client, &config, options, &mut report).await {
+        // These stay in place, so say what they are.
+        for change in &report.changes {
+            eprintln!(
+                "before the error: {:?} {:?}: {}",
+                change.action, change.resource, change.name
+            );
+        }
+        return Err(error.into());
+    }
     println!("{} changes (dry_run={})", report.changes.len(), args.dry_run);
     for change in report.changes {
         println!("{:?} {:?}: {}", change.action, change.resource, change.name);
@@ -349,7 +412,7 @@ async fn handle_sync(args: SyncArgs) -> anyhow::Result<()> {
 
 async fn handle_diff(args: SyncArgs) -> anyhow::Result<()> {
     let config = load_config(&args.config)?;
-    let client = UnifiClient::connect(config.unifi.to_client_config()).await?;
+    let client = config.unifi.connect().await?;
     let plan = sync_diff(&client, &config).await?;
     for change in plan.changes {
         println!("{:?} {:?}: {}", change.action, change.resource, change.name);
@@ -359,7 +422,7 @@ async fn handle_diff(args: SyncArgs) -> anyhow::Result<()> {
 
 /// Fetch controller configuration and print it in the requested JSON or YAML format.
 async fn handle_export(connection: &ConnectionArgs, args: ExportArgs) -> anyhow::Result<()> {
-    let client = connect_from_args(connection).await?;
+    let client = connection.connect().await?;
     let export = export_config(&client).await?;
     match args.format.as_str() {
         "json" => println!("{}", serde_json::to_string_pretty(&export)?),
@@ -369,7 +432,7 @@ async fn handle_export(connection: &ConnectionArgs, args: ExportArgs) -> anyhow:
 }
 
 async fn handle_status(connection: &ConnectionArgs) -> anyhow::Result<()> {
-    let client = connect_from_args(connection).await?;
+    let client = connection.connect().await?;
     let site = SiteService::new(&client).get_health().await?;
     let info = SiteService::new(&client).get_system_info().await?;
     println!("{}", serde_json::to_string_pretty(&(site, info))?);
@@ -377,7 +440,7 @@ async fn handle_status(connection: &ConnectionArgs) -> anyhow::Result<()> {
 }
 
 async fn handle_clients(connection: &ConnectionArgs, args: ClientArgs) -> anyhow::Result<()> {
-    let client = connect_from_args(connection).await?;
+    let client = connection.connect().await?;
     let service = ClientService::new(&client);
     match args.command {
         ClientCommand::List => {
@@ -401,7 +464,7 @@ async fn handle_clients(connection: &ConnectionArgs, args: ClientArgs) -> anyhow
 }
 
 async fn handle_devices(connection: &ConnectionArgs, args: DeviceArgs) -> anyhow::Result<()> {
-    let client = connect_from_args(connection).await?;
+    let client = connection.connect().await?;
     let service = threatflux_unifi_sdk::DeviceService::new(&client);
     match args.command {
         DeviceCommand::List => {
@@ -424,7 +487,7 @@ async fn handle_devices(connection: &ConnectionArgs, args: DeviceArgs) -> anyhow
 }
 
 async fn handle_vpn(connection: &ConnectionArgs, args: VpnArgs) -> anyhow::Result<()> {
-    let client = connect_from_args(connection).await?;
+    let client = connection.connect().await?;
     let service = VpnService::new(&client);
     match args.command {
         VpnCommand::Status => {
@@ -436,15 +499,16 @@ async fn handle_vpn(connection: &ConnectionArgs, args: VpnArgs) -> anyhow::Resul
                 let peers = service.list_wireguard_peers().await?;
                 println!("{}", serde_json::to_string_pretty(&peers)?);
             }
-            WireGuardCommand::AddClient { name, public_key, server_id, tunnel } => {
-                let mut peer = threatflux_unifi_sdk::WireGuardPeer::new(name, public_key);
-                if let Some(server_id) = server_id {
-                    peer.server_id = Some(server_id);
+            WireGuardCommand::AddClient { name, public_key, server_id, address, tunnel } => {
+                if matches!(tunnel, TunnelMode::Full) {
+                    eprintln!("set AllowedIPs = 0.0.0.0/0, ::/0 on the client for a full tunnel");
                 }
-                peer.allowed_ips = match tunnel {
-                    TunnelMode::Full => vec!["0.0.0.0/0".to_string()],
-                    TunnelMode::Split => vec![],
-                };
+                let mut peer = threatflux_unifi_sdk::WireGuardPeer::new(name, public_key);
+                peer.server_id = Some(match server_id {
+                    Some(server_id) => server_id,
+                    None => only_wireguard_server(&service).await?,
+                });
+                peer.allowed_ips = address.into_iter().collect();
                 let created = service.create_wireguard_peer(&peer).await?;
                 println!("{}", serde_json::to_string_pretty(&created)?);
             }
@@ -453,10 +517,30 @@ async fn handle_vpn(connection: &ConnectionArgs, args: VpnArgs) -> anyhow::Resul
     Ok(())
 }
 
+async fn only_wireguard_server(service: &VpnService<'_>) -> anyhow::Result<String> {
+    let servers = service.list_wireguard_servers().await?;
+    match servers.as_slice() {
+        [server] => {
+            server.id.clone().ok_or_else(|| anyhow::anyhow!("the WireGuard server has no ID"))
+        }
+        servers => anyhow::bail!("{} WireGuard servers found, use --server-id", servers.len()),
+    }
+}
+
 async fn handle_firewall(connection: &ConnectionArgs, args: FirewallArgs) -> anyhow::Result<()> {
-    let client = connect_from_args(connection).await?;
+    let client = connection.connect().await?;
     let service = FirewallService::new(&client);
     match args.command {
+        FirewallCommand::ListZones => {
+            let site = NetworkApi::new(&client).site_by_name(client.site()).await?;
+            let zones = site.firewall_zones().list_all(None).await?;
+            println!("{}", serde_json::to_string_pretty(&zones)?);
+        }
+        FirewallCommand::ListPolicies => {
+            let site = NetworkApi::new(&client).site_by_name(client.site()).await?;
+            let policies = site.firewall_policies().list_all(None).await?;
+            println!("{}", serde_json::to_string_pretty(&policies)?);
+        }
         FirewallCommand::ListRules { ruleset } => {
             let rules = if let Some(ruleset) = ruleset {
                 service.list_rules_by_ruleset(ruleset.into()).await?
@@ -481,11 +565,23 @@ async fn handle_firewall(connection: &ConnectionArgs, args: FirewallArgs) -> any
     Ok(())
 }
 
+async fn handle_wifi(connection: &ConnectionArgs, args: WifiArgs) -> anyhow::Result<()> {
+    let client = connection.connect().await?;
+    match args.command {
+        WifiCommand::List => {
+            let site = NetworkApi::new(&client).site_by_name(client.site()).await?;
+            let networks = site.wifi().list_all(None).await?;
+            println!("{}", serde_json::to_string_pretty(&networks)?);
+        }
+    }
+    Ok(())
+}
+
 async fn handle_port_forward(
     connection: &ConnectionArgs,
     args: PortForwardArgs,
 ) -> anyhow::Result<()> {
-    let client = connect_from_args(connection).await?;
+    let client = connection.connect().await?;
     let service = PortForwardService::new(&client);
     match args.command {
         PortForwardCommand::List => {
@@ -503,7 +599,7 @@ async fn handle_port_forward(
 }
 
 async fn handle_traffic(connection: &ConnectionArgs, args: TrafficArgs) -> anyhow::Result<()> {
-    let client = connect_from_args(connection).await?;
+    let client = connection.connect().await?;
     let service = TrafficService::new(&client);
     match args.command {
         TrafficCommand::Stats { hours } => {

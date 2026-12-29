@@ -23,6 +23,11 @@ environment discovery that the library does not implement.
 | `verify_ssl` | `false` | Disables certificate validation through reqwest |
 | `timeout_secs` | `30` | Configures the reqwest request timeout |
 
+`UnifiConfig::for_api_key(host)` is for `UnifiClient::connect_with_api_key`. It
+leaves the username and password empty and sets `verify_ssl` to `true`. Create
+the key on the controller's Integrations page. A key does not expire, so keep it
+like a password; the client never prints it.
+
 The library does not read `UNIFI_*` variables. The primary README example
 uses `std::env` as application code; a secret manager or typed application
 configuration can provide the same values.
@@ -62,7 +67,9 @@ present code still defaults to false; callers must opt in to verification.
 
 1. Parses the controller base URL.
 2. sends GET `/api/auth/login`.
-3. Treats HTTP 405 as UniFi OS and every other response as classic.
+3. Treats HTTP 405 as UniFi OS and 404 as classic. For any other status, it
+   requests `/` and takes a page that is served there without a redirect as
+   UniFi OS.
 4. Logs in at `/api/auth/login` for UniFi OS or `/api/login` for classic.
 5. Accepts HTTP 200 or 204 as login success.
 6. Stores response cookies and CSRF tokens in memory.
@@ -71,16 +78,20 @@ The detection rule is a heuristic. A proxy, authentication gateway, transient
 error, or changed controller response can cause classic routing to be selected.
 There is no public controller-type override.
 
-The only implemented credential flow is username/password JSON login. Cloud
-OAuth, MFA prompts, API keys, and controller API tokens are not implemented.
+`connect_with_two_factor` adds a six-digit code to the login. Without one,
+`connect` returns `UnifiError::TwoFactorRequired` for an account that needs it.
+A code works once, so the client can't sign in again after the session ends. Use
+an API key or a local account without two-factor sign-in for unattended work.
+
+`connect_with_api_key` detects the controller type and then checks the key
+against the official API. OAuth and SSO are not implemented.
 
 ### Expired sessions
 
-Typed GET/POST/PUT and raw GET paths treat 401 as
-`UnifiError::SessionExpired`, set the session state to unauthenticated, and
-return without replaying the request. If application code retries, the next
-request first calls `login`. DELETE has separate status handling and currently
-returns a generic `ApiError` for 401 without clearing session state.
+Requests treat 401 as `UnifiError::SessionExpired`, set the session state to
+unauthenticated, and return without being replayed. If application code retries,
+the next request first calls `login`. With an API key, 401 is
+`UnifiError::AuthenticationFailed`.
 
 For reads, a bounded caller-owned retry after `SessionExpired` may be
 reasonable. For creates, updates, commands, and deletes, determine whether the
@@ -90,6 +101,8 @@ controller applied the operation before retrying.
 
 - `timeout_secs` configures reqwest's request timeout. The SDK does not
   validate a minimum or maximum.
+- Redirects are followed only within the same origin, so that credentials never
+  go to another host.
 - The typed response handler maps 429 to `UnifiError::RateLimited` and parses
   an optional integer `Retry-After` value.
 - `UnifiError::is_retryable()` classifies selected variants; it does not
@@ -121,6 +134,9 @@ unifi:
   timeout_secs: 30
 ```
 
+Use `api_key: "${UNIFI_API_KEY}"` in place of `username` and `password` to
+connect with an API key.
+
 Unknown substitutions do not fail fast. Validate required variables before
 calling `load_config` or inspect the parsed configuration before connecting.
 Keep secret-bearing configuration files out of source control.
@@ -133,10 +149,11 @@ not automatically consumed by `UnifiConfig`.
 | CLI variable | Flag | Default |
 | ------------ | ---- | ------- |
 | `UNIFI_HOST` | `--host` | Required for connection-based commands |
-| `UNIFI_USERNAME` | `--username` | Required for connection-based commands |
-| `UNIFI_PASSWORD` | `--password` | Required for connection-based commands |
+| `UNIFI_API_KEY` | `--api-key` | Used instead of the username and password |
+| `UNIFI_USERNAME` | `--username` | Required without an API key |
+| `UNIFI_PASSWORD` | `--password` | Required without an API key |
 | `UNIFI_SITE` | `--site` | `default` |
-| `UNIFI_VERIFY_SSL` | `--verify-ssl` | `false` |
+| `UNIFI_VERIFY_SSL` | `--verify-ssl` | `true` with an API key, otherwise `false` |
 | `UNIFI_TIMEOUT` | `--timeout-secs` | `30` |
 
 `UNIFI_TIMEOUT_SECS` is used only by the credentialed integration-test
@@ -154,6 +171,10 @@ flags, which can be exposed through process listings and shell history. Set
 - Use a dedicated automation account with the minimum controller permissions
   that satisfy the desired operations.
 - Test controller upgrades and SDK upgrades against a non-production site.
+
+A sync changes only settings that the file contains. It stops before it writes
+anything if a section can't be read, a rule names an unknown network or group, or
+the file has legacy firewall rules and the site uses the zone-based firewall.
 
 Rollback data is accumulated as changes are applied, but rollback is
 best-effort and non-transactional. A controller or network failure can leave a

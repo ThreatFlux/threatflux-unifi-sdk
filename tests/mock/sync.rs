@@ -277,3 +277,28 @@ async fn legacy_rules_are_not_recreated_on_a_zone_based_site() {
     apply(&client, &config(json!({})), PRUNE).await.unwrap();
     assert!(export_config(&client).await.unwrap().firewall.all_rules().is_empty());
 }
+
+#[tokio::test]
+async fn the_example_config_plans_a_new_site() {
+    let server = unifi_os().await;
+    version(&server, "8.6.9").await;
+    for collection in
+        ["networkconf", "firewallgroup", "firewallrule", "portforward", "user", "usergroup"]
+    {
+        list(&server, collection, json!([])).await;
+    }
+    list(&server, "setting/dns", json!([{ "_id": "dns" }])).await;
+    reply(&server, GET, format!("{SITE_V2}/trafficrules"), json!([])).await;
+    reply(&server, GET, format!("{SITE_V2}/static-dns"), json!([])).await;
+    let client = connect(&server).await;
+    let example = threatflux_unifi_sdk::load_config("config/unifi.example.yaml").unwrap();
+    let plan = diff(&client, &example).await.unwrap();
+    assert!(plan.changes.len() > 20, "{:?}", plan.changes);
+    assert!(
+        plan.changes
+            .iter()
+            .all(|change| matches!(change.action, SyncAction::Create | SyncAction::Block)),
+        "{:?}",
+        plan.changes
+    );
+}
