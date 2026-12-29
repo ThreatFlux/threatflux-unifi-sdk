@@ -30,8 +30,8 @@ use tracing::instrument;
 use url::Url;
 
 use crate::client::{
-    api_key_header, connection_error, http_client, parse_body, path_segment, status_error,
-    with_query,
+    api_key_header, connection_error, http_client, join_below, parse_body, path_segment,
+    status_error, with_query,
 };
 use crate::error::{Result, UnifiError};
 
@@ -74,12 +74,7 @@ impl SiteManagerClient {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<T> {
-        let path = path.trim_start_matches('/');
-        let resource = path.split(['?', '#']).next().unwrap_or_default();
-        if resource.split('/').any(|part| matches!(part, "." | "..")) {
-            return Err(UnifiError::InvalidInput(format!("invalid path: {path}")));
-        }
-        let url = with_query(self.base_url.join(path)?, query);
+        let url = with_query(join_below(&self.base_url, "/", path)?, query);
         let mut request =
             self.client.request(method, url).header("x-api-key", self.api_key.clone());
         if let Some(body) = body {
@@ -112,8 +107,9 @@ impl SiteManagerClient {
         body: Option<&Value>,
     ) -> Result<T> {
         let console = path_segment(console_id)?;
-        let path = format!("v1/connector/consoles/{console}/{}", path.trim_start_matches('/'));
-        self.request(method, &path, query, body).await
+        let base = format!("/v1/connector/consoles/{console}/");
+        let url = join_below(&self.base_url, &base, path)?;
+        self.request(method, url.path(), query, body).await
     }
 
     /// Get the `data` of a reply.

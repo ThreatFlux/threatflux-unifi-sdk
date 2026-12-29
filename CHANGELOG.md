@@ -83,6 +83,9 @@ This file records changes that need more context than a commit subject.
 
 ### Fixed
 
+- A path or ID that holds `..`, also in encoded form, can't move a request to
+  another part of the controller's API, and `delete` reports a failure that the
+  controller sends with status 200.
 - Legacy firewall rules are refused on sites with the zone-based firewall,
   which includes every site from Network 11 on. An empty rule list there is an
   error instead of "no rules", so `diff` and `sync` no longer plan to create

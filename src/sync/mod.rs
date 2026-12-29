@@ -554,9 +554,13 @@ async fn sync_port_forwards(
 
     for desired in &config.port_forward {
         let desired_model = desired.to_model();
+        let unmanaged: &[&str] =
+            if desired.pfwd_interface.is_none() { &["pfwd_interface"] } else { &[] };
         if let Some(current) = by_name.get(&desired.name) {
             seen.insert(current.name.clone());
-            if let Some(update) = Desired::new(&desired_model)?.update(current)? {
+            if let Some(update) =
+                Desired::new(&desired_model)?.without(unmanaged).update(current)?
+            {
                 report.changes.push(SyncChange {
                     resource: ResourceKind::PortForward,
                     name: desired.name.clone(),
@@ -771,9 +775,17 @@ async fn sync_vpn(
     for desired in &vpn_config.site_to_site {
         let desired_model = desired.to_model();
         desired_model.to_record()?;
+        // A config can't choose the IKE version.
+        let mut unmanaged = vec!["ipsec_key_exchange"];
+        if desired.remote_subnets.is_empty() {
+            unmanaged.push("remote_vpn_subnets");
+        }
+        if desired.remote_ip.is_none() {
+            unmanaged.extend(["ipsec_peer_ip", "vpn_type"]);
+        }
         if let Some(current) = by_name.get(&desired.name) {
             seen.insert(current.name.clone());
-            if let Some(update) = updated_vpn(&desired_model, current, &[])? {
+            if let Some(update) = updated_vpn(&desired_model, current, &unmanaged)? {
                 report.changes.push(SyncChange {
                     resource: ResourceKind::SiteVpn,
                     name: desired.name.clone(),
@@ -860,15 +872,23 @@ async fn sync_wireguard_server(
     let server_name = desired_server.name.clone();
     let current = by_name.get(&server_name);
 
-    // Without DNS servers in the config, leave those of the controller.
-    let unmanaged: &[&str] = if wireguard.dns.is_empty() {
-        &["dhcpd_dns_enabled", "dhcpd_dns_1", "dhcpd_dns_2", "dhcpd_dns_3", "dhcpd_dns_4"]
-    } else {
-        &[]
-    };
+    // Leave what the config doesn't set as it is on the controller.
+    let mut unmanaged = Vec::new();
+    if wireguard.dns.is_empty() {
+        unmanaged.extend([
+            "dhcpd_dns_enabled",
+            "dhcpd_dns_1",
+            "dhcpd_dns_2",
+            "dhcpd_dns_3",
+            "dhcpd_dns_4",
+        ]);
+    }
+    if wireguard.port.is_none() {
+        unmanaged.push("local_port");
+    }
 
     if let Some(current) = current {
-        if let Some(update) = updated_vpn(&desired_server, current, unmanaged)? {
+        if let Some(update) = updated_vpn(&desired_server, current, &unmanaged)? {
             report.changes.push(SyncChange {
                 resource: ResourceKind::WireGuardServer,
                 name: server_name.clone(),
@@ -931,9 +951,11 @@ async fn sync_wireguard_peers(
         }
         // Reject what the controller can't store before anything is written.
         desired_peer.to_record()?;
+        let unmanaged: &[&str] =
+            if desired_peer.allowed_ips.is_empty() { &["allowed_ips"] } else { &[] };
         if let Some(current) = peers_by_name.get(&desired_peer.name) {
             seen.insert(current.name.clone());
-            if let Some(update) = updated_vpn(&desired_peer, current, &[])? {
+            if let Some(update) = updated_vpn(&desired_peer, current, unmanaged)? {
                 report.changes.push(SyncChange {
                     resource: ResourceKind::WireGuardPeer,
                     name: desired_peer.name.clone(),
@@ -1920,6 +1942,17 @@ async fn export_dns_config(
     })
 }
 
+/// Leave out a section that the controller's release does not have.
+fn exported<T>(section: &str, records: Result<Vec<T>>) -> Result<Vec<T>> {
+    match records {
+        Err(UnifiError::NotFound(_)) => {
+            warn!("Exporting no {section}: this controller has no such list");
+            Ok(Vec::new())
+        }
+        records => records,
+    }
+}
+
 /// Export current configuration into a declarative config object.
 pub async fn export_config(client: &UnifiClient) -> Result<UnifiDeclarativeConfig> {
     let network_service = NetworkService::new(client);
@@ -1942,12 +1975,12 @@ pub async fn export_config(client: &UnifiClient) -> Result<UnifiDeclarativeConfi
         Err(error) => return Err(error),
     };
     let port_forwards = port_forward_service.list().await?;
-    let traffic_rules = traffic_service.list().await?;
+    let traffic_rules = exported("traffic rules", traffic_service.list().await)?;
     let wireguard_servers = vpn_service.list_wireguard_servers().await?;
-    let wireguard_peers = vpn_service.list_wireguard_peers().await?;
+    let wireguard_peers = exported("WireGuard clients", vpn_service.list_wireguard_peers().await)?;
     let site_vpns = vpn_service.list_site_vpns().await?;
     let dhcp_reservations = dhcp_service.list_reservations().await?;
-    let dns_records = dns_service.list().await?;
+    let dns_records = exported("DNS records", dns_service.list().await)?;
     let client_groups = client_service.list_groups().await?;
     let blocked_clients = client_service.list_blocked().await?;
 

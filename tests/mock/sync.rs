@@ -302,3 +302,35 @@ async fn the_example_config_plans_a_new_site() {
         plan.changes
     );
 }
+
+#[tokio::test]
+async fn vpn_settings_that_the_config_leaves_out_stay() {
+    let server = unifi_os().await;
+    let site_vpn = json!({
+        "_id": "s2s", "name": "Office", "enabled": true, "purpose": "site-vpn",
+        "vpn_type": "ipsec-vpn", "ipsec_peer_ip": "203.0.113.1", "ipsec_key_exchange": "ikev1",
+        "remote_vpn_subnets": ["10.2.0.0/24"], "x_ipsec_pre_shared_key": "psk"
+    });
+    let wireguard = json!({
+        "_id": "wg", "name": "VPN", "enabled": true, "purpose": "remote-user-vpn",
+        "vpn_type": "wireguard-server", "ip_subnet": "10.9.0.1/24", "local_port": 51900,
+        "dhcpd_dns_enabled": true, "dhcpd_dns_1": "10.9.0.1"
+    });
+    list(&server, "networkconf", json!([site_vpn, wireguard])).await;
+    list(&server, "firewallgroup", json!([])).await;
+    let peer = json!({ "_id": "p1", "name": "Phone", "public_key": "k", "interface_ip": "10.9.0.2",
+                       "allowed_ips": ["192.168.7.0/24"] });
+    reply(&server, GET, format!("{SITE_V2}/wireguard/wg/users"), json!([peer])).await;
+    let client = connect(&server).await;
+    let vpn = |peer_name: &str| {
+        config(json!({ "vpn": {
+            "wireguard": { "name": "VPN", "enabled": true, "network": "10.9.0.1/24",
+                           "clients": [{ "name": peer_name, "public_key": "k" }] },
+            "site_to_site": [{ "name": "Office", "enabled": true, "remote_ip": "203.0.113.1" }]
+        } }))
+    };
+    let plan = diff(&client, &vpn("Phone")).await.unwrap();
+    assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+    let plan = diff(&client, &vpn("Tablet")).await.unwrap();
+    assert_eq!(actions(&plan.changes), [(ResourceKind::WireGuardPeer, SyncAction::Create)]);
+}

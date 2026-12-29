@@ -439,19 +439,14 @@ impl UnifiClient {
             ControllerType::UnifiOs => "/proxy/network",
             ControllerType::Classic => "",
         };
-        let path = path.trim_start_matches('/');
-        let resource = path.split(['?', '#']).next().unwrap_or_default();
-        if resource.split('/').any(|part| matches!(part, "." | "..")) {
-            return Err(UnifiError::InvalidInput(format!("path leaves its API scope: {path}")));
-        }
         let site = &self.config.site;
-        let full_path = match scope {
-            ApiScope::Site => format!("{prefix}/api/s/{}/{path}", path_segment(site)?),
-            ApiScope::SiteV2 => format!("{prefix}/v2/api/site/{}/{path}", path_segment(site)?),
-            ApiScope::Application => format!("{prefix}/{path}"),
-            ApiScope::Official => format!("{prefix}/integration/v1/{path}"),
+        let base = match scope {
+            ApiScope::Site => format!("{prefix}/api/s/{}/", path_segment(site)?),
+            ApiScope::SiteV2 => format!("{prefix}/v2/api/site/{}/", path_segment(site)?),
+            ApiScope::Application => format!("{prefix}/"),
+            ApiScope::Official => format!("{prefix}/integration/v1/"),
         };
-        self.base_url.join(&full_path).map_err(UnifiError::InvalidUrl)
+        join_below(&self.base_url, &base, path)
     }
 
     /// Build request headers including CSRF token and cookies.
@@ -624,7 +619,11 @@ impl UnifiClient {
         self.ensure_authenticated().await?;
         let url = self.api_url_async(path).await?;
         let response = self.send(Method::DELETE, url, None).await?;
-        self.check_status(response).await?;
+        let body = self.read_body(response).await?;
+        // A failure can come with status 200. Other bodies mean nothing here.
+        if serde_json::from_str::<Value>(&body).is_ok() {
+            let _: Value = parse_body(&body)?;
+        }
         Ok(())
     }
 
@@ -800,6 +799,19 @@ pub(crate) fn connection_error(error: reqwest::Error) -> UnifiError {
     UnifiError::ConnectionError(message)
 }
 
+/// Join a path to `base`, which starts and ends with a slash.
+///
+/// Fails if the path leaves `base`, for example through `..`, which an ID from
+/// elsewhere could contain.
+pub(crate) fn join_below(url: &Url, base: &str, path: &str) -> Result<Url> {
+    let joined = url.join(&format!("{base}{}", path.trim_start_matches('/')))?;
+    if joined.path().starts_with(base) {
+        Ok(joined)
+    } else {
+        Err(UnifiError::InvalidInput(format!("the path leaves its API: {path}")))
+    }
+}
+
 pub(crate) fn retry_after(headers: &HeaderMap) -> Option<u64> {
     headers.get("retry-after")?.to_str().ok()?.trim().parse().ok()
 }
@@ -940,6 +952,8 @@ mod tests {
         assert_eq!(url.path(), "/proxy/network/v2/api/site/default/trafficrules");
         let url = client.scoped_url(ApiScope::Official, "sites").await.unwrap();
         assert_eq!(url.path(), "/proxy/network/integration/v1/sites");
-        assert!(client.scoped_url(ApiScope::Site, "../../x").await.is_err());
+        for path in ["../../x", "a/%2e%2e/%2E%2E/x", "..\\x"] {
+            assert!(client.scoped_url(ApiScope::Site, path).await.is_err(), "{path}");
+        }
     }
 }

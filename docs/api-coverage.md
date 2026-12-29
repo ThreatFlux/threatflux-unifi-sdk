@@ -122,7 +122,7 @@ values. The sync engine supports these resource kinds:
 - Client groups and blocked clients
 
 Only settings that the file contains are compared, and an update keeps the
-others. WAN and VPN networks, and firewall and traffic rules that a file can't
+others. Switches such as `igmp_snooping` are off if the file leaves them out. WAN and VPN networks, and firewall and traffic rules that a file can't
 describe, are left out of an export and are never pruned.
 
 `sync::diff` performs controller reads and computes changes without writes.
