@@ -8,7 +8,7 @@
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use crate::config::schema::normal_mac;
+use crate::config::convert::normal_mac;
 use crate::error::Result;
 
 /// Fields that identify a record and are never compared or changed.

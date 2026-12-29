@@ -7,10 +7,11 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::client::UnifiClient;
+use crate::config::convert::DHCP_DNS_FIELDS;
 use crate::config::schema::{
-    BandwidthLimitConfig, BlockedClientConfig, ClientGroupConfig, ClientsConfig, DHCP_DNS_FIELDS,
-    DhcpConfig, DhcpReservationConfig, DnsConfig, DnsFilteringConfig, DnsRecordConfig,
-    FirewallConfig, FirewallGroupConfig, FirewallRuleConfig, MatchingTargetConfig, NetworkConfig,
+    BandwidthLimitConfig, BlockedClientConfig, ClientGroupConfig, ClientsConfig, DhcpConfig,
+    DhcpReservationConfig, DnsConfig, DnsFilteringConfig, DnsRecordConfig, FirewallConfig,
+    FirewallGroupConfig, FirewallRuleConfig, MatchingTargetConfig, NetworkConfig,
     PortForwardConfig, PortForwardSourceConfig, ScheduleConfig, SiteToSiteConfig,
     TargetDevicesConfig, TrafficActionConfig, TrafficRuleConfig, UnifiConnectionConfig,
     UnifiDeclarativeConfig, VpnConfig, WireGuardClientConfig, WireGuardConfig,

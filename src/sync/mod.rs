@@ -11,10 +11,11 @@ use serde_json::{Map, Value, json};
 use tracing::warn;
 
 use crate::client::UnifiClient;
+use crate::config::convert::{DHCP_DNS_FIELDS, checked_mac, normal_mac};
 use crate::config::schema::{
-    ClientGroupConfig, ClientsConfig, DHCP_DNS_FIELDS, DnsConfig, DnsRecordConfig,
-    FirewallGroupConfig, FirewallRuleConfig, NetworkConfig, PortForwardConfig, TrafficRuleConfig,
-    UnifiDeclarativeConfig, WireGuardConfig, checked_mac, normal_mac,
+    ClientGroupConfig, ClientsConfig, DnsConfig, DnsRecordConfig, FirewallGroupConfig,
+    FirewallRuleConfig, NetworkConfig, PortForwardConfig, TrafficRuleConfig,
+    UnifiDeclarativeConfig, WireGuardConfig,
 };
 use crate::error::{Result, UnifiError};
 use crate::models::traffic::TrafficSchedule;
