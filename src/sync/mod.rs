@@ -92,9 +92,10 @@ pub enum RollbackAction {
         resource: ResourceKind,
         id: String,
     },
-    /// Delete a new record whose ID the controller didn't send. Only a
-    /// `WireGuard` peer can be found without one. For others this fails, so
-    /// that the rollback reports what it leaves behind.
+    /// Delete a new record that its ID alone doesn't identify: a `WireGuard`
+    /// peer, or any record whose ID the controller didn't send. Without an ID,
+    /// a peer is found by its server, key and name. For other records this
+    /// fails, so that the rollback reports what it may leave behind.
     DeleteCreated {
         resource: ResourceKind,
         payload: serde_json::Value,
@@ -111,7 +112,9 @@ pub enum RollbackAction {
 
 /// Sync report containing changes and rollback info.
 ///
-/// After an apply, both lists hold only changes that the controller confirmed.
+/// After an apply, `changes` holds only what the controller confirmed.
+/// `rollback` also covers a change whose reply couldn't be read, because the
+/// controller may have made it.
 #[derive(Debug, Default)]
 pub struct SyncReport {
     pub changes: Vec<SyncChange>,
@@ -161,9 +164,9 @@ pub async fn apply(
 /// Apply configuration changes, recording them in `report` as they are made.
 ///
 /// If this fails, `report` still holds what was changed and how to undo it. The
-/// change that failed is not in it. If that request got no reply, for example
-/// because of a timeout, or a reply that can't be read, the controller may have
-/// made the change all the same.
+/// change that failed is not in it, unless its reply couldn't be read: then
+/// `report` has how to undo it. If the request got no reply, for example because
+/// of a timeout, the controller may have made the change all the same.
 ///
 /// Every section is planned first, so a section that can't be read or is
 /// invalid fails before anything is written.
@@ -291,8 +294,11 @@ impl Run<'_> {
         write: impl Future<Output = Result<R>> + Send,
     ) -> Result<()> {
         if !self.options.dry_run {
-            write.await?;
-            self.report.rollback.push(undo);
+            let result = write.await;
+            if may_be_made(&result) {
+                self.report.rollback.push(undo);
+            }
+            result?;
         }
         self.report.changes.push(change);
         Ok(())
@@ -302,24 +308,29 @@ impl Run<'_> {
     /// refer to. One that is only planned has no ID.
     async fn create<T: Record>(&mut self, desired: &T) -> Result<Option<(Option<String>, String)>> {
         desired.check_new()?;
-        let mut created = None;
-        if !self.options.dry_run {
+        let created = if self.options.dry_run {
+            None
+        } else {
             let before = desired.before_create(self.client).await?;
-            created = desired.create(self.client).await?;
-            let undo = match (before, created.clone()) {
-                (Some(payload), _) => RollbackAction::Upsert { resource: T::KIND, payload },
-                (None, Some(id)) => RollbackAction::Delete { resource: T::KIND, id },
-                (None, None) => RollbackAction::DeleteCreated {
-                    resource: T::KIND,
-                    payload: desired.to_stored()?,
-                },
-            };
-            self.report.rollback.push(undo);
-        }
+            let result = desired.create(self.client).await;
+            if may_be_made(&result) {
+                let id = result.as_ref().ok().cloned().flatten();
+                self.report.rollback.push(match before {
+                    Some(payload) => RollbackAction::Upsert { resource: T::KIND, payload },
+                    None => desired.undo_create(id)?,
+                });
+            }
+            result?
+        };
         self.report.changes.push(record_change(SyncAction::Create, desired));
         let known = created.is_some() || self.options.dry_run;
         Ok(known.then(|| (created, desired.name())))
     }
+}
+
+/// Whether the controller made a change, or sent a reply that doesn't tell.
+const fn may_be_made<R>(result: &Result<R>) -> bool {
+    matches!(result, Ok(_) | Err(UnifiError::InvalidResponse(_) | UnifiError::JsonError(_)))
 }
 
 const fn change(resource: ResourceKind, action: SyncAction, name: String) -> SyncChange {

@@ -118,12 +118,11 @@ impl<'a> VpnService<'a> {
     }
 
     /// Find a peer that was created without a reply by its key and name. None
-    /// is returned if more than one fits, because the others are not new.
+    /// is returned unless exactly one has both, because another may be older.
     async fn find_created_peer(&self, peer: &WireGuardPeer) -> Result<Option<Value>> {
         let mut records = self.peer_records(peer_server(peer)?).await?;
         records.retain(|record| {
-            record["public_key"] == peer.public_key
-                && (record["name"].is_null() || record["name"] == peer.name)
+            record["public_key"] == peer.public_key && record["name"] == peer.name
         });
         Ok(records.pop().filter(|_| records.is_empty()))
     }
@@ -180,8 +179,14 @@ impl<'a> VpnService<'a> {
         let updated: Option<Value> = self.client.write_v2(Method::PUT, &path, &body).await?;
         let record = match updated {
             Some(record) => Some(record),
-            // The update is made, so a failure to read it back is no error.
-            None => self.find_peer_record(server_id, id).await.ok().flatten(),
+            None => match self.find_peer_record(server_id, id).await {
+                Ok(None) => {
+                    return Err(UnifiError::NotFound(format!("WireGuard peer {id} not found")));
+                }
+                Ok(record) => record,
+                // The update is made, so a failure to read it back is no error.
+                Err(_) => None,
+            },
         };
         stored_peer(&peer, record)
     }
@@ -400,9 +405,15 @@ pub(crate) fn peer_server(peer: &WireGuardPeer) -> Result<&str> {
     })
 }
 
-/// The peer that a write stored, if it is known. Its record may leave out
-/// fields that were sent.
+/// The peer that a write stored, if its record is known. The write is made, so
+/// only the ID is taken from a record that can't be read.
 fn stored_peer(sent: &WireGuardPeer, stored: Option<Value>) -> Result<WireGuardPeer> {
+    let id = stored.as_ref().map(|record| serde_json::json!({ "_id": record["_id"] }));
+    merged_peer(sent, stored).or_else(|_| merged_peer(sent, id))
+}
+
+/// A record may leave out fields that were sent.
+fn merged_peer(sent: &WireGuardPeer, stored: Option<Value>) -> Result<WireGuardPeer> {
     let mut record = sent.to_record()?;
     if let (Some(record), Some(Value::Object(stored))) = (record.as_object_mut(), stored) {
         record.extend(stored);

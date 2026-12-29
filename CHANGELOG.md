@@ -183,9 +183,10 @@ This file records changes that need more context than a commit subject.
   a new VPN, and one whose name a new VPN makes ambiguous is refused.
 - `list_wireguard_peers_for_server` leaves out peers that name another server,
   and an export reads the peers of a server from this list, as `sync` does.
-- `RollbackAction` is `#[non_exhaustive]` and has `DeleteCreated`, for a record
-  that the controller created without sending its ID. A rollback finds a new
-  WireGuard peer by its key and name, and reports any other that it leaves.
+- `RollbackAction` is `#[non_exhaustive]` and has `DeleteCreated`, for WireGuard
+  peers and for records that the controller created without sending their ID. A
+  rollback looks for such a peer by its key and name, and returns an error for
+  what it can't delete. It also covers a change whose reply couldn't be read.
 - Writes to UniFi OS consoles send the CSRF token that the console expects. It
   is read from the login header or from the claim inside the `TOKEN` cookie,
   and follows the console's `X-Updated-CSRF-Token` rotation. The SDK used to

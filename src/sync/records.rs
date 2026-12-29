@@ -17,8 +17,8 @@ use crate::services::{
     TrafficService, VpnService,
 };
 
-use super::ResourceKind;
 use super::rollback::write_back;
+use super::{ResourceKind, RollbackAction};
 
 /// A record that a sync can create, update and delete.
 pub(super) trait Record: Serialize + DeserializeOwned + Send + Sync {
@@ -65,12 +65,21 @@ pub(super) trait Record: Serialize + DeserializeOwned + Send + Sync {
 
     fn delete(client: &UnifiClient, id: &str) -> impl Future<Output = Result<()>> + Send;
 
-    /// Delete this record, which was created without learning its ID.
+    /// The action that takes the creation of this record back.
+    fn undo_create(&self, id: Option<String>) -> Result<RollbackAction> {
+        let resource = Self::KIND;
+        Ok(match id {
+            Some(id) => RollbackAction::Delete { resource, id },
+            None => RollbackAction::DeleteCreated { resource, payload: self.to_stored()? },
+        })
+    }
+
+    /// Delete this new record, whose ID may be unknown.
     fn delete_created(&self, _client: &UnifiClient) -> impl Future<Output = Result<()>> + Send {
         let (kind, name) = (Self::KIND, self.name());
         async move {
             Err(UnifiError::InvalidResponse(format!(
-                "the controller sent no ID for the new {kind:?} {name:?}, so it was not deleted"
+                "the controller sent no ID for the new {kind:?} {name:?}, so it can't be deleted"
             )))
         }
     }
@@ -178,8 +187,17 @@ vpn_record!(
         VpnService::new(client).delete_peer_of(peer_server(self)?, id).await
     }
 
+    /// With its server, which a list of all peers may leave out.
+    fn undo_create(&self, id: Option<String>) -> Result<RollbackAction> {
+        let payload = Self { id, ..self.clone() }.to_record()?;
+        Ok(RollbackAction::DeleteCreated { resource: Self::KIND, payload })
+    }
+
     async fn delete_created(&self, client: &UnifiClient) -> Result<()> {
-        VpnService::new(client).delete_created_peer(self).await
+        match &self.id {
+            Some(id) => self.prune(client, id).await,
+            None => VpnService::new(client).delete_created_peer(self).await,
+        }
     }
 );
 vpn_record!(

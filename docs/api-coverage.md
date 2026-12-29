@@ -153,9 +153,16 @@ plan a prune too, use `sync::apply` with `dry_run` and `prune`.
 resources. A `SyncReport` records inverse actions and exposes `rollback`,
 but apply and rollback are not transactions: either can partially complete.
 A deleted record that a rollback restores gets a new ID. Rules that the rollback
-restores refer to it, but other records that held the old ID do not. If the
-controller creates a record without sending its ID, a rollback finds a new
-WireGuard peer by its key and name, and fails for any other record.
+restores refer to it, but other records that held the old ID do not.
+
+If the reply to a change can't be read or has no record, the change may be made
+or not. `sync` then stops with an error, except for WireGuard peers, and the
+report still has how to undo the change. A rollback can't delete a new record
+whose ID is unknown. It returns an error, and the record has to be removed by
+hand if it exists. Only a new WireGuard peer is looked up by its key and name,
+and it stays too, with an error, unless the server's list can be read and has
+exactly one such peer.
+
 `sync::apply_into` keeps the report when a change fails. Both plan every section
 before they write, so a missing name or an unreadable section changes nothing.
 Always inspect a diff and test against a non-production site.

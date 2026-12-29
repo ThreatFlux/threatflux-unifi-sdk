@@ -164,6 +164,19 @@ async fn an_update_without_a_reply_fails_if_the_peer_is_gone() {
 
 #[tokio::test]
 async fn an_update_that_was_made_succeeds_if_it_cannot_be_read_back() {
+    let stored = update_with_later_list(500, json!({})).await.unwrap();
+    assert_eq!((stored.id.as_deref(), stored.name.as_str()), (Some("p1"), "New name"));
+    // The peer was deleted meanwhile.
+    let err = update_with_later_list(200, json!([])).await.unwrap_err();
+    assert!(matches!(err, UnifiError::NotFound(_)), "{err}");
+}
+
+/// Update a peer without a reply. After that, its server's list gets `status`
+/// and `body`.
+async fn update_with_later_list(
+    status: u16,
+    body: Value,
+) -> threatflux_unifi_sdk::Result<WireGuardPeer> {
     let server = unifi_os().await;
     let made = Arc::new(AtomicBool::new(false));
     let updated = Arc::clone(&made);
@@ -171,11 +184,13 @@ async fn an_update_that_was_made_succeeds_if_it_cannot_be_read_back() {
         .mock_async(move |when, then| {
             when.method(GET).path(format!("{SITE_V2}/wireguard/wg/users"));
             then.respond_with(move |_| {
-                let status = if made.load(Ordering::SeqCst) { 500 } else { 200 };
+                let made = made.load(Ordering::SeqCst);
+                let (status, body) =
+                    if made { (status, body.clone()) } else { (200, json!([peer()])) };
                 HttpMockResponse::builder()
                     .status(status)
                     .header("content-type", "application/json")
-                    .body(json!([peer()]).to_string())
+                    .body(body.to_string())
                     .build()
             });
         })
@@ -192,18 +207,21 @@ async fn an_update_that_was_made_succeeds_if_it_cannot_be_read_back() {
     let client = connect(&server).await;
     let mut phone = WireGuardPeer::new("New name", "peer-public");
     phone.server_id = Some("wg".to_string());
-    let stored = VpnService::new(&client).update_wireguard_peer("p1", &phone).await.unwrap();
-    assert_eq!((stored.id.as_deref(), stored.name.as_str()), (Some("p1"), "New name"));
+    VpnService::new(&client).update_wireguard_peer("p1", &phone).await
 }
 
 #[tokio::test]
 async fn a_listed_peer_only_replaces_the_fields_it_has() {
     let listings = [
-        ("partial", json!({ "_id": "p1", "public_key": "peer-public" }), vec!["10.7.0.0/24"]),
+        (
+            "partial",
+            json!({ "_id": "p1", "name": "Phone", "public_key": "peer-public" }),
+            vec!["10.7.0.0/24"],
+        ),
         (
             "cleared",
-            json!({ "_id": "p1", "public_key": "peer-public", "allowed_ips": [],
-                    "networkId": "" }),
+            json!({ "_id": "p1", "name": "Phone", "public_key": "peer-public",
+                    "allowed_ips": [], "networkId": "" }),
             vec![],
         ),
     ];

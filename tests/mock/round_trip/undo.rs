@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
+use threatflux_unifi_sdk::UnifiClient;
 
 #[tokio::test]
 async fn an_undo_refers_to_the_records_that_it_created_again() {
@@ -167,21 +168,24 @@ async fn a_prune_deletes_only_vpns_that_an_undo_can_create_again() {
     assert_eq!(paths(writes), ["POST rest/networkconf"]);
 }
 
-/// A site with a WireGuard server whose peers are written without a reply, and
-/// can't be listed after the first write until `readable` is set.
+/// A site with a WireGuard server whose peers are written without a reply.
+/// After the first write, it lists `listed` if `readable` is set, and fails to
+/// list them otherwise. The list of all peers doesn't name their server.
 async fn site_with_silent_peers(readable: Arc<AtomicBool>, listed: Value) -> Site {
     let server = json!({ "_id": "silent", "name": "WireGuard", "purpose": "remote-user-vpn",
         "vpn_type": "wireguard-server", "enabled": true, "ip_subnet": "10.9.0.1/24" });
-    let site = Site::new(json!({ "networkconf": [server] })).await;
+    let site = Site::new(json!({ "networkconf": [server], "wireguard/users": listed })).await;
     let writes = Arc::clone(&site.writes);
+    let written = AtomicBool::new(false);
     site.server
         .mock_async(move |when, then| {
             when.method(GET).path(format!("{SITE_V2}/wireguard/silent/users"));
             then.respond_with(move |_| {
-                let (status, body) = if readable.load(Ordering::SeqCst) {
-                    (200, listed.clone())
-                } else if writes.lock().unwrap().is_empty() {
+                written.fetch_or(!writes.lock().unwrap().is_empty(), Ordering::SeqCst);
+                let (status, body) = if !written.load(Ordering::SeqCst) {
                     (200, json!([]))
+                } else if readable.load(Ordering::SeqCst) {
+                    (200, listed.clone())
                 } else {
                     (500, json!({}))
                 };
@@ -196,38 +200,87 @@ async fn site_with_silent_peers(readable: Arc<AtomicBool>, listed: Value) -> Sit
     site
 }
 
-#[tokio::test]
-async fn a_new_peer_without_an_id_is_reported_and_found_for_the_undo() {
+/// Create the peer "Phone", which must be reported.
+async fn create_silent_peer(site: &Site, client: &UnifiClient) -> SyncReport {
     let config = load(json!({ "vpn": { "wireguard": {
         "enabled": true, "network": "10.9.0.1/24",
         "clients": [{ "name": "Phone", "public_key": "k", "assigned_ip": "10.9.0.2" }]
     } } }))
     .unwrap();
+    let mut report = SyncReport::default();
+    apply_into(client, &config, APPLY, &mut report).await.unwrap();
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(report.changes[0].action, SyncAction::Create);
+    let writes = site.writes();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0].0, "POST wireguard/silent/users/batch");
+    report
+}
+
+fn deletes_silent_peer(id: &str) -> Vec<(String, Value)> {
+    vec![("POST wireguard/silent/users/batch_delete".to_string(), json!([id]))]
+}
+
+#[tokio::test]
+async fn an_undo_finds_a_new_peer_whose_id_is_unknown() {
     let peer = |id: &str, name: &str| json!({ "_id": id, "name": name, "public_key": "k" });
     for (listed, deleted) in [
         // The other has the same key, but was there before.
         (json!([peer("old", "Tablet"), peer("new", "Phone")]), Some("new")),
+        (json!([{ "_id": "old", "public_key": "k" }]), None),
         (json!([peer("one", "Phone"), peer("two", "Phone")]), None),
         (json!([]), None),
     ] {
         let readable = Arc::new(AtomicBool::new(false));
         let site = site_with_silent_peers(Arc::clone(&readable), listed).await;
         let client = connect(&site.server).await;
-        let mut report = SyncReport::default();
-        apply_into(&client, &config, APPLY, &mut report).await.unwrap();
-        assert_eq!(report.changes.len(), 1);
-        assert_eq!(report.changes[0].action, SyncAction::Create);
+        let report = create_silent_peer(&site, &client).await;
 
         // A rollback that can't find the peer says so and deletes nothing.
         report.rollback(&client).await.unwrap_err();
-        let writes = site.writes();
-        assert_eq!(writes.len(), 1, "{writes:?}");
-        assert_eq!(writes[0].0, "POST wireguard/silent/users/batch");
+        assert_eq!(site.writes(), []);
 
         readable.store(true, Ordering::SeqCst);
         let undone = report.rollback(&client).await;
-        let delete = |id| ("POST wireguard/silent/users/batch_delete".to_string(), json!([id]));
-        assert_eq!(site.writes(), deleted.map(delete).into_iter().collect::<Vec<_>>());
+        assert_eq!(site.writes(), deleted.map(deletes_silent_peer).unwrap_or_default());
         assert_eq!(undone.is_ok(), deleted.is_some(), "{undone:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_undo_deletes_a_new_peer_from_the_server_it_was_created_on() {
+    for fields in [json!({}), json!({ "networkId": "" }), json!({ "allowed_ips": 5 })] {
+        let peer = with(json!({ "_id": "new", "name": "Phone", "public_key": "k" }), &fields);
+        let site = site_with_silent_peers(Arc::new(AtomicBool::new(true)), json!([peer])).await;
+        let client = connect(&site.server).await;
+        let report = create_silent_peer(&site, &client).await;
+        report.rollback(&client).await.unwrap();
+        assert_eq!(site.writes(), deletes_silent_peer("new"), "{fields}");
+    }
+}
+
+#[tokio::test]
+async fn a_change_with_an_unreadable_reply_can_be_undone_or_is_reported() {
+    let config = load(json!({
+        "networks": [{ "name": "unread", "subnet": "10.5.0.1/24", "domain": "new.lan" }]
+    }))
+    .unwrap();
+    let old = json!({ "_id": "n", "name": "unread", "purpose": "corporate",
+                      "ip_subnet": "10.5.0.1/24", "domain_name": "old.lan" });
+    for (networks, undo) in [(json!([]), None), (json!([old]), Some("old.lan"))] {
+        let site = Site::new(json!({ "networkconf": networks })).await;
+        let client = connect(&site.server).await;
+        let mut report = SyncReport::default();
+        let error = apply_into(&client, &config, APPLY, &mut report).await.unwrap_err();
+        assert!(matches!(error, UnifiError::InvalidResponse(_)), "{error}");
+        assert!(report.changes.is_empty());
+        assert_eq!(site.writes().len(), 1);
+
+        // A new network without an ID can't be deleted, and the undo of an
+        // update gets no readable reply either.
+        report.rollback(&client).await.unwrap_err();
+        let writes = site.writes();
+        let domains: Vec<_> = writes.iter().map(|(_, body)| body["domain_name"].as_str()).collect();
+        assert_eq!(domains, undo.map(Some).into_iter().collect::<Vec<_>>());
     }
 }

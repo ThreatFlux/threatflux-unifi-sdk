@@ -20,7 +20,7 @@ use crate::config::{
 use crate::error::{Result, UnifiError};
 use crate::models::{
     Client, ClientGroup, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, Network,
-    PortForward, SiteVpn, WireGuardPeer, WireGuardServer,
+    PortForward, SiteVpn,
 };
 use crate::services::{
     ClientService, DhcpService, DnsService, FirewallService, NetworkService, PortForwardService,
@@ -68,15 +68,7 @@ pub async fn export_with_warnings(
     let port_forwards = PortForwardService::new(client).list().await?;
     let traffic_rules = TrafficService::new(client).list().await;
     let traffic_rules = exported("traffic rules", traffic_rules)?;
-    let wireguard_servers = vpn_service.list_wireguard_servers().await?;
-    // Read as `sync` does, so that a peer which it would prune isn't missing.
-    let wireguard_peers = match wireguard_servers.first() {
-        Some(server) => {
-            let peers = vpn_service.list_wireguard_peers_for_server(&record_id(server)?).await;
-            exported("WireGuard clients", peers)?
-        }
-        None => Vec::new(),
-    };
+    let wireguard = export_wireguard(&vpn_service, &mut warnings).await?;
     let site_vpns = vpn_service.list_site_vpns().await?;
     let dhcp_reservations = DhcpService::new(client).list_reservations().await?;
     let dns_records = DnsService::new(client).list().await;
@@ -96,7 +88,7 @@ pub async fn export_with_warnings(
         port_forward: export_port_forwards(port_forwards, &mut warnings),
         traffic_rules: export_traffic_rules(&traffic_rules, &network_names, &mut warnings),
         vpn: Some(VpnConfig {
-            wireguard: export_wireguard(&wireguard_servers, &wireguard_peers, &mut warnings),
+            wireguard,
             site_to_site: export_site_vpns(site_vpns, &mut warnings),
         }),
         dhcp_reservations: export_dhcp_reservations(dhcp_reservations, &network_names),
@@ -325,19 +317,24 @@ fn export_port_forwards(
     configs
 }
 
-fn export_wireguard(
-    servers: &[WireGuardServer],
-    peers: &[WireGuardPeer],
+async fn export_wireguard(
+    service: &VpnService<'_>,
     warnings: &mut Vec<String>,
-) -> Option<WireGuardConfig> {
-    let (server, others) = servers.split_first()?;
+) -> Result<Option<WireGuardConfig>> {
+    let servers = service.list_wireguard_servers().await?;
+    let Some((server, others)) = servers.split_first() else {
+        return Ok(None);
+    };
     for other in others {
         warnings.push(format!(
             "WireGuard server {:?} not exported: a config can describe only one",
             other.name
         ));
     }
-    Some(WireGuardConfig {
+    // Read as `sync` does, so that a peer which it would prune isn't missing.
+    let peers = service.list_wireguard_peers_for_server(&record_id(server)?).await;
+    let peers = exported("WireGuard clients", peers)?;
+    Ok(Some(WireGuardConfig {
         name: Some(server.name.clone()),
         enabled: server.enabled,
         port: Some(server.port),
@@ -355,7 +352,7 @@ fn export_wireguard(
                 enabled: peer.enabled,
             })
             .collect(),
-    })
+    }))
 }
 
 fn export_site_vpns(vpns: Vec<SiteVpn>, warnings: &mut Vec<String>) -> Vec<SiteToSiteConfig> {

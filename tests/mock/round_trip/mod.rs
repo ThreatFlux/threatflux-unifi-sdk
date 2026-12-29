@@ -29,7 +29,8 @@ impl Site {
     ///
     /// Writes succeed, except for updates of an ID that starts with `gone`,
     /// which get the reply for a record that no longer exists. The peers of the
-    /// server `silent` are written without a reply.
+    /// server `silent` are written without a reply, and records that have
+    /// `unread` in them with one that doesn't hold the record.
     async fn new(collections: Value) -> Self {
         let server = unifi_os().await;
         serve(&server, &collections).await;
@@ -123,8 +124,12 @@ async fn record_writes(server: &MockServer, log: Arc<Mutex<Vec<String>>>) {
                     "fwd_port": "1", "mac": MAC, "fixed_ip": "10.0.0.4", "key": "k", "value": "v",
                     "record_type": "A"
                 });
-                let body =
-                    if silent { String::new() } else { envelope(json!([record])).to_string() };
+                let records = if request.body_string().contains("unread") {
+                    json!([])
+                } else {
+                    json!([record])
+                };
+                let body = if silent { String::new() } else { envelope(records).to_string() };
                 HttpMockResponse::builder()
                     .status(if silent { 204 } else { 200 })
                     .header("content-type", "application/json")
