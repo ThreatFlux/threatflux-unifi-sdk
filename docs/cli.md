@@ -31,7 +31,8 @@ export UNIFI_TIMEOUT=30
 ```
 
 Set `UNIFI_USERNAME` and `UNIFI_PASSWORD` instead of `UNIFI_API_KEY` to sign in
-with an account. `--two-factor-code` adds a code if the account needs one.
+with an account. An empty `UNIFI_API_KEY` counts as unset. `--two-factor-code`
+adds a code if the account needs one.
 
 TLS verification defaults to true with an API key and to false otherwise. Always
 set `UNIFI_VERIFY_SSL=true` in production after configuring a trusted controller
@@ -79,6 +80,8 @@ unifi-cli diff --config config/unifi.example.yaml
 unifi-cli sync --config config/unifi.example.yaml --dry-run
 ```
 
+`diff --prune` and `sync --dry-run --prune` also list what a prune would delete.
+
 After reviewing the plan, omit `--dry-run` to apply it:
 
 ```bash
@@ -101,7 +104,8 @@ a command.
 - A command that receives an uncertain response may have been applied by the
   controller; reconcile state before rerunning it.
 - Export covers the sync engine's modeled resource groups, not every controller
-  setting and not a controller backup archive.
+  setting and not a controller backup archive. It names what it leaves out on
+  standard error.
 - Controller endpoints can change across UniFi Network and firmware versions.
 
 For all configuration fields and session behavior, see
