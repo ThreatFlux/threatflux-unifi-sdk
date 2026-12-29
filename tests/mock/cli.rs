@@ -1,4 +1,5 @@
 use super::*;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Run the CLI against a mock server, without the caller's environment.
@@ -11,6 +12,14 @@ async fn run(server: &MockServer, args: &[&str]) -> (bool, String) {
     let output = tokio::task::spawn_blocking(move || command.output()).await.unwrap().unwrap();
     let text = if output.status.success() { output.stdout } else { output.stderr };
     (output.status.success(), String::from_utf8(text).unwrap())
+}
+
+/// Write a config file that no other test uses.
+fn config_file(name: &str, content: &Value) -> PathBuf {
+    let file = format!("{name}-{}.json", std::process::id());
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(file);
+    std::fs::write(&path, content.to_string()).unwrap();
+    path
 }
 
 #[tokio::test]
@@ -44,13 +53,12 @@ async fn sync_names_the_changes_made_before_an_error() {
     }
     let created = envelope(json!([{ "_id": "n1", "name": "New" }]));
     reply(&server, POST, format!("{SITE}/rest/networkconf"), created).await;
-    let config = std::env::temp_dir().join(format!("unifi-cli-{}.json", std::process::id()));
     let content = json!({
         "unifi": { "host": server.base_url(), "username": "u", "password": "p" },
         "networks": [{ "name": "New", "subnet": "10.1.0.1/24" }],
         "port_forward": [{ "name": "web", "dst_port": "80", "fwd": "10.1.0.2", "fwd_port": "80" }]
     });
-    std::fs::write(&config, content.to_string()).unwrap();
+    let config = config_file("sync", &content);
     let (ok, output) = run(&server, &["sync", "--config", config.to_str().unwrap()]).await;
     std::fs::remove_file(&config).unwrap();
     assert!(!ok && output.contains("before the error: Create Network: New"), "{output}");
@@ -67,10 +75,9 @@ async fn diff_with_prune_lists_deletions() {
     reply(&server, GET, format!("{SITE}/stat/sysinfo"), envelope(json!([{ "version": "8.6.9" }])))
         .await;
     reply(&server, GET, format!("{SITE_V2}/trafficrules"), json!([])).await;
-    let config = std::env::temp_dir().join(format!("unifi-cli-diff-{}.json", std::process::id()));
     let content =
         json!({ "unifi": { "host": server.base_url(), "username": "u", "password": "p" } });
-    std::fs::write(&config, content.to_string()).unwrap();
+    let config = config_file("diff", &content);
     let path = config.to_str().unwrap();
     let pruned = run(&server, &["diff", "--prune", "--config", path]).await;
     let kept = run(&server, &["diff", "--config", path]).await;
