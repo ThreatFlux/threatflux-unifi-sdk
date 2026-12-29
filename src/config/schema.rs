@@ -89,6 +89,7 @@ where
 /// Production configuration should set it to `true` and use a trusted
 /// controller certificate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnifiConnectionConfig {
     /// Controller URL, hostname, or IP address.
     pub host: String,
@@ -142,6 +143,7 @@ impl UnifiConnectionConfig {
 
 /// Top-level declarative configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnifiDeclarativeConfig {
     pub unifi: UnifiConnectionConfig,
 
@@ -249,6 +251,7 @@ impl NetworkConfig {
 
 /// DHCP settings for a network.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DhcpConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -264,6 +267,7 @@ pub struct DhcpConfig {
 
 /// Firewall group config.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FirewallGroupConfig {
     pub name: String,
     #[serde(rename = "type", deserialize_with = "known")]
@@ -288,6 +292,7 @@ impl FirewallGroupConfig {
 
 /// Firewall rules by ruleset.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct FirewallConfig {
     #[serde(default)]
     pub wan_in: Vec<FirewallRuleConfig>,
@@ -331,6 +336,7 @@ impl FirewallConfig {
 
 /// Firewall rule configuration (name-based references).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FirewallRuleConfig {
     pub name: String,
     #[serde(default)]
@@ -376,6 +382,7 @@ pub struct FirewallRuleConfig {
 
 /// Port forwarding configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PortForwardConfig {
     pub name: String,
     #[serde(default = "default_true")]
@@ -394,6 +401,7 @@ pub struct PortForwardConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum PortForwardSourceConfig {
     #[serde(rename = "any")]
     Any,
@@ -408,6 +416,7 @@ pub enum PortForwardSourceConfig {
 
 /// Traffic rule configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrafficRuleConfig {
     pub description: String,
     #[serde(default)]
@@ -434,7 +443,7 @@ pub enum TrafficActionConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum MatchingTargetConfig {
     #[default]
     AllTraffic,
@@ -456,7 +465,7 @@ pub enum MatchingTargetConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum TargetDevicesConfig {
     #[default]
     AllClients,
@@ -469,6 +478,7 @@ pub enum TargetDevicesConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScheduleConfig {
     #[serde(deserialize_with = "known_days")]
     pub days: Vec<DayOfWeek>,
@@ -477,6 +487,7 @@ pub struct ScheduleConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BandwidthLimitConfig {
     pub download_kbps: Option<u32>,
     pub upload_kbps: Option<u32>,
@@ -484,6 +495,7 @@ pub struct BandwidthLimitConfig {
 
 /// VPN configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VpnConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard: Option<WireGuardConfig>,
@@ -492,6 +504,7 @@ pub struct VpnConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireGuardConfig {
     pub name: Option<String>,
     #[serde(default)]
@@ -508,6 +521,7 @@ pub struct WireGuardConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireGuardClientConfig {
     pub name: String,
     pub public_key: String,
@@ -522,6 +536,7 @@ pub struct WireGuardClientConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SiteToSiteConfig {
     pub name: String,
     #[serde(default)]
@@ -540,6 +555,7 @@ pub struct SiteToSiteConfig {
 
 /// DHCP reservation config with name-based network reference.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DhcpReservationConfig {
     pub mac: String,
     pub ip: String,
@@ -551,6 +567,7 @@ pub struct DhcpReservationConfig {
 
 /// DNS configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DnsConfig {
     #[serde(default)]
     pub records: Vec<DnsRecordConfig>,
@@ -561,6 +578,7 @@ pub struct DnsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DnsRecordConfig {
     pub key: String,
     pub value: String,
@@ -580,6 +598,7 @@ pub struct DnsRecordConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DnsFilteringConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -589,6 +608,7 @@ pub struct DnsFilteringConfig {
 
 /// Client policies (blocked list, groups).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientsConfig {
     #[serde(default)]
     pub blocked: Vec<BlockedClientConfig>,
@@ -597,6 +617,7 @@ pub struct ClientsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlockedClientConfig {
     pub mac: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -604,6 +625,7 @@ pub struct BlockedClientConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientGroupConfig {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
