@@ -130,11 +130,27 @@ impl<'a> VpnService<'a> {
     /// Get a WireGuard peer by ID.
     #[instrument(skip(self))]
     pub async fn get_wireguard_peer(&self, id: &str) -> Result<WireGuardPeer> {
-        self.list_wireguard_peers()
-            .await?
+        let peers = self.list_wireguard_peers().await?;
+        let mut peer = peers
             .into_iter()
             .find(|peer| peer.id.as_deref() == Some(id))
-            .ok_or_else(|| UnifiError::NotFound(format!("WireGuard peer {id} not found")))
+            .ok_or_else(|| UnifiError::NotFound(format!("WireGuard peer {id} not found")))?;
+        if peer_server(&peer).is_err() {
+            peer.server_id = self.find_server_of(id).await?;
+        }
+        Ok(peer)
+    }
+
+    /// Find the server of a peer that the list of all peers gives without one.
+    /// None is returned unless exactly one server lists it.
+    async fn find_server_of(&self, id: &str) -> Result<Option<String>> {
+        let mut found = Vec::new();
+        for server in self.list_wireguard_servers().await?.into_iter().filter_map(|it| it.id) {
+            if self.find_peer_record(&server, id).await?.is_some() {
+                found.push(server);
+            }
+        }
+        Ok(found.pop().filter(|_| found.is_empty()))
     }
 
     /// Create a WireGuard peer on the server that its `server_id` names.

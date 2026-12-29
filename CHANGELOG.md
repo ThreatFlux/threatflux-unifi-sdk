@@ -190,6 +190,8 @@ This file records changes that need more context than a commit subject.
 - **Breaking:** a write that the controller accepted with a reply that can't be
   read, or that lacks the record, fails with `UnifiError::UnreadableReply`
   instead of `InvalidResponse`, because the change may be made.
+- `VpnService::get_wireguard_peer` looks up the peer's server if the list of all
+  peers leaves it out, so that the peer can be changed and deleted.
 - `Debug` output of networks, connection settings, VPN and network config types
   and rollback actions hides passwords and keys.
 - Writes to UniFi OS consoles send the CSRF token that the console expects. It

@@ -1,6 +1,6 @@
 use super::*;
 use threatflux_unifi_sdk::models::site::SystemLogQuery;
-use threatflux_unifi_sdk::{BackupService, SiteService};
+use threatflux_unifi_sdk::{BackupService, SiteService, UnifiError};
 
 #[tokio::test]
 async fn sites_and_health() {
@@ -103,4 +103,25 @@ async fn backups_are_downloaded_unchanged() {
     let backup = BackupService::new(&client);
     assert_eq!(backup.download_bytes("auto 1.unf").await.unwrap(), bytes);
     assert!(backup.download_bytes("..").await.is_err());
+}
+
+#[tokio::test]
+async fn an_unreadable_reply_to_a_search_is_no_change() {
+    let server = unifi_os().await;
+    server
+        .mock_async(|when, then| {
+            when.method(POST).path_includes("/default/");
+            then.status(200).body("not JSON");
+        })
+        .await;
+    let client = connect(&server).await;
+    let searches = [
+        SiteService::new(&client).system_log(&SystemLogQuery::default()).await.map(drop),
+        BackupService::new(&client).list().await.map(drop),
+    ];
+    for search in searches {
+        assert!(matches!(search, Err(UnifiError::InvalidResponse(_))), "{search:?}");
+    }
+    let archived = SiteService::new(&client).archive_alarms().await;
+    assert!(matches!(archived, Err(UnifiError::UnreadableReply(_))), "{archived:?}");
 }

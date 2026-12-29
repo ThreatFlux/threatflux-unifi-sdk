@@ -213,6 +213,15 @@ pub fn unreadable(error: UnifiError) -> UnifiError {
     }
 }
 
+/// The error of a request that only reads, though its method is that of a
+/// write.
+pub fn only_read(error: UnifiError) -> UnifiError {
+    match error {
+        UnifiError::UnreadableReply(reason) => UnifiError::InvalidResponse(reason),
+        error => error,
+    }
+}
+
 /// The record that a write returned.
 pub fn written<T>(records: impl IntoIterator<Item = T>) -> Result<T> {
     let record = records.into_iter().next();

@@ -362,3 +362,27 @@ async fn a_peer_switch_is_used_where_the_record_has_one() {
     assert_eq!(updated.interface_ip.as_deref(), Some("10.9.0.2"));
     update.assert_async().await;
 }
+
+#[tokio::test]
+async fn a_peer_listed_without_its_server_is_looked_up() {
+    for listed_by in [vec!["wg"], vec!["wg", "wg2"], vec![]] {
+        let server = unifi_os().await;
+        let mut servers = vec![networks()[1].clone(), networks()[1].clone()];
+        servers[1]["_id"] = "wg2".into();
+        reply(&server, GET, format!("{SITE}/rest/networkconf"), envelope(json!(servers))).await;
+        let mut phone = peer();
+        phone["networkId"].take();
+        reply(&server, GET, format!("{SITE_V2}/wireguard/users"), json!([phone])).await;
+        for id in ["wg", "wg2"] {
+            let peers = if listed_by.contains(&id) { json!([phone]) } else { json!([]) };
+            reply(&server, GET, format!("{SITE_V2}/wireguard/{id}/users"), peers).await;
+        }
+        let path = format!("{SITE_V2}/wireguard/wg/users/batch_delete");
+        let delete = reply(&server, POST, path, json!([])).await;
+        let client = connect(&server).await;
+        let deleted = VpnService::new(&client).delete_wireguard_peer("p1").await;
+        // More than one server, or none, leaves open which one it is.
+        assert_eq!(deleted.is_ok(), listed_by == ["wg"], "{listed_by:?}: {deleted:?}");
+        delete.assert_calls_async(usize::from(listed_by == ["wg"])).await;
+    }
+}

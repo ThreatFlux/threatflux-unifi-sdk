@@ -2,7 +2,7 @@
 
 use tracing::instrument;
 
-use crate::client::{ApiScope, UnifiClient, path_segment};
+use crate::client::{ApiScope, UnifiClient, only_read, path_segment};
 use crate::error::{Result, UnifiError};
 use crate::models::backup::{Backup, BackupSettings};
 
@@ -24,7 +24,7 @@ impl<'a> BackupService<'a> {
         let cmd = serde_json::json!({
             "cmd": "list-backups"
         });
-        self.client.command("backup", &cmd).await
+        self.client.command("backup", &cmd).await.map_err(only_read)
     }
 
     /// Create a new backup.

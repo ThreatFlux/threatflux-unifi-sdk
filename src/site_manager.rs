@@ -32,7 +32,7 @@ use tracing::instrument;
 use url::Url;
 
 use crate::client::{
-    api_key_header, connection_error, http_client, join_below, path_segment, read_reply,
+    api_key_header, connection_error, http_client, join_below, only_read, path_segment, read_reply,
     require_https, status_error, take_field, with_query,
 };
 use crate::error::{Result, UnifiError};
@@ -222,7 +222,8 @@ impl SiteManagerClient {
     ) -> Result<Vec<IspMetrics>> {
         let path = format!("v1/isp-metrics/{}/query", interval.as_str());
         let body = json!({ "sites": sites });
-        let reply: Envelope<Value> = self.request(Method::POST, &path, &[], Some(&body)).await?;
+        let reply: Envelope<Value> =
+            self.request(Method::POST, &path, &[], Some(&body)).await.map_err(only_read)?;
         if reply.data["status"] == "partialSuccess" {
             let message = reply.data["message"].as_str().unwrap_or("some sites have no metrics");
             return Err(UnifiError::api_error("partialSuccess", message));

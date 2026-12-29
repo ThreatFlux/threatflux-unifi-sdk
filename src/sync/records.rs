@@ -264,6 +264,11 @@ impl Record for DhcpReservation {
         DhcpService::new(client).delete_reservation(id).await
     }
 
+    /// The MAC address is known even if the reply can't be read.
+    fn undo_create(&self, _id: Option<String>) -> RollbackAction {
+        RollbackAction::Delete { resource: Self::KIND, id: self.name() }
+    }
+
     async fn restore(client: &UnifiClient, payload: &Value) -> Result<Option<String>> {
         if payload["use_fixedip"] == false {
             let mac = payload["mac"].as_str().unwrap_or_default();

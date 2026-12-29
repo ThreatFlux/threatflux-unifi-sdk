@@ -296,8 +296,8 @@ async fn a_change_with_an_unreadable_reply_can_be_undone_or_is_reported() {
     }
 }
 
-/// Change the address of the listed peer `name`, which fails. From the third time on, which is right before the change, the list
-/// isn't JSON if `broken_list` is set.
+/// Change the address of the listed peer `name`, which fails. If `broken_list`
+/// is set, the list isn't JSON from the third time on, right before the change.
 async fn fail_to_update_a_peer(site: &Site, name: &str, broken_list: bool) -> SyncReport {
     let peer = json!({ "_id": "p1", "name": name, "public_key": "k", "networkId": "silent",
                        "interface_ip": "10.9.0.2", "preshared_key": "sentinel" });
@@ -389,4 +389,25 @@ async fn a_new_peer_with_an_unreadable_reply_stops_the_sync() {
     assert_eq!(site.writes().len(), 1);
     assert!(report.changes.is_empty());
     assert!(matches!(report.rollback[..], [RollbackAction::DeleteCreated { .. }]), "{report:?}");
+}
+
+#[tokio::test]
+async fn a_new_reservation_with_an_unreadable_reply_is_undone_by_its_address() {
+    let mac = "aa:bb:cc:00:00:01";
+    let site = Site::new(json!({})).await;
+    let client = connect(&site.server).await;
+    let config = load(json!({
+        "dhcp_reservations": [{ "name": "unread", "mac": mac, "ip": "10.0.0.4" }]
+    }))
+    .unwrap();
+    let mut report = SyncReport::default();
+    let error = apply_into(&client, &config, APPLY, &mut report).await.unwrap_err();
+    assert!(matches!(error, UnifiError::UnreadableReply(_)), "{error}");
+    assert_eq!(site.writes()[0].0, "POST rest/user");
+
+    let made = envelope(json!([{ "_id": "u1", "mac": mac }]));
+    reply(&site.server, GET, format!("{SITE}/stat/user/{mac}"), made).await;
+    report.rollback(&client).await.unwrap();
+    let undo = json!({ "use_fixedip": false });
+    assert_eq!(site.writes(), [("PUT rest/user/u1".to_string(), undo)]);
 }

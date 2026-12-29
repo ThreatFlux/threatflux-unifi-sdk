@@ -17,7 +17,7 @@ use crate::error::{Result, UnifiError};
 
 pub use config::UnifiConfig;
 pub(crate) use http::{
-    api_key_header, connection_error, http_client, join_below, path_segment, read_reply,
+    api_key_header, connection_error, http_client, join_below, only_read, path_segment, read_reply,
     require_https, status_error, take_field, unreadable, with_query, written,
 };
 use http::{parse_reply, read_text};

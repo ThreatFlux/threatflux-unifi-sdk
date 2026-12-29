@@ -283,4 +283,14 @@ async fn metrics_of_an_unexpected_shape_are_an_error() {
         assert!(matches!(err, UnifiError::InvalidResponse(_)), "{body}: {err}");
         mock.delete_async().await;
     }
+    // The request changes nothing, though it is a POST.
+    server
+        .mock_async(|when, then| {
+            when.method(POST);
+            then.status(200).body("not JSON");
+        })
+        .await;
+    let query = client(&server);
+    let err = query.query_isp_metrics(MetricInterval::OneHour, &[]).await.expect_err("no metrics");
+    assert!(matches!(err, UnifiError::InvalidResponse(_)), "{err}");
 }

@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 use tracing::instrument;
 
-use crate::client::{ApiScope, UnifiClient, written};
+use crate::client::{ApiScope, UnifiClient, only_read, written};
 use crate::error::{Result, UnifiError};
 use crate::models::site::{Site, SiteHealth, SiteStats, SystemInfo, SystemLogPage, SystemLogQuery};
 
@@ -212,6 +212,7 @@ impl<'a> SiteService<'a> {
         self.client
             .request(Method::POST, ApiScope::SiteV2, "system-log/all", &[], Some(&body))
             .await
+            .map_err(only_read)
     }
 
     /// Archive all alarms.

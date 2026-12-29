@@ -174,9 +174,10 @@ controller may still have made it if the request got no reply, for example
 because of a timeout.
 
 A rollback can't delete a new record whose ID the controller didn't send. It
-returns an error, and the record has to be removed by hand if it exists. Only a
-new WireGuard peer is looked up by its key and name. It stays too, with an
-error, unless the server's list can be read and has exactly one such peer.
+returns an error, and the record has to be removed by hand if it exists. A DHCP
+reservation is found by its MAC address, and a new WireGuard peer by its key and
+name. The peer stays too, with an error, unless the server's list can be read and
+has exactly one such peer.
 
 Both functions plan every section before they write, so a missing name or an
 unreadable section changes nothing. Always inspect a diff and test against a
