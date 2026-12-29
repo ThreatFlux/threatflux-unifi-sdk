@@ -195,9 +195,10 @@ impl FromStr for Protocol {
             "esp" => Self::Esp,
             "ah" => Self::Ah,
             "sctp" => Self::Sctp,
-            _ => match value.parse() {
-                Ok(number) => Self::Number(number),
-                Err(_) => Self::Other(value.parse()?),
+            _ => match value.parse::<u8>() {
+                // A spelling such as `006` is kept, so that it is written back.
+                Ok(number) if number.to_string() == value => Self::Number(number),
+                _ => Self::Other(value.parse()?),
             },
         })
     }
@@ -610,7 +611,7 @@ mod tests {
             assert_eq!(protocol, Protocol::Number(47));
             assert_eq!(serde_json::to_string(&protocol).unwrap(), expected);
         }
-        for name in ["", "ospf", "ipv6-icmp"] {
+        for name in ["", "ospf", "ipv6-icmp", "006", "+6", "256"] {
             let protocol: Protocol = name.parse().unwrap();
             assert!(matches!(protocol, Protocol::Other(_)));
             assert_eq!(serde_json::to_value(protocol).unwrap(), name);
