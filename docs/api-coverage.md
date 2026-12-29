@@ -138,7 +138,8 @@ them, and they are never pruned:
 
 - firewall rules with an ICMP type, an IPsec match, an excepted protocol or a
   gateway address in place of a network, and rules of the IPv6 rulesets
-- port forwards whose source is a firewall group
+- port forwards whose source is a firewall group, or an address that is stored
+  but turned off
 - traffic rules with ports, several targets or other schedules
 - records of a type or action that the SDK does not know
 

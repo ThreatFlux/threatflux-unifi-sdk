@@ -90,8 +90,7 @@ async fn a_peer_is_created_on_its_server() {
                 }]),
             );
             then.status(200).json_body(json!([{
-                "_id": "p2", "name": "Laptop", "public_key": "laptop-public",
-                "interface_ip": "10.9.0.3", "allowed_ips": ["192.168.7.0/24"]
+                "_id": "p2", "name": "Laptop", "public_key": "laptop-public"
             }]));
         })
         .await;
@@ -104,6 +103,10 @@ async fn a_peer_is_created_on_its_server() {
     laptop.server_id = Some("wg".to_string());
     let created = vpn.create_wireguard_peer(&laptop).await.unwrap();
     assert_eq!((created.id.as_deref(), created.server_id.as_deref()), (Some("p2"), Some("wg")));
+    // What the reply leaves out is as it was sent.
+    assert_eq!(created.interface_ip.as_deref(), Some("10.9.0.3"));
+    assert_eq!(created.allowed_ips, ["192.168.7.0/24"]);
+    assert_eq!(created.persistent_keepalive, Some(25));
     create.assert_async().await;
 }
 
@@ -212,5 +215,6 @@ async fn a_peer_switch_is_used_where_the_record_has_one() {
     let updated = vpn.set_wireguard_peer_enabled("p1", true).await.unwrap();
     assert!(updated.enabled);
     assert_eq!(updated.server_id.as_deref(), Some("wg"));
+    assert_eq!(updated.interface_ip.as_deref(), Some("10.9.0.2"));
     update.assert_async().await;
 }

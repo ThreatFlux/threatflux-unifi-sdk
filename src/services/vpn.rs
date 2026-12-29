@@ -120,9 +120,7 @@ impl<'a> VpnService<'a> {
             .write_v2(Method::POST, &path, &Value::Array(vec![peer.to_record()?]))
             .await?;
         if let Some(record) = created {
-            let mut created = WireGuardPeer::from_record(record)?;
-            created.server_id.get_or_insert_with(|| server_id.to_string());
-            return Ok(created);
+            return stored_peer(peer, record);
         }
         // Without a record in the reply, find it by its key.
         self.list_wireguard_peers_for_server(server_id)
@@ -147,12 +145,10 @@ impl<'a> VpnService<'a> {
             .client
             .write_v2(Method::PUT, &path, &Value::Array(vec![peer.to_record()?]))
             .await?;
-        let Some(record) = updated else {
-            return Ok(peer);
-        };
-        let mut updated = WireGuardPeer::from_record(record)?;
-        updated.server_id.get_or_insert_with(|| server_id.to_string());
-        Ok(updated)
+        match updated {
+            Some(record) => stored_peer(&peer, record),
+            None => Ok(peer),
+        }
     }
 
     /// Delete a WireGuard peer.
@@ -350,6 +346,19 @@ fn peer_server(peer: &WireGuardPeer) -> Result<&str> {
     peer.server_id.as_deref().filter(|id| !id.is_empty()).ok_or_else(|| {
         UnifiError::InvalidInput(format!("WireGuard peer {:?} has no server_id", peer.name))
     })
+}
+
+/// The peer that a write stored. The reply may leave out fields that were sent.
+fn stored_peer(sent: &WireGuardPeer, reply: Value) -> Result<WireGuardPeer> {
+    let mut record = sent.to_record()?;
+    match (&mut record, reply) {
+        (Value::Object(record), Value::Object(reply)) => record.extend(reply),
+        (record, reply) => *record = reply,
+    }
+    let mut peer = WireGuardPeer::from_record(record)?;
+    // The controller doesn't store it.
+    peer.persistent_keepalive = sent.persistent_keepalive;
+    Ok(peer)
 }
 
 fn first_record<T: VpnRecord>(records: Vec<Value>) -> Result<T> {
