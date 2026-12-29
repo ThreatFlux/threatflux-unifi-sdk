@@ -3,7 +3,7 @@
 use reqwest::Method;
 use tracing::instrument;
 
-use crate::client::{UnifiClient, path_segment};
+use crate::client::{UnifiClient, path_segment, written};
 use crate::error::{Result, UnifiError};
 use crate::models::traffic::TrafficRule;
 use crate::types::Timeframe;
@@ -41,10 +41,7 @@ impl<'a> TrafficService<'a> {
     #[instrument(skip(self, rule))]
     pub async fn create(&self, rule: &TrafficRule) -> Result<TrafficRule> {
         let body = serde_json::to_value(rule)?;
-        self.client
-            .write_v2(Method::POST, "trafficrules", &body)
-            .await?
-            .ok_or_else(|| UnifiError::InvalidResponse("No rule returned".to_string()))
+        written(self.client.write_v2(Method::POST, "trafficrules", &body).await?)
     }
 
     /// Update a traffic rule.

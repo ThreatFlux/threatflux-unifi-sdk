@@ -5,7 +5,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::{REDACTED, Record, VpnRecord, default_true, set_fields, without_secrets};
+use crate::redact::{REDACTED, without_secrets};
+
+use super::{Record, VpnRecord, default_true, set_fields};
 use crate::error::{Result, UnifiError};
 use crate::types::SiteVpnType;
 

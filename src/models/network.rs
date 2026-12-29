@@ -8,7 +8,7 @@ use crate::models::de::lenient_int;
 use crate::types::NetworkPurpose;
 
 /// Network/VLAN configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Network {
     /// Unique identifier (read-only, assigned by controller).
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -118,6 +118,9 @@ pub struct Network {
     #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
     pub extra: HashMap<String, serde_json::Value>,
 }
+
+// The list also has VPN records, which hold private keys.
+crate::redact::redacted_debug!(Network);
 
 fn default_networkgroup() -> String {
     "LAN".to_string()

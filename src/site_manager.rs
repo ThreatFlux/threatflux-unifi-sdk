@@ -32,7 +32,7 @@ use tracing::instrument;
 use url::Url;
 
 use crate::client::{
-    api_key_header, connection_error, http_client, join_below, parse_body, path_segment,
+    api_key_header, connection_error, http_client, join_below, path_segment, read_reply,
     require_https, status_error, take_field, with_query,
 };
 use crate::error::{Result, UnifiError};
@@ -96,7 +96,7 @@ impl SiteManagerClient {
     ) -> Result<T> {
         let mut request = self
             .client
-            .request(method, with_query(url, query))
+            .request(method.clone(), with_query(url, query))
             .header("x-api-key", self.api_key.clone());
         if let Some(body) = body {
             request = request.json(body);
@@ -110,8 +110,7 @@ impl SiteManagerClient {
         if !response.status().is_success() {
             return status_error(response).await;
         }
-        let body = response.text().await.map_err(|e| UnifiError::InvalidResponse(e.to_string()))?;
-        parse_body(&body)
+        read_reply(&method, response).await
     }
 
     /// Pass a request on to a console.

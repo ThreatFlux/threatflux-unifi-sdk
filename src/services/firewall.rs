@@ -3,7 +3,7 @@
 use serde_json::Value;
 use tracing::instrument;
 
-use crate::client::UnifiClient;
+use crate::client::{UnifiClient, written};
 use crate::error::{Result, UnifiError};
 use crate::models::{FirewallGroup, FirewallRule};
 use crate::types::FirewallRuleset;
@@ -144,10 +144,7 @@ impl<'a> FirewallService<'a> {
             result = self.client.post("rest/firewallrule", &rule).await;
         }
         let rules: Vec<FirewallRule> = result?;
-        rules
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No rule returned".to_string()))
+        written(rules)
     }
 
     /// Update a firewall rule.
@@ -165,10 +162,7 @@ impl<'a> FirewallService<'a> {
     ) -> Result<FirewallRule> {
         let rules: Vec<FirewallRule> =
             self.client.put(&format!("rest/firewallrule/{id}"), rule).await?;
-        rules
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No rule returned".to_string()))
+        written(rules)
     }
 
     /// Delete a firewall rule.
@@ -249,10 +243,7 @@ impl<'a> FirewallService<'a> {
     #[instrument(skip(self, group))]
     pub async fn create_group(&self, group: &FirewallGroup) -> Result<FirewallGroup> {
         let groups: Vec<FirewallGroup> = self.client.post("rest/firewallgroup", group).await?;
-        groups
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No group returned".to_string()))
+        written(groups)
     }
 
     /// Update a firewall group.
@@ -260,10 +251,7 @@ impl<'a> FirewallService<'a> {
     pub async fn update_group(&self, id: &str, group: &FirewallGroup) -> Result<FirewallGroup> {
         let groups: Vec<FirewallGroup> =
             self.client.put(&format!("rest/firewallgroup/{id}"), group).await?;
-        groups
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No group returned".to_string()))
+        written(groups)
     }
 
     /// Delete a firewall group.

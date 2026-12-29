@@ -94,7 +94,7 @@ where
 /// Deserialization defaults `verify_ssl` to `false` for compatibility.
 /// Production configuration should set it to `true` and use a trusted
 /// controller certificate.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnifiConnectionConfig {
     /// Controller URL, hostname, or IP address.
@@ -183,7 +183,7 @@ pub struct UnifiDeclarativeConfig {
 }
 
 /// Network/VLAN configuration in declarative format.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct NetworkConfig {
     pub name: String,
 
@@ -482,7 +482,7 @@ pub struct WireGuardConfig {
     pub clients: Vec<WireGuardClientConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireGuardClientConfig {
     pub name: String,
@@ -499,7 +499,7 @@ pub struct WireGuardClientConfig {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteToSiteConfig {
     pub name: String,
@@ -605,3 +605,10 @@ pub struct ClientGroupConfig {
 fn default_true() -> bool {
     true
 }
+
+crate::redact::redacted_debug!(
+    UnifiConnectionConfig,
+    NetworkConfig,
+    WireGuardClientConfig,
+    SiteToSiteConfig
+);

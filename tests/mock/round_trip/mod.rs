@@ -30,7 +30,7 @@ impl Site {
     /// Writes succeed, except for updates of an ID that starts with `gone`,
     /// which get the reply for a record that no longer exists. The peers of the
     /// server `silent` are written without a reply, and records that have
-    /// `unread` in them with one that doesn't hold the record.
+    /// `unread` or `garbled` in them with one that has no record or isn't JSON.
     async fn new(collections: Value) -> Self {
         let server = unifi_os().await;
         serve(&server, &collections).await;
@@ -109,7 +109,6 @@ async fn record_writes(server: &MockServer, log: Arc<Mutex<Vec<String>>>) {
             });
             // Logged here, because a request may be matched more than once.
             then.respond_with(move |request| {
-                let silent = request.uri_str().contains("/silent/");
                 let path = request.uri_str().split("/default/").nth(1).unwrap_or_default();
                 let write = format!("{} {path} {}", request.method_str(), request.body_string());
                 let count = {
@@ -117,27 +116,34 @@ async fn record_writes(server: &MockServer, log: Arc<Mutex<Vec<String>>>) {
                     log.push(write);
                     log.len()
                 };
-                // Has what every kind of record needs.
-                let record = json!({
-                    "_id": format!("new-{count}"), "name": "n", "ruleset": "LAN_IN",
-                    "action": "drop", "group_type": "address-group", "dst_port": "1", "fwd": "h",
-                    "fwd_port": "1", "mac": MAC, "fixed_ip": "10.0.0.4", "key": "k", "value": "v",
-                    "record_type": "A"
-                });
-                let records = if request.body_string().contains("unread") {
-                    json!([])
-                } else {
-                    json!([record])
-                };
-                let body = if silent { String::new() } else { envelope(records).to_string() };
-                HttpMockResponse::builder()
-                    .status(if silent { 204 } else { 200 })
-                    .header("content-type", "application/json")
-                    .body(body)
-                    .build()
+                written_reply(request.uri_str(), &request.body_string(), count)
             });
         })
         .await;
+}
+
+/// The reply to the write number `count`.
+fn written_reply(uri: &str, request: &str, count: usize) -> HttpMockResponse {
+    // Has what every kind of record needs.
+    let record = json!({
+        "_id": format!("new-{count}"), "name": "n", "ruleset": "LAN_IN", "action": "drop",
+        "group_type": "address-group", "dst_port": "1", "fwd": "h", "fwd_port": "1", "mac": MAC,
+        "fixed_ip": "10.0.0.4", "key": "k", "value": "v", "record_type": "A"
+    });
+    let (status, body) = if request.contains("garbled") {
+        (200, "not JSON".to_string())
+    } else if uri.contains("/silent/") {
+        (204, String::new())
+    } else if request.contains("unread") {
+        (200, envelope(json!([])).to_string())
+    } else {
+        (200, envelope(json!([record])).to_string())
+    };
+    HttpMockResponse::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(body)
+        .build()
 }
 
 /// Load a config the way a file is loaded.

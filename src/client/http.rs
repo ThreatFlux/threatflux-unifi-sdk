@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use reqwest::{
-    Client, Response, StatusCode,
+    Client, Method, Response, StatusCode,
     header::{HeaderMap, HeaderValue},
     redirect::Policy,
 };
@@ -191,6 +191,32 @@ pub fn parse_body<T: DeserializeOwned>(body: &str) -> Result<T> {
         })?;
     }
     serde_json::from_value(value).map_err(|e| invalid_reply(&e))
+}
+
+/// Read a successful reply to a request with this method.
+pub async fn read_reply<T: DeserializeOwned>(method: &Method, response: Response) -> Result<T> {
+    let reply = read_text(response).await.and_then(|body| parse_body(&body));
+    if *method == Method::GET { reply } else { reply.map_err(unreadable) }
+}
+
+pub async fn read_text(response: Response) -> Result<String> {
+    response.text().await.map_err(|e| UnifiError::InvalidResponse(e.to_string()))
+}
+
+/// Tell a reply to an accepted write that can't be read from one to a read,
+/// because the change may be made. Other errors stay as they are.
+pub fn unreadable(error: UnifiError) -> UnifiError {
+    match error {
+        UnifiError::InvalidResponse(reason) => UnifiError::UnreadableReply(reason),
+        UnifiError::JsonError(error) => UnifiError::UnreadableReply(error.to_string()),
+        error => error,
+    }
+}
+
+/// The record that a write returned.
+pub fn written<T>(records: impl IntoIterator<Item = T>) -> Result<T> {
+    let record = records.into_iter().next();
+    record.ok_or_else(|| UnifiError::UnreadableReply("it has no record".to_string()))
 }
 
 #[cfg(test)]

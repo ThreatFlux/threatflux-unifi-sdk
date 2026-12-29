@@ -89,35 +89,6 @@ fn set_fields<const N: usize>(record: &mut Map<String, Value>, fields: [(&str, O
     }
 }
 
-/// Stands in for a secret in `Debug` output.
-const REDACTED: &str = "[redacted]";
-
-/// Copy controller fields without the secrets, for `Debug` output.
-///
-/// Controllers start the names of secret fields with `x_`.
-fn without_secrets(fields: &Map<String, Value>) -> Map<String, Value> {
-    fn clean(value: &Value) -> Value {
-        match value {
-            Value::Object(fields) => without_secrets(fields).into(),
-            Value::Array(items) => items.iter().map(clean).collect(),
-            other => other.clone(),
-        }
-    }
-    let is_secret = |field: &str| {
-        let field = field.to_ascii_lowercase();
-        field.starts_with("x_")
-            || ["private_key", "privatekey", "shared", "secret", "passw", "passphrase", "psk"]
-                .iter()
-                .any(|word| field.contains(word))
-    };
-    fields
-        .iter()
-        .map(|(field, value)| {
-            (field.clone(), if is_secret(field) { REDACTED.into() } else { clean(value) })
-        })
-        .collect()
-}
-
 const fn default_true() -> bool {
     true
 }

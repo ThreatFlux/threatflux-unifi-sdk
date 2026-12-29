@@ -74,6 +74,7 @@ pub mod config;
 pub mod error;
 pub mod models;
 pub mod official;
+mod redact;
 pub mod services;
 pub mod site_manager;
 pub mod sync;

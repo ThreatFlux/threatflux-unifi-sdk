@@ -50,6 +50,11 @@ pub enum UnifiError {
     #[error("invalid response: {0}")]
     InvalidResponse(String),
 
+    /// The controller accepted a request that can change something, but its
+    /// reply can't be read or lacks the record. The change may be made.
+    #[error("the request was accepted, but its reply can't be used: {0}")]
+    UnreadableReply(String),
+
     /// JSON serialization/deserialization error.
     #[error("JSON error: {0}")]
     JsonError(#[from] serde_json::Error),

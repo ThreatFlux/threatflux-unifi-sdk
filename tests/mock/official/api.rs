@@ -177,8 +177,13 @@ async fn unexpected_replies_are_errors() {
         let policies = site.firewall_policies();
         let errors = [
             policies.order("a", "b").await.unwrap_err(),
-            policies.set_order("a", "b", &PolicyOrder::default()).await.unwrap_err(),
             site.acl_rules().order().await.unwrap_err(),
+        ];
+        for err in errors {
+            assert!(matches!(err, UnifiError::InvalidResponse(_)), "{body}: {err}");
+        }
+        let errors = [
+            policies.set_order("a", "b", &PolicyOrder::default()).await.unwrap_err(),
             site.acl_rules().set_order(&[]).await.unwrap_err(),
             site.vouchers().create(&voucher).await.unwrap_err(),
             // Nothing says how many were deleted, which is not the same as none.
@@ -186,7 +191,7 @@ async fn unexpected_replies_are_errors() {
             site.guests().unauthorize_matching("expired.eq(true)").await.unwrap_err(),
         ];
         for err in errors {
-            assert!(matches!(err, UnifiError::InvalidResponse(_)), "{body}: {err}");
+            assert!(matches!(err, UnifiError::UnreadableReply(_)), "{body}: {err}");
         }
         mock.delete_async().await;
     }

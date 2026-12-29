@@ -168,9 +168,7 @@ impl Undo<'_> {
     async fn write_record<T: Record>(self, client: &UnifiClient) -> Result<Option<String>> {
         match self {
             Self::Delete(id) => T::delete(client, id).await.map(|()| None),
-            Self::DeleteCreated(payload) => {
-                T::from_stored(payload.clone())?.delete_created(client).await.map(|()| None)
-            }
+            Self::DeleteCreated(payload) => T::delete_created(client, payload).await.map(|()| None),
             Self::Restore(payload) => T::restore(client, payload).await,
         }
     }

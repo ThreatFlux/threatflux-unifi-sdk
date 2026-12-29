@@ -16,11 +16,11 @@ use url::Url;
 use crate::error::{Result, UnifiError};
 
 pub use config::UnifiConfig;
-use http::parse_reply;
 pub(crate) use http::{
-    api_key_header, connection_error, http_client, join_below, parse_body, path_segment,
-    require_https, status_error, take_field, with_query,
+    api_key_header, connection_error, http_client, join_below, path_segment, read_reply,
+    require_https, status_error, take_field, unreadable, with_query, written,
 };
+use http::{parse_reply, read_text};
 use session::SessionState;
 
 /// Controller type detection.
@@ -230,8 +230,8 @@ impl UnifiClient {
         url: Url,
         body: Option<Vec<u8>>,
     ) -> Result<T> {
-        let response = self.send(method, url, body).await?;
-        parse_body(&self.read_body(response).await?)
+        let response = self.send(method.clone(), url, body).await?;
+        read_reply(&method, self.check_status(response).await?).await
     }
 
     /// Call an endpoint that has no typed service.
@@ -282,7 +282,7 @@ impl UnifiClient {
             record => record,
         };
         if record.as_object().is_some_and(|fields| fields.contains_key("_id")) {
-            Ok(Some(serde_json::from_value(record)?))
+            serde_json::from_value(record).map(Some).map_err(|error| unreadable(error.into()))
         } else {
             Ok(None)
         }
@@ -302,8 +302,9 @@ impl UnifiClient {
         self.ensure_authenticated().await?;
         let url = self.scoped_url(scope, path).await?;
         let response = self.send(Method::DELETE, url, None).await?;
-        parse_reply(&self.read_body(response).await?)?;
-        Ok(())
+        let response = self.check_status(response).await?;
+        let reply = read_text(response).await.and_then(|body| parse_reply(&body));
+        reply.map(drop).map_err(unreadable)
     }
 
     /// Download a file, such as a backup archive.
@@ -392,8 +393,7 @@ impl UnifiClient {
     }
 
     async fn read_body(&self, response: Response) -> Result<String> {
-        let response = self.check_status(response).await?;
-        response.text().await.map_err(|e| UnifiError::InvalidResponse(e.to_string()))
+        read_text(self.check_status(response).await?).await
     }
 
     /// Get the body of a reply as text. An unsuccessful status is an error.

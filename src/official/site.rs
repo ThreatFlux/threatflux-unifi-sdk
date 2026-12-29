@@ -9,7 +9,7 @@ use super::{
     List, NetworkApi, NetworkReferences, NetworkSpec, PolicyOrder, Reference,
     TrafficMatchingListSpec, Voucher, VoucherRequest, WifiSpec,
 };
-use crate::client::{path_segment, take_field};
+use crate::client::{path_segment, take_field, unreadable};
 use crate::error::{Result, UnifiError};
 
 /// The part of the official API that belongs to one site.
@@ -203,7 +203,7 @@ impl Collection<'_, FirewallPolicySpec> {
         let body = json!({ "orderedFirewallPolicyIds": order });
         let path = self.order_path();
         let reply = self.items.api.request(Method::PUT, &path, &query, Some(&body)).await?;
-        take_field(reply, "orderedFirewallPolicyIds")
+        take_field(reply, "orderedFirewallPolicyIds").map_err(unreadable)
     }
 
     fn order_path(&self) -> String {
@@ -233,7 +233,7 @@ impl Collection<'_, AclRuleSpec> {
         let path = format!("{}/ordering", self.items.path);
         let body = json!({ "orderedAclRuleIds": rule_ids });
         let reply = self.items.api.request(Method::PUT, &path, &[], Some(&body)).await?;
-        take_field(reply, "orderedAclRuleIds")
+        take_field(reply, "orderedAclRuleIds").map_err(unreadable)
     }
 }
 
@@ -367,7 +367,7 @@ impl Guests<'_> {
     /// there were.
     ///
     /// If the reply does not say how many, this fails with
-    /// [`UnifiError::InvalidResponse`] although the request was accepted.
+    /// [`UnifiError::UnreadableReply`], and the request was accepted.
     pub async fn unauthorize_matching(&self, filter: &str) -> Result<u64> {
         delete_matching(&self.items, filter, "unauthorizedGuestDeviceCount").await
     }
@@ -401,7 +401,7 @@ impl Vouchers<'_> {
         let body = serde_json::to_value(request)?;
         let reply =
             self.items.api.request(Method::POST, &self.items.path, &[], Some(&body)).await?;
-        take_field(reply, "vouchers")
+        take_field(reply, "vouchers").map_err(unreadable)
     }
 
     /// Delete a voucher.
@@ -415,7 +415,7 @@ impl Vouchers<'_> {
     /// return how many there were.
     ///
     /// If the reply does not say how many, this fails with
-    /// [`UnifiError::InvalidResponse`] although the request was accepted.
+    /// [`UnifiError::UnreadableReply`], and the request was accepted.
     pub async fn delete_matching(&self, filter: &str) -> Result<u64> {
         delete_matching(&self.items, filter, "vouchersDeleted").await
     }
@@ -434,8 +434,6 @@ async fn delete_matching<T: serde::de::DeserializeOwned>(
     let query = [("filter", filter.to_string())];
     let reply: Value = items.api.request(Method::DELETE, &items.path, &query, None).await?;
     reply[count].as_u64().ok_or_else(|| {
-        UnifiError::InvalidResponse(format!(
-            "the request was accepted, but the reply has no count of what it removed ({count})"
-        ))
+        UnifiError::UnreadableReply(format!("it has no count of what was removed ({count})"))
     })
 }

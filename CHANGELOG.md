@@ -187,6 +187,11 @@ This file records changes that need more context than a commit subject.
   peers and for records that the controller created without sending their ID. A
   rollback looks for such a peer by its key and name, and returns an error for
   what it can't delete. It also covers a change whose reply couldn't be read.
+- **Breaking:** a write that the controller accepted with a reply that can't be
+  read, or that lacks the record, fails with `UnifiError::UnreadableReply`
+  instead of `InvalidResponse`, because the change may be made.
+- `Debug` output of networks, connection settings, VPN and network config types
+  and rollback actions hides passwords and keys.
 - Writes to UniFi OS consoles send the CSRF token that the console expects. It
   is read from the login header or from the claim inside the `TOKEN` cookie,
   and follows the console's `X-Updated-CSRF-Token` rotation. The SDK used to

@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 use tracing::instrument;
 
-use crate::client::{ApiScope, UnifiClient};
+use crate::client::{ApiScope, UnifiClient, written};
 use crate::error::{Result, UnifiError};
 use crate::models::site::{Site, SiteHealth, SiteStats, SystemInfo, SystemLogPage, SystemLogQuery};
 
@@ -121,10 +121,7 @@ impl<'a> SiteService<'a> {
             "desc": description
         });
         let sites: Vec<Site> = self.client.command("sitemgr", &payload).await?;
-        sites
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No site returned".to_string()))
+        written(sites)
     }
 
     /// Update site description.

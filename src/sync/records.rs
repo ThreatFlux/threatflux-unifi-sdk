@@ -66,22 +66,26 @@ pub(super) trait Record: Serialize + DeserializeOwned + Send + Sync {
     fn delete(client: &UnifiClient, id: &str) -> impl Future<Output = Result<()>> + Send;
 
     /// The action that takes the creation of this record back.
-    fn undo_create(&self, id: Option<String>) -> Result<RollbackAction> {
+    fn undo_create(&self, id: Option<String>) -> RollbackAction {
         let resource = Self::KIND;
-        Ok(match id {
-            Some(id) => RollbackAction::Delete { resource, id },
-            None => RollbackAction::DeleteCreated { resource, payload: self.to_stored()? },
-        })
+        id.map_or_else(
+            || RollbackAction::DeleteCreated { resource, payload: json!({ "name": self.name() }) },
+            |id| RollbackAction::Delete { resource, id },
+        )
     }
 
-    /// Delete this new record, whose ID may be unknown.
-    fn delete_created(&self, _client: &UnifiClient) -> impl Future<Output = Result<()>> + Send {
-        let (kind, name) = (Self::KIND, self.name());
-        async move {
-            Err(UnifiError::InvalidResponse(format!(
-                "the controller sent no ID for the new {kind:?} {name:?}, so it can't be deleted"
-            )))
-        }
+    /// Delete a new record that [`Self::undo_create`] describes, whose ID may
+    /// be unknown.
+    fn delete_created(
+        _client: &UnifiClient,
+        payload: &Value,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let error = UnifiError::InvalidResponse(format!(
+            "the controller sent no ID for the new {:?} {}, so it can't be deleted",
+            Self::KIND,
+            payload["name"]
+        ));
+        async { Err(error) }
     }
 
     /// Delete this record, as it was listed.
@@ -188,15 +192,21 @@ vpn_record!(
     }
 
     /// With its server, which a list of all peers may leave out.
-    fn undo_create(&self, id: Option<String>) -> Result<RollbackAction> {
-        let payload = Self { id, ..self.clone() }.to_record()?;
-        Ok(RollbackAction::DeleteCreated { resource: Self::KIND, payload })
+    fn undo_create(&self, id: Option<String>) -> RollbackAction {
+        let payload = json!({
+            "_id": id,
+            "networkId": self.server_id,
+            "public_key": self.public_key,
+            "name": self.name,
+        });
+        RollbackAction::DeleteCreated { resource: Self::KIND, payload }
     }
 
-    async fn delete_created(&self, client: &UnifiClient) -> Result<()> {
-        match &self.id {
-            Some(id) => self.prune(client, id).await,
-            None => VpnService::new(client).delete_created_peer(self).await,
+    async fn delete_created(client: &UnifiClient, payload: &Value) -> Result<()> {
+        let peer = Self::from_record(payload.clone())?;
+        match &peer.id {
+            Some(id) => peer.prune(client, id).await,
+            None => VpnService::new(client).delete_created_peer(&peer).await,
         }
     }
 );

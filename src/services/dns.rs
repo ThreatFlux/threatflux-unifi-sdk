@@ -3,7 +3,7 @@
 use reqwest::Method;
 use tracing::instrument;
 
-use crate::client::{UnifiClient, path_segment};
+use crate::client::{UnifiClient, path_segment, written};
 use crate::error::{Result, UnifiError};
 use crate::models::dns::DnsRecord;
 use crate::types::DnsFilterLevel;
@@ -48,10 +48,7 @@ impl<'a> DnsService<'a> {
     #[instrument(skip(self, record))]
     pub async fn create(&self, record: &DnsRecord) -> Result<DnsRecord> {
         let body = serde_json::to_value(record)?;
-        self.client
-            .write_v2(Method::POST, "static-dns", &body)
-            .await?
-            .ok_or_else(|| UnifiError::InvalidResponse("No record returned".to_string()))
+        written(self.client.write_v2(Method::POST, "static-dns", &body).await?)
     }
 
     /// Update a DNS record.
@@ -119,10 +116,7 @@ impl<'a> DnsService<'a> {
             .ok_or_else(|| UnifiError::InvalidResponse("DNS settings missing _id".to_string()))?;
         let updated: Vec<serde_json::Value> =
             self.client.put(&format!("rest/setting/dns/{id}"), settings).await?;
-        updated
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No DNS settings returned".to_string()))
+        written(updated)
     }
 
     /// Set upstream DNS servers.

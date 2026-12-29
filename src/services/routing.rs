@@ -2,7 +2,7 @@
 
 use tracing::instrument;
 
-use crate::client::UnifiClient;
+use crate::client::{UnifiClient, written};
 use crate::error::{Result, UnifiError};
 use crate::models::routing::{RouteTableEntry, StaticRoute};
 
@@ -38,10 +38,7 @@ impl<'a> RoutingService<'a> {
     #[instrument(skip(self, route))]
     pub async fn create_static_route(&self, route: &StaticRoute) -> Result<StaticRoute> {
         let routes: Vec<StaticRoute> = self.client.post("rest/routing", route).await?;
-        routes
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No route returned".to_string()))
+        written(routes)
     }
 
     /// Update a static route.
@@ -49,10 +46,7 @@ impl<'a> RoutingService<'a> {
     pub async fn update_static_route(&self, id: &str, route: &StaticRoute) -> Result<StaticRoute> {
         let routes: Vec<StaticRoute> =
             self.client.put(&format!("rest/routing/{id}"), route).await?;
-        routes
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No route returned".to_string()))
+        written(routes)
     }
 
     /// Delete a static route.

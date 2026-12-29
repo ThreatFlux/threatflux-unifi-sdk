@@ -3,7 +3,7 @@
 use serde::de::DeserializeOwned;
 use tracing::instrument;
 
-use crate::client::{UnifiClient, path_segment};
+use crate::client::{UnifiClient, path_segment, written};
 use crate::error::{Result, UnifiError};
 use crate::models::client::{Client, ClientGroup, ClientStats};
 use crate::types::Timeframe;
@@ -215,10 +215,7 @@ impl<'a> ClientService<'a> {
     #[instrument(skip(self, group))]
     pub async fn create_group(&self, group: &ClientGroup) -> Result<ClientGroup> {
         let groups: Vec<ClientGroup> = self.client.post("rest/usergroup", group).await?;
-        groups
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No group returned".to_string()))
+        written(groups)
     }
 
     /// Update a client group.
@@ -226,10 +223,7 @@ impl<'a> ClientService<'a> {
     pub async fn update_group(&self, id: &str, group: &ClientGroup) -> Result<ClientGroup> {
         let groups: Vec<ClientGroup> =
             self.client.put(&format!("rest/usergroup/{id}"), group).await?;
-        groups
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No group returned".to_string()))
+        written(groups)
     }
 
     /// Delete a client group.

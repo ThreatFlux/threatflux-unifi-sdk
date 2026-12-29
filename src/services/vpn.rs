@@ -6,7 +6,7 @@ use reqwest::Method;
 use serde_json::Value;
 use tracing::instrument;
 
-use crate::client::{ApiScope, UnifiClient, path_segment};
+use crate::client::{ApiScope, UnifiClient, path_segment, unreadable, written};
 use crate::error::{Result, UnifiError};
 use crate::models::vpn::{SiteVpn, VpnRecord, WireGuardPeer, WireGuardServer};
 
@@ -427,12 +427,9 @@ fn merged_peer(sent: &WireGuardPeer, stored: Option<Value>) -> Result<WireGuardP
     Ok(peer)
 }
 
+/// The VPN that a write returned.
 fn first_record<T: VpnRecord>(records: Vec<Value>) -> Result<T> {
-    let record = records
-        .into_iter()
-        .next()
-        .ok_or_else(|| UnifiError::InvalidResponse("No VPN record returned".to_string()))?;
-    T::from_record(record)
+    T::from_record(written(records)?).map_err(unreadable)
 }
 
 #[cfg(test)]

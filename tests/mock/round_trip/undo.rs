@@ -1,6 +1,7 @@
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use threatflux_unifi_sdk::UnifiClient;
+use threatflux_unifi_sdk::sync::RollbackAction;
 
 #[tokio::test]
 async fn an_undo_refers_to_the_records_that_it_created_again() {
@@ -168,13 +169,17 @@ async fn a_prune_deletes_only_vpns_that_an_undo_can_create_again() {
     assert_eq!(paths(writes), ["POST rest/networkconf"]);
 }
 
+fn silent_server() -> Value {
+    json!({ "_id": "silent", "name": "WireGuard", "purpose": "remote-user-vpn",
+            "vpn_type": "wireguard-server", "enabled": true, "ip_subnet": "10.9.0.1/24" })
+}
+
 /// A site with a WireGuard server whose peers are written without a reply.
 /// After the first write, it lists `listed` if `readable` is set, and fails to
 /// list them otherwise. The list of all peers doesn't name their server.
 async fn site_with_silent_peers(readable: Arc<AtomicBool>, listed: Value) -> Site {
-    let server = json!({ "_id": "silent", "name": "WireGuard", "purpose": "remote-user-vpn",
-        "vpn_type": "wireguard-server", "enabled": true, "ip_subnet": "10.9.0.1/24" });
-    let site = Site::new(json!({ "networkconf": [server], "wireguard/users": listed })).await;
+    let site =
+        Site::new(json!({ "networkconf": [silent_server()], "wireguard/users": listed })).await;
     let writes = Arc::clone(&site.writes);
     let written = AtomicBool::new(false);
     site.server
@@ -204,7 +209,8 @@ async fn site_with_silent_peers(readable: Arc<AtomicBool>, listed: Value) -> Sit
 async fn create_silent_peer(site: &Site, client: &UnifiClient) -> SyncReport {
     let config = load(json!({ "vpn": { "wireguard": {
         "enabled": true, "network": "10.9.0.1/24",
-        "clients": [{ "name": "Phone", "public_key": "k", "assigned_ip": "10.9.0.2" }]
+        "clients": [{ "name": "Phone", "public_key": "k", "assigned_ip": "10.9.0.2",
+                      "preshared_key": "sentinel" }]
     } } }))
     .unwrap();
     let mut report = SyncReport::default();
@@ -254,6 +260,11 @@ async fn an_undo_deletes_a_new_peer_from_the_server_it_was_created_on() {
         let site = site_with_silent_peers(Arc::new(AtomicBool::new(true)), json!([peer])).await;
         let client = connect(&site.server).await;
         let report = create_silent_peer(&site, &client).await;
+        // The undo has no use for the peer's key.
+        let RollbackAction::DeleteCreated { payload, .. } = &report.rollback[0] else {
+            panic!("{report:?}");
+        };
+        assert!(!payload.to_string().contains("sentinel"), "{payload}");
         report.rollback(&client).await.unwrap();
         assert_eq!(site.writes(), deletes_silent_peer("new"), "{fields}");
     }
@@ -272,7 +283,7 @@ async fn a_change_with_an_unreadable_reply_can_be_undone_or_is_reported() {
         let client = connect(&site.server).await;
         let mut report = SyncReport::default();
         let error = apply_into(&client, &config, APPLY, &mut report).await.unwrap_err();
-        assert!(matches!(error, UnifiError::InvalidResponse(_)), "{error}");
+        assert!(matches!(error, UnifiError::UnreadableReply(_)), "{error}");
         assert!(report.changes.is_empty());
         assert_eq!(site.writes().len(), 1);
 
@@ -283,4 +294,57 @@ async fn a_change_with_an_unreadable_reply_can_be_undone_or_is_reported() {
         let domains: Vec<_> = writes.iter().map(|(_, body)| body["domain_name"].as_str()).collect();
         assert_eq!(domains, undo.map(Some).into_iter().collect::<Vec<_>>());
     }
+}
+
+/// Change the address of the listed peer `name`, which fails. From the third time on, which is right before the change, the list
+/// isn't JSON if `broken_list` is set.
+async fn fail_to_update_a_peer(site: &Site, name: &str, broken_list: bool) -> SyncReport {
+    let peer = json!({ "_id": "p1", "name": name, "public_key": "k", "networkId": "silent",
+                       "interface_ip": "10.9.0.2", "preshared_key": "sentinel" });
+    let reads = AtomicUsize::new(0);
+    site.server
+        .mock_async(move |when, then| {
+            when.method(GET).path(format!("{SITE_V2}/wireguard/silent/users"));
+            then.respond_with(move |_| {
+                let broken = broken_list && reads.fetch_add(1, Ordering::SeqCst) >= 2;
+                let body = if broken { "not JSON".to_string() } else { json!([peer]).to_string() };
+                HttpMockResponse::builder().status(200).body(body).build()
+            });
+        })
+        .await;
+    let config = load(json!({ "vpn": { "wireguard": {
+        "enabled": true, "network": "10.9.0.1/24",
+        "clients": [{ "name": name, "public_key": "k", "assigned_ip": "10.9.0.3" }]
+    } } }))
+    .unwrap();
+    let client = connect(&site.server).await;
+    let mut report = SyncReport::default();
+    let error = apply_into(&client, &config, APPLY, &mut report).await.unwrap_err();
+    assert_eq!(matches!(error, UnifiError::InvalidResponse(_)), broken_list, "{error}");
+    assert_eq!(matches!(error, UnifiError::UnreadableReply(_)), !broken_list, "{error}");
+    assert!(report.changes.is_empty());
+    report
+}
+
+#[tokio::test]
+async fn only_a_change_that_was_sent_is_undone() {
+    let site = Site::new(json!({ "networkconf": [silent_server()] })).await;
+    let report = fail_to_update_a_peer(&site, "Phone", true).await;
+    assert!(report.rollback.is_empty(), "{report:?}");
+    assert_eq!(site.writes(), []);
+
+    let site = Site::new(json!({ "networkconf": [silent_server()] })).await;
+    let report = fail_to_update_a_peer(&site, "garbled", false).await;
+    assert_eq!(report.rollback.len(), 1);
+    assert_eq!(site.writes().len(), 1);
+    // The undo holds the key, but doesn't print it.
+    for output in [format!("{report:?}"), format!("{:#?}", report.rollback[0])] {
+        assert!(output.contains("garbled") && !output.contains("sentinel"), "{output}");
+    }
+    let client = connect(&site.server).await;
+    report.rollback(&client).await.unwrap_err();
+    let writes = site.writes();
+    assert_eq!(writes[0].0, "PUT wireguard/silent/users/batch");
+    assert_eq!(writes[0].1[0]["interface_ip"], "10.9.0.2");
+    assert_eq!(writes[0].1[0]["preshared_key"], "sentinel");
 }

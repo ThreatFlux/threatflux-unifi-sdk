@@ -2,7 +2,7 @@
 
 use tracing::instrument;
 
-use crate::client::UnifiClient;
+use crate::client::{UnifiClient, written};
 use crate::error::{Result, UnifiError};
 use crate::models::PortForward;
 use crate::types::Protocol;
@@ -46,10 +46,7 @@ impl<'a> PortForwardService<'a> {
     #[instrument(skip(self, rule))]
     pub async fn create(&self, rule: &PortForward) -> Result<PortForward> {
         let rules: Vec<PortForward> = self.client.post("rest/portforward", rule).await?;
-        rules
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No rule returned".to_string()))
+        written(rules)
     }
 
     /// Update a port forwarding rule.
@@ -57,10 +54,7 @@ impl<'a> PortForwardService<'a> {
     pub async fn update(&self, id: &str, rule: &PortForward) -> Result<PortForward> {
         let rules: Vec<PortForward> =
             self.client.put(&format!("rest/portforward/{id}"), rule).await?;
-        rules
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No rule returned".to_string()))
+        written(rules)
     }
 
     /// Delete a port forwarding rule.

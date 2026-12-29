@@ -1,5 +1,9 @@
 //! Settings of a client.
 
+use std::fmt;
+
+use crate::redact::REDACTED;
+
 /// Default timeout for HTTP requests.
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
@@ -14,7 +18,7 @@ const DEFAULT_SITE: &str = "default";
 /// with self-signed controllers. This disables certificate validation. Set it
 /// to `true` for production after configuring a trusted controller
 /// certificate.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UnifiConfig {
     /// Base URL of the UniFi controller (e.g., `https://192.168.1.1`). A path in
     /// it is ignored.
@@ -32,6 +36,19 @@ pub struct UnifiConfig {
     pub verify_ssl: bool,
     /// Request timeout in seconds.
     pub timeout_secs: u64,
+}
+
+impl fmt::Debug for UnifiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnifiConfig")
+            .field("host", &self.host)
+            .field("username", &self.username)
+            .field("password", &REDACTED)
+            .field("site", &self.site)
+            .field("verify_ssl", &self.verify_ssl)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
 }
 
 impl UnifiConfig {
@@ -105,6 +122,7 @@ mod tests {
         assert_eq!(config.site, "mysite");
         assert!(config.verify_ssl);
         assert_eq!(config.timeout_secs, 60);
+        assert!(!format!("{config:?}").contains("\"password\""), "{config:?}");
     }
 
     #[test]

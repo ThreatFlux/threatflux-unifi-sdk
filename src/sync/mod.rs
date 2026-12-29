@@ -12,12 +12,14 @@ mod rollback;
 mod vpn;
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 use tracing::warn;
 
 use crate::client::UnifiClient;
 use crate::config::UnifiDeclarativeConfig;
 use crate::error::{Result, UnifiError};
+use crate::redact::without_secrets;
 use crate::services::FirewallService;
 
 use self::clients::{sync_blocked_clients, sync_client_groups, sync_dhcp_reservations};
@@ -85,7 +87,9 @@ pub struct SyncOptions {
 }
 
 /// Rollback action for applied changes.
-#[derive(Debug, Clone)]
+///
+/// The payload of an `Upsert` can hold keys and passwords. `Debug` hides them.
+#[derive(Clone)]
 #[non_exhaustive]
 pub enum RollbackAction {
     Delete {
@@ -95,7 +99,8 @@ pub enum RollbackAction {
     /// Delete a new record that its ID alone doesn't identify: a `WireGuard`
     /// peer, or any record whose ID the controller didn't send. Without an ID,
     /// a peer is found by its server, key and name. For other records this
-    /// fails, so that the rollback reports what it may leave behind.
+    /// fails, so that the rollback reports what it may leave behind. The
+    /// payload holds only what identifies the record.
     DeleteCreated {
         resource: ResourceKind,
         payload: serde_json::Value,
@@ -108,6 +113,31 @@ pub enum RollbackAction {
         mac: String,
         blocked: bool,
     },
+}
+
+impl fmt::Debug for RollbackAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, resource, payload) = match self {
+            Self::Delete { resource, id } => {
+                return f
+                    .debug_struct("Delete")
+                    .field("resource", resource)
+                    .field("id", id)
+                    .finish();
+            }
+            Self::SetClientBlocked { mac, blocked } => {
+                return f
+                    .debug_struct("SetClientBlocked")
+                    .field("mac", mac)
+                    .field("blocked", blocked)
+                    .finish();
+            }
+            Self::DeleteCreated { resource, payload } => ("DeleteCreated", resource, payload),
+            Self::Upsert { resource, payload } => ("Upsert", resource, payload),
+        };
+        let payload = payload.as_object().map(without_secrets);
+        f.debug_struct(name).field("resource", resource).field("payload", &payload).finish()
+    }
 }
 
 /// Sync report containing changes and rollback info.
@@ -315,10 +345,10 @@ impl Run<'_> {
             let result = desired.create(self.client).await;
             if may_be_made(&result) {
                 let id = result.as_ref().ok().cloned().flatten();
-                self.report.rollback.push(match before {
-                    Some(payload) => RollbackAction::Upsert { resource: T::KIND, payload },
-                    None => desired.undo_create(id)?,
-                });
+                self.report.rollback.push(before.map_or_else(
+                    || desired.undo_create(id),
+                    |payload| RollbackAction::Upsert { resource: T::KIND, payload },
+                ));
             }
             result?
         };
@@ -328,9 +358,10 @@ impl Run<'_> {
     }
 }
 
-/// Whether the controller made a change, or sent a reply that doesn't tell.
+/// Whether the controller made a change, or accepted it with a reply that
+/// doesn't tell. An unreadable reply to a read before the change is neither.
 const fn may_be_made<R>(result: &Result<R>) -> bool {
-    matches!(result, Ok(_) | Err(UnifiError::InvalidResponse(_) | UnifiError::JsonError(_)))
+    matches!(result, Ok(_) | Err(UnifiError::UnreadableReply(_)))
 }
 
 const fn change(resource: ResourceKind, action: SyncAction, name: String) -> SyncChange {

@@ -3,7 +3,7 @@
 use serde_json::Value;
 use tracing::instrument;
 
-use crate::client::{UnifiClient, path_segment};
+use crate::client::{UnifiClient, path_segment, written};
 use crate::error::{Result, UnifiError};
 use crate::models::client::Client;
 use crate::models::dhcp::{DhcpLease, DhcpReservation};
@@ -90,10 +90,7 @@ impl<'a> DhcpService<'a> {
             payload["mac"] = reservation.mac_address.to_lowercase().into();
             self.client.post("rest/user", &payload).await?
         };
-        result
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No reservation returned".to_string()))
+        written(result)
     }
 
     /// Create a simple DHCP reservation.
