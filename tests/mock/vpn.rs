@@ -1,4 +1,7 @@
 use super::*;
+use httpmock::HttpMockResponse;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use threatflux_unifi_sdk::{
     SiteVpn, SiteVpnType, UnifiError, VpnService, WireGuardPeer, WireGuardServer,
 };
@@ -160,10 +163,49 @@ async fn an_update_without_a_reply_fails_if_the_peer_is_gone() {
 }
 
 #[tokio::test]
+async fn an_update_that_was_made_succeeds_if_it_cannot_be_read_back() {
+    let server = unifi_os().await;
+    let made = Arc::new(AtomicBool::new(false));
+    let updated = Arc::clone(&made);
+    server
+        .mock_async(move |when, then| {
+            when.method(GET).path(format!("{SITE_V2}/wireguard/wg/users"));
+            then.respond_with(move |_| {
+                let status = if made.load(Ordering::SeqCst) { 500 } else { 200 };
+                HttpMockResponse::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(json!([peer()]).to_string())
+                    .build()
+            });
+        })
+        .await;
+    server
+        .mock_async(move |when, then| {
+            when.method(PUT).path(format!("{SITE_V2}/wireguard/wg/users/batch"));
+            then.respond_with(move |_| {
+                updated.store(true, Ordering::SeqCst);
+                HttpMockResponse::builder().status(204).build()
+            });
+        })
+        .await;
+    let client = connect(&server).await;
+    let mut phone = WireGuardPeer::new("New name", "peer-public");
+    phone.server_id = Some("wg".to_string());
+    let stored = VpnService::new(&client).update_wireguard_peer("p1", &phone).await.unwrap();
+    assert_eq!((stored.id.as_deref(), stored.name.as_str()), (Some("p1"), "New name"));
+}
+
+#[tokio::test]
 async fn a_listed_peer_only_replaces_the_fields_it_has() {
     let listings = [
         ("partial", json!({ "_id": "p1", "public_key": "peer-public" }), vec!["10.7.0.0/24"]),
-        ("cleared", json!({ "_id": "p1", "public_key": "peer-public", "allowed_ips": [] }), vec![]),
+        (
+            "cleared",
+            json!({ "_id": "p1", "public_key": "peer-public", "allowed_ips": [],
+                    "networkId": "" }),
+            vec![],
+        ),
     ];
     let server = unifi_os().await;
     let client = connect(&server).await;
@@ -187,6 +229,7 @@ async fn a_listed_peer_only_replaces_the_fields_it_has() {
         ] {
             assert_eq!((stored.id.as_deref(), stored.name.as_str()), (Some("p1"), "Phone"));
             assert_eq!(stored.allowed_ips, routes, "{id}");
+            assert_eq!(stored.server_id.as_deref(), Some(id));
         }
     }
 }
@@ -273,7 +316,9 @@ async fn a_peer_switch_is_used_where_the_record_has_one() {
     let server = unifi_os().await;
     let mut switchable = peer();
     switchable["enabled"] = json!(false);
-    reply(&server, GET, format!("{SITE_V2}/wireguard/users"), json!([switchable])).await;
+    for path in ["wireguard/users", "wireguard/wg/users"] {
+        reply(&server, GET, format!("{SITE_V2}/{path}"), json!([switchable])).await;
+    }
     // The reply leaves out which server the peer belongs to.
     let update = server
         .mock_async(|when, then| {

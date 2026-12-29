@@ -3,7 +3,7 @@
 use std::net::Ipv6Addr;
 
 use reqwest::Method;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tracing::instrument;
 
 use crate::client::{ApiScope, UnifiClient, path_segment};
@@ -153,6 +153,9 @@ impl<'a> VpnService<'a> {
     }
 
     /// Update a WireGuard peer.
+    ///
+    /// Returns [`UnifiError::NotFound`] if the peer's server has none with this
+    /// ID.
     #[instrument(skip(self, peer))]
     pub async fn update_wireguard_peer(
         &self,
@@ -163,18 +166,18 @@ impl<'a> VpnService<'a> {
         peer.id = Some(id.to_string());
         let server_id = peer_server(&peer)?;
         let path = format!("wireguard/{}/users/batch", path_segment(server_id)?);
-        let updated: Option<Value> = self
-            .client
-            .write_v2(Method::PUT, &path, &Value::Array(vec![peer.to_record()?]))
-            .await?;
-        // An empty reply doesn't say whether the peer still exists.
+        let body = Value::Array(vec![peer.to_record()?]);
+        // An empty reply to the update doesn't say whether the peer exists.
+        if self.find_peer_record(server_id, "_id", id).await?.is_none() {
+            return Err(UnifiError::NotFound(format!("WireGuard peer {id} not found")));
+        }
+        let updated: Option<Value> = self.client.write_v2(Method::PUT, &path, &body).await?;
         let record = match updated {
             Some(record) => Some(record),
-            None => self.find_peer_record(server_id, "_id", id).await?,
+            // The update is made, so a failure to read it back is no error.
+            None => self.find_peer_record(server_id, "_id", id).await.ok().flatten(),
         };
-        let record =
-            record.ok_or_else(|| UnifiError::NotFound(format!("WireGuard peer {id} not found")))?;
-        stored_peer(&peer, record)
+        stored_peer(&peer, record.unwrap_or_else(|| Value::Object(Map::new())))
     }
 
     /// Delete a WireGuard peer.
@@ -387,6 +390,9 @@ fn stored_peer(sent: &WireGuardPeer, reply: Value) -> Result<WireGuardPeer> {
         (record, reply) => *record = reply,
     }
     let mut peer = WireGuardPeer::from_record(record)?;
+    if peer.server_id.is_none() {
+        peer.server_id.clone_from(&sent.server_id);
+    }
     // The controller doesn't store it.
     peer.persistent_keepalive = sent.persistent_keepalive;
     Ok(peer)
