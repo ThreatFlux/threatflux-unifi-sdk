@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[tokio::test]
 async fn an_undo_refers_to_the_records_that_it_created_again() {
@@ -164,4 +165,69 @@ async fn a_prune_deletes_only_vpns_that_an_undo_can_create_again() {
     let writes = site.writes();
     assert_eq!(writes[0].1["x_ipsec_pre_shared_key"], "psk");
     assert_eq!(paths(writes), ["POST rest/networkconf"]);
+}
+
+/// A site with a WireGuard server whose peers are written without a reply, and
+/// can't be listed after the first write until `readable` is set.
+async fn site_with_silent_peers(readable: Arc<AtomicBool>, listed: Value) -> Site {
+    let server = json!({ "_id": "silent", "name": "WireGuard", "purpose": "remote-user-vpn",
+        "vpn_type": "wireguard-server", "enabled": true, "ip_subnet": "10.9.0.1/24" });
+    let site = Site::new(json!({ "networkconf": [server] })).await;
+    let writes = Arc::clone(&site.writes);
+    site.server
+        .mock_async(move |when, then| {
+            when.method(GET).path(format!("{SITE_V2}/wireguard/silent/users"));
+            then.respond_with(move |_| {
+                let (status, body) = if readable.load(Ordering::SeqCst) {
+                    (200, listed.clone())
+                } else if writes.lock().unwrap().is_empty() {
+                    (200, json!([]))
+                } else {
+                    (500, json!({}))
+                };
+                HttpMockResponse::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(body.to_string())
+                    .build()
+            });
+        })
+        .await;
+    site
+}
+
+#[tokio::test]
+async fn a_new_peer_without_an_id_is_reported_and_found_for_the_undo() {
+    let config = load(json!({ "vpn": { "wireguard": {
+        "enabled": true, "network": "10.9.0.1/24",
+        "clients": [{ "name": "Phone", "public_key": "k", "assigned_ip": "10.9.0.2" }]
+    } } }))
+    .unwrap();
+    let peer = |id: &str, name: &str| json!({ "_id": id, "name": name, "public_key": "k" });
+    for (listed, deleted) in [
+        // The other has the same key, but was there before.
+        (json!([peer("old", "Tablet"), peer("new", "Phone")]), Some("new")),
+        (json!([peer("one", "Phone"), peer("two", "Phone")]), None),
+        (json!([]), None),
+    ] {
+        let readable = Arc::new(AtomicBool::new(false));
+        let site = site_with_silent_peers(Arc::clone(&readable), listed).await;
+        let client = connect(&site.server).await;
+        let mut report = SyncReport::default();
+        apply_into(&client, &config, APPLY, &mut report).await.unwrap();
+        assert_eq!(report.changes.len(), 1);
+        assert_eq!(report.changes[0].action, SyncAction::Create);
+
+        // A rollback that can't find the peer says so and deletes nothing.
+        report.rollback(&client).await.unwrap_err();
+        let writes = site.writes();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!(writes[0].0, "POST wireguard/silent/users/batch");
+
+        readable.store(true, Ordering::SeqCst);
+        let undone = report.rollback(&client).await;
+        let delete = |id| ("POST wireguard/silent/users/batch_delete".to_string(), json!([id]));
+        assert_eq!(site.writes(), deleted.map(delete).into_iter().collect::<Vec<_>>());
+        assert_eq!(undone.is_ok(), deleted.is_some(), "{undone:?}");
+    }
 }

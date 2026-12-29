@@ -86,10 +86,27 @@ pub struct SyncOptions {
 
 /// Rollback action for applied changes.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum RollbackAction {
-    Delete { resource: ResourceKind, id: String },
-    Upsert { resource: ResourceKind, payload: serde_json::Value },
-    SetClientBlocked { mac: String, blocked: bool },
+    Delete {
+        resource: ResourceKind,
+        id: String,
+    },
+    /// Delete a new record whose ID the controller didn't send. Only a
+    /// `WireGuard` peer can be found without one. For others this fails, so
+    /// that the rollback reports what it leaves behind.
+    DeleteCreated {
+        resource: ResourceKind,
+        payload: serde_json::Value,
+    },
+    Upsert {
+        resource: ResourceKind,
+        payload: serde_json::Value,
+    },
+    SetClientBlocked {
+        mac: String,
+        blocked: bool,
+    },
 }
 
 /// Sync report containing changes and rollback info.
@@ -145,7 +162,8 @@ pub async fn apply(
 ///
 /// If this fails, `report` still holds what was changed and how to undo it. The
 /// change that failed is not in it. If that request got no reply, for example
-/// because of a timeout, the controller may have made the change all the same.
+/// because of a timeout, or a reply that can't be read, the controller may have
+/// made the change all the same.
 ///
 /// Every section is planned first, so a section that can't be read or is
 /// invalid fails before anything is written.
@@ -289,11 +307,14 @@ impl Run<'_> {
             let before = desired.before_create(self.client).await?;
             created = desired.create(self.client).await?;
             let undo = match (before, created.clone()) {
-                (Some(payload), _) => Some(RollbackAction::Upsert { resource: T::KIND, payload }),
-                (None, Some(id)) => Some(RollbackAction::Delete { resource: T::KIND, id }),
-                (None, None) => None,
+                (Some(payload), _) => RollbackAction::Upsert { resource: T::KIND, payload },
+                (None, Some(id)) => RollbackAction::Delete { resource: T::KIND, id },
+                (None, None) => RollbackAction::DeleteCreated {
+                    resource: T::KIND,
+                    payload: desired.to_stored()?,
+                },
             };
-            self.report.rollback.extend(undo);
+            self.report.rollback.push(undo);
         }
         self.report.changes.push(record_change(SyncAction::Create, desired));
         let known = created.is_some() || self.options.dry_run;

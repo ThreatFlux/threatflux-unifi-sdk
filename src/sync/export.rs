@@ -32,6 +32,7 @@ pub(super) use self::traffic::describes_traffic_rule;
 use self::traffic::export_traffic_rules;
 use super::dns::{dns_filtering, dns_settings, dns_upstream};
 use super::networks::{dhcp_dns, in_section};
+use super::record_id;
 use super::references::References;
 
 /// Export current configuration into a declarative config object.
@@ -68,8 +69,14 @@ pub async fn export_with_warnings(
     let traffic_rules = TrafficService::new(client).list().await;
     let traffic_rules = exported("traffic rules", traffic_rules)?;
     let wireguard_servers = vpn_service.list_wireguard_servers().await?;
-    let wireguard_peers = vpn_service.list_wireguard_peers().await;
-    let wireguard_peers = exported("WireGuard clients", wireguard_peers)?;
+    // Read as `sync` does, so that a peer which it would prune isn't missing.
+    let wireguard_peers = match wireguard_servers.first() {
+        Some(server) => {
+            let peers = vpn_service.list_wireguard_peers_for_server(&record_id(server)?).await;
+            exported("WireGuard clients", peers)?
+        }
+        None => Vec::new(),
+    };
     let site_vpns = vpn_service.list_site_vpns().await?;
     let dhcp_reservations = DhcpService::new(client).list_reservations().await?;
     let dns_records = DnsService::new(client).list().await;
@@ -339,7 +346,6 @@ fn export_wireguard(
         allowed_networks: server.allowed_networks.clone(),
         clients: peers
             .iter()
-            .filter(|peer| peer.server_id == server.id)
             .map(|peer| WireGuardClientConfig {
                 name: peer.name.clone(),
                 public_key: peer.public_key.clone(),

@@ -28,7 +28,8 @@ impl Site {
     /// is sent as a status.
     ///
     /// Writes succeed, except for updates of an ID that starts with `gone`,
-    /// which get the reply for a record that no longer exists.
+    /// which get the reply for a record that no longer exists. The peers of the
+    /// server `silent` are written without a reply.
     async fn new(collections: Value) -> Self {
         let server = unifi_os().await;
         serve(&server, &collections).await;
@@ -107,6 +108,7 @@ async fn record_writes(server: &MockServer, log: Arc<Mutex<Vec<String>>>) {
             });
             // Logged here, because a request may be matched more than once.
             then.respond_with(move |request| {
+                let silent = request.uri_str().contains("/silent/");
                 let path = request.uri_str().split("/default/").nth(1).unwrap_or_default();
                 let write = format!("{} {path} {}", request.method_str(), request.body_string());
                 let count = {
@@ -121,10 +123,12 @@ async fn record_writes(server: &MockServer, log: Arc<Mutex<Vec<String>>>) {
                     "fwd_port": "1", "mac": MAC, "fixed_ip": "10.0.0.4", "key": "k", "value": "v",
                     "record_type": "A"
                 });
+                let body =
+                    if silent { String::new() } else { envelope(json!([record])).to_string() };
                 HttpMockResponse::builder()
-                    .status(200)
+                    .status(if silent { 204 } else { 200 })
                     .header("content-type", "application/json")
-                    .body(envelope(json!([record])).to_string())
+                    .body(body)
                     .build()
             });
         })

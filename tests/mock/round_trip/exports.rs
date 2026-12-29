@@ -51,6 +51,23 @@ async fn an_exported_vpn_applies_without_a_change() {
         let peer = with(peer, &fields);
         round_trip(label, json!({ "networkconf": [server], "wireguard/users": [peer] })).await;
     }
+
+    // A listed peer belongs to the server unless it names another one.
+    let peers = [json!({}), json!({ "networkId": "" }), json!({ "networkId": "wg2" })];
+    let peers: Vec<Value> = (0..)
+        .zip(&peers)
+        .map(|(number, fields)| {
+            let peer = json!({ "_id": format!("p{number}"), "name": format!("peer {number}"),
+                               "public_key": format!("k{number}"), "allowed_ips": [],
+                               "interface_ip": format!("10.9.0.{}", number + 2) });
+            with(peer, fields)
+        })
+        .collect();
+    let site = json!({ "networkconf": [server], "wireguard/users": peers });
+    let (config, _) = round_trip("peers that don't name their server", site).await;
+    let clients = config.vpn.unwrap().wireguard.unwrap().clients;
+    let names: Vec<&str> = clients.iter().map(|client| client.name.as_str()).collect();
+    assert_eq!(names, ["peer 0", "peer 1"]);
 }
 
 #[tokio::test]

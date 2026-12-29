@@ -68,6 +68,11 @@ pub(super) async fn undo(
             let id = new_ids.get(id).unwrap_or(id);
             Undo::Delete(id).write(client, *resource).await.map(drop)
         }
+        RollbackAction::DeleteCreated { resource, payload } => {
+            let mut payload = payload.clone();
+            replace_ids(&mut payload, new_ids);
+            Undo::DeleteCreated(&payload).write(client, *resource).await.map(drop)
+        }
         RollbackAction::Upsert { resource, payload } => {
             let mut payload = payload.clone();
             replace_ids(&mut payload, new_ids);
@@ -136,6 +141,7 @@ pub(super) fn collect_references(mut record: Value, ids: &mut HashSet<String>) {
 #[derive(Clone, Copy)]
 enum Undo<'a> {
     Delete(&'a str),
+    DeleteCreated(&'a Value),
     Restore(&'a Value),
 }
 
@@ -162,6 +168,9 @@ impl Undo<'_> {
     async fn write_record<T: Record>(self, client: &UnifiClient) -> Result<Option<String>> {
         match self {
             Self::Delete(id) => T::delete(client, id).await.map(|()| None),
+            Self::DeleteCreated(payload) => {
+                T::from_stored(payload.clone())?.delete_created(client).await.map(|()| None)
+            }
             Self::Restore(payload) => T::restore(client, payload).await,
         }
     }

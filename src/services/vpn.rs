@@ -3,7 +3,7 @@
 use std::net::Ipv6Addr;
 
 use reqwest::Method;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tracing::instrument;
 
 use crate::client::{ApiScope, UnifiClient, path_segment};
@@ -110,17 +110,22 @@ impl<'a> VpnService<'a> {
         Ok(peers)
     }
 
-    /// Find the peer whose `field` is `value` after a write with an empty
-    /// reply. The record stays as listed, so that a field it leaves out isn't
-    /// taken for an empty one.
-    async fn find_peer_record(
-        &self,
-        server_id: &str,
-        field: &str,
-        value: &str,
-    ) -> Result<Option<Value>> {
+    /// Find a peer by its ID. The record stays as listed, so that a field it
+    /// leaves out isn't taken for an empty one.
+    async fn find_peer_record(&self, server_id: &str, id: &str) -> Result<Option<Value>> {
         let records = self.peer_records(server_id).await?;
-        Ok(records.into_iter().find(|record| record[field] == value))
+        Ok(records.into_iter().find(|record| record["_id"] == id))
+    }
+
+    /// Find a peer that was created without a reply by its key and name. None
+    /// is returned if more than one fits, because the others are not new.
+    async fn find_created_peer(&self, peer: &WireGuardPeer) -> Result<Option<Value>> {
+        let mut records = self.peer_records(peer_server(peer)?).await?;
+        records.retain(|record| {
+            record["public_key"] == peer.public_key
+                && (record["name"].is_null() || record["name"] == peer.name)
+        });
+        Ok(records.pop().filter(|_| records.is_empty()))
     }
 
     /// Get a WireGuard peer by ID.
@@ -134,6 +139,9 @@ impl<'a> VpnService<'a> {
     }
 
     /// Create a WireGuard peer on the server that its `server_id` names.
+    ///
+    /// The peer has no ID if the controller made it without sending it back,
+    /// and it can't be found in the server's list.
     #[instrument(skip(self, peer))]
     pub async fn create_wireguard_peer(&self, peer: &WireGuardPeer) -> Result<WireGuardPeer> {
         let server_id = peer_server(peer)?;
@@ -142,13 +150,11 @@ impl<'a> VpnService<'a> {
             .client
             .write_v2(Method::POST, &path, &Value::Array(vec![peer.to_record()?]))
             .await?;
-        // Without a record in the reply, find it by its key.
         let record = match created {
             Some(record) => Some(record),
-            None => self.find_peer_record(server_id, "public_key", &peer.public_key).await?,
+            // The peer is made, so a failure to find it is no error.
+            None => self.find_created_peer(peer).await.ok().flatten(),
         };
-        let record =
-            record.ok_or_else(|| UnifiError::InvalidResponse("No peer returned".to_string()))?;
         stored_peer(peer, record)
     }
 
@@ -168,16 +174,16 @@ impl<'a> VpnService<'a> {
         let path = format!("wireguard/{}/users/batch", path_segment(server_id)?);
         let body = Value::Array(vec![peer.to_record()?]);
         // An empty reply to the update doesn't say whether the peer exists.
-        if self.find_peer_record(server_id, "_id", id).await?.is_none() {
+        if self.find_peer_record(server_id, id).await?.is_none() {
             return Err(UnifiError::NotFound(format!("WireGuard peer {id} not found")));
         }
         let updated: Option<Value> = self.client.write_v2(Method::PUT, &path, &body).await?;
         let record = match updated {
             Some(record) => Some(record),
             // The update is made, so a failure to read it back is no error.
-            None => self.find_peer_record(server_id, "_id", id).await.ok().flatten(),
+            None => self.find_peer_record(server_id, id).await.ok().flatten(),
         };
-        stored_peer(&peer, record.unwrap_or_else(|| Value::Object(Map::new())))
+        stored_peer(&peer, record)
     }
 
     /// Delete a WireGuard peer.
@@ -185,6 +191,18 @@ impl<'a> VpnService<'a> {
     pub async fn delete_wireguard_peer(&self, id: &str) -> Result<()> {
         let peer = self.get_wireguard_peer(id).await?;
         self.delete_peer_of(peer_server(&peer)?, id).await
+    }
+
+    /// Delete a peer that was created without learning its ID.
+    pub(crate) async fn delete_created_peer(&self, peer: &WireGuardPeer) -> Result<()> {
+        let record = self.find_created_peer(peer).await?;
+        let id = record.as_ref().and_then(|record| record["_id"].as_str()).ok_or_else(|| {
+            UnifiError::NotFound(format!(
+                "the new WireGuard peer {:?} can't be told from the others by its key and name",
+                peer.name
+            ))
+        })?;
+        self.delete_peer_of(peer_server(peer)?, id).await
     }
 
     /// Delete a peer of the server that it was listed for.
@@ -382,12 +400,12 @@ pub(crate) fn peer_server(peer: &WireGuardPeer) -> Result<&str> {
     })
 }
 
-/// The peer that a write stored. The reply may leave out fields that were sent.
-fn stored_peer(sent: &WireGuardPeer, reply: Value) -> Result<WireGuardPeer> {
+/// The peer that a write stored, if it is known. Its record may leave out
+/// fields that were sent.
+fn stored_peer(sent: &WireGuardPeer, stored: Option<Value>) -> Result<WireGuardPeer> {
     let mut record = sent.to_record()?;
-    match (&mut record, reply) {
-        (Value::Object(record), Value::Object(reply)) => record.extend(reply),
-        (record, reply) => *record = reply,
+    if let (Some(record), Some(Value::Object(stored))) = (record.as_object_mut(), stored) {
+        record.extend(stored);
     }
     let mut peer = WireGuardPeer::from_record(record)?;
     if peer.server_id.is_none() {

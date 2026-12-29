@@ -153,7 +153,9 @@ plan a prune too, use `sync::apply` with `dry_run` and `prune`.
 resources. A `SyncReport` records inverse actions and exposes `rollback`,
 but apply and rollback are not transactions: either can partially complete.
 A deleted record that a rollback restores gets a new ID. Rules that the rollback
-restores refer to it, but other records that held the old ID do not.
+restores refer to it, but other records that held the old ID do not. If the
+controller creates a record without sending its ID, a rollback finds a new
+WireGuard peer by its key and name, and fails for any other record.
 `sync::apply_into` keeps the report when a change fails. Both plan every section
 before they write, so a missing name or an unreadable section changes nothing.
 Always inspect a diff and test against a non-production site.

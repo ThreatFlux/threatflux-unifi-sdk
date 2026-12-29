@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::client::UnifiClient;
-use crate::error::Result;
+use crate::error::{Result, UnifiError};
 use crate::models::vpn::VpnRecord;
 use crate::models::{
     ClientGroup, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, Network, PortForward,
@@ -64,6 +64,16 @@ pub(super) trait Record: Serialize + DeserializeOwned + Send + Sync {
     fn update(&self, client: &UnifiClient, id: &str) -> impl Future<Output = Result<()>> + Send;
 
     fn delete(client: &UnifiClient, id: &str) -> impl Future<Output = Result<()>> + Send;
+
+    /// Delete this record, which was created without learning its ID.
+    fn delete_created(&self, _client: &UnifiClient) -> impl Future<Output = Result<()>> + Send {
+        let (kind, name) = (Self::KIND, self.name());
+        async move {
+            Err(UnifiError::InvalidResponse(format!(
+                "the controller sent no ID for the new {kind:?} {name:?}, so it was not deleted"
+            )))
+        }
+    }
 
     /// Delete this record, as it was listed.
     fn prune(&self, client: &UnifiClient, id: &str) -> impl Future<Output = Result<()>> + Send {
@@ -166,6 +176,10 @@ vpn_record!(
     /// Only from the server it was listed for.
     async fn prune(&self, client: &UnifiClient, id: &str) -> Result<()> {
         VpnService::new(client).delete_peer_of(peer_server(self)?, id).await
+    }
+
+    async fn delete_created(&self, client: &UnifiClient) -> Result<()> {
+        VpnService::new(client).delete_created_peer(self).await
     }
 );
 vpn_record!(
