@@ -70,7 +70,7 @@ present code still defaults to false; callers must opt in to verification.
 2. sends GET `/api/auth/login`.
 3. Treats HTTP 405 as UniFi OS and 404 as classic. For any other status, it
    requests `/` and takes a page that is served there without a redirect as
-   UniFi OS. A 429 or server error on `/` too is returned as an error, before
+   UniFi OS. A 429 or server error from either is returned as an error, before
    any password is sent. So is a redirect to another HTTPS address, which the
    error names.
 4. Logs in at `/api/auth/login` for UniFi OS or `/api/login` for classic.
