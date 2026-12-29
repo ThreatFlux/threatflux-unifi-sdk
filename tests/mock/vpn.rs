@@ -78,17 +78,9 @@ async fn servers_and_tunnels_are_network_records() {
 }
 
 #[tokio::test]
-async fn peers_use_the_v2_api() {
+async fn a_peer_is_created_on_its_server() {
     let server = unifi_os().await;
     reply(&server, GET, format!("{SITE}/rest/networkconf"), envelope(networks())).await;
-    reply(
-        &server,
-        GET,
-        format!("{SITE}/stat/health"),
-        envelope(json!([{ "subsystem": "wlan" }, { "subsystem": "wan", "wan_ip": "203.0.113.9" }])),
-    )
-    .await;
-    reply(&server, GET, format!("{SITE_V2}/wireguard/users"), json!([peer()])).await;
     let create = server
         .mock_async(|when, then| {
             when.method(POST).path(format!("{SITE_V2}/wireguard/wg/users/batch")).json_body(
@@ -103,14 +95,6 @@ async fn peers_use_the_v2_api() {
             }]));
         })
         .await;
-    let delete = server
-        .mock_async(|when, then| {
-            when.method(POST)
-                .path(format!("{SITE_V2}/wireguard/wg/users/batch_delete"))
-                .json_body(json!(["p1"]));
-            then.status(200);
-        })
-        .await;
     let client = connect(&server).await;
     let vpn = VpnService::new(&client);
 
@@ -121,6 +105,25 @@ async fn peers_use_the_v2_api() {
     let created = vpn.create_wireguard_peer(&laptop).await.unwrap();
     assert_eq!((created.id.as_deref(), created.server_id.as_deref()), (Some("p2"), Some("wg")));
     create.assert_async().await;
+}
+
+#[tokio::test]
+async fn peers_use_the_v2_api() {
+    let server = unifi_os().await;
+    reply(&server, GET, format!("{SITE}/rest/networkconf"), envelope(networks())).await;
+    let health = json!([{ "subsystem": "wlan" }, { "subsystem": "wan", "wan_ip": "203.0.113.9" }]);
+    reply(&server, GET, format!("{SITE}/stat/health"), envelope(health)).await;
+    reply(&server, GET, format!("{SITE_V2}/wireguard/users"), json!([peer()])).await;
+    let delete = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(format!("{SITE_V2}/wireguard/wg/users/batch_delete"))
+                .json_body(json!(["p1"]));
+            then.status(200);
+        })
+        .await;
+    let client = connect(&server).await;
+    let vpn = VpnService::new(&client);
 
     let err = vpn.set_wireguard_peer_enabled("p1", false).await.unwrap_err();
     assert!(matches!(err, UnifiError::NotSupported(_)), "{err}");

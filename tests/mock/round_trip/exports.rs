@@ -1,0 +1,189 @@
+use super::*;
+
+#[tokio::test]
+async fn an_exported_network_applies_without_a_change() {
+    for (label, fields) in [
+        ("leftover VLAN", json!({ "vlan_enabled": false, "vlan": 20 })),
+        ("DNS without servers", json!({ "dhcpd_dns_enabled": true })),
+        ("only the second server", json!({ "dhcpd_dns_enabled": true, "dhcpd_dns_2": "1.1.1.2" })),
+        ("servers turned off", json!({ "dhcpd_dns_enabled": false, "dhcpd_dns_1": "1.1.1.1" })),
+        (
+            "four servers",
+            json!({ "dhcpd_dns_enabled": true, "dhcpd_dns_1": "1.1.1.1", "dhcpd_dns_2": "1.1.1.2",
+                    "dhcpd_dns_3": "1.1.1.3", "dhcpd_dns_4": "1.1.1.4" }),
+        ),
+        (
+            "text that looks like something else",
+            json!({ "x_a": "0123", "x_b": "null", "x_c": "ps${k", "x_d": "a: b #c", "x_e": null }),
+        ),
+    ] {
+        round_trip(label, json!({ "networkconf": [with(lan(), &fields)] })).await;
+    }
+}
+
+#[tokio::test]
+async fn an_exported_vpn_applies_without_a_change() {
+    let site_vpn = |fields: Value| {
+        let vpn = json!({ "_id": "s1", "name": "Office", "enabled": true,
+                              "purpose": "site-vpn", "vpn_type": "ipsec-vpn" });
+        json!({ "networkconf": [with(vpn, &fields)] })
+    };
+    let psk = json!({ "ipsec_peer_ip": "203.0.113.1", "x_ipsec_pre_shared_key": "ps${k" });
+    round_trip("key with an unclosed brace", site_vpn(psk)).await;
+    let auto = json!({ "vpn_type": "auto", "ipsec_peer_ip": "203.0.113.1" });
+    round_trip("auto with a peer address", site_vpn(auto)).await;
+    let (config, warnings) =
+        round_trip("unknown type", site_vpn(json!({ "vpn_type": "magic" }))).await;
+    assert!(config.vpn.unwrap().site_to_site.is_empty());
+    assert!(warnings.iter().any(|warning| warning.contains("Office")), "{warnings:?}");
+
+    let server = json!({ "_id": "wg", "name": "VPN", "enabled": true, "purpose": "remote-user-vpn",
+                         "vpn_type": "wireguard-server", "ip_subnet": "10.9.0.1/24" });
+    for (label, fields) in [
+        ("peer that is turned off", json!({ "enabled": false })),
+        (
+            "network with one IPv6 address",
+            json!({ "interface_ipv6": "fd00::2", "allowed_ips": ["fd00::5/128"] }),
+        ),
+    ] {
+        let peer = json!({ "_id": "p1", "name": "Phone", "public_key": "k", "networkId": "wg",
+                               "interface_ip": "10.9.0.2", "allowed_ips": [] });
+        let peer = with(peer, &fields);
+        round_trip(label, json!({ "networkconf": [server], "wireguard/users": [peer] })).await;
+    }
+}
+
+#[tokio::test]
+async fn exported_rules_and_dns_apply_without_a_change() {
+    let limit = json!({ "enabled": true, "download_limit_kbps": 5000 });
+    let one_way = traffic_rule(json!({ "action": "RATE_LIMIT", "bandwidth_limit": limit }));
+    let (config, _) = round_trip("one-way limit", json!({ "trafficrules": [one_way] })).await;
+    assert_eq!(config.traffic_rules[0].bandwidth_limit.as_ref().unwrap().upload_kbps, None);
+    let mut no_schedule = traffic_rule(json!({}));
+    no_schedule.as_object_mut().unwrap().remove("schedule");
+    round_trip("no schedule", json!({ "trafficrules": [no_schedule] })).await;
+
+    let forward = |id: &str, src: &str| {
+        json!({ "_id": id, "name": id, "src": src, "dst_port": "80", "fwd": "10.0.0.2",
+                "fwd_port": "80", "proto": "tcp", "pfwd_interface": "wan" })
+    };
+    let forwards = ["any", "", "192.0.2.0/24"].map(|src| forward("p", src));
+    round_trip("port forward sources", json!({ "portforward": forwards })).await;
+
+    let settings = json!([{ "_id": "d", "upstream_dns": ["9.9.9.9"], "dns1": "9.9.9.9",
+                            "filtering_enabled": true, "filtering_level": "family" }]);
+    let records = json!([{ "_id": "d1", "key": "a.lan", "value": "10.0.0.1", "record_type": "A" }]);
+    round_trip("DNS settings", json!({ "static-dns": records, "setting/dns": settings })).await;
+
+    // Records are exported also where the settings are missing.
+    for settings in [json!([]), json!(404)] {
+        let site = json!({ "static-dns": records, "setting/dns": settings });
+        let (config, _) = round_trip("no DNS settings", site).await;
+        assert_eq!(config.dns.unwrap().records.len(), 1);
+    }
+    let settings = json!([{ "_id": "d", "filtering_enabled": true, "filtering_level": "strict" }]);
+    let (config, warnings) = round_trip("filter level", json!({ "setting/dns": settings })).await;
+    assert!(config.dns.unwrap().filtering.is_none());
+    assert!(warnings.iter().any(|warning| warning.contains("strict")), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn an_unreadable_section_fails_the_export() {
+    let site = Site::new(json!({ "setting/dns": 500 })).await;
+    let client = connect(&site.server).await;
+    export_with_warnings(&client).await.unwrap_err();
+
+    // An empty section would let a later prune delete the records.
+    let server = json!({ "_id": "wg", "name": "VPN", "purpose": "remote-user-vpn",
+                         "vpn_type": "wireguard-server", "ip_subnet": "10.9.0.1/24" });
+    for (list, section) in [
+        ("trafficrules", "traffic rules"),
+        ("static-dns", "DNS records"),
+        ("wireguard/users", "WireGuard clients"),
+    ] {
+        let site = Site::new(json!({ "networkconf": [server], list: 404 })).await;
+        let client = connect(&site.server).await;
+        let error = export_with_warnings(&client).await.unwrap_err();
+        assert!(matches!(error, UnifiError::NotFound(_)), "{error}");
+        assert!(error.to_string().contains(section), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn records_that_a_config_would_widen_are_left_out_and_not_pruned() {
+    for fields in [
+        json!({ "protocol": "icmp", "icmp_typename": "echo-request" }),
+        json!({ "ipsec": "match-ipsec" }),
+        json!({ "protocol": "tcp", "protocol_match_excepted": true }),
+        json!({ "dst_networkconf_id": "lan", "dst_networkconf_type": "ADDRv4" }),
+        json!({ "src_networkconf_id": "lan", "src_networkconf_type": "ADDRv4" }),
+    ] {
+        // The plain rule has the same name, and must not be taken for the other.
+        let mut plain = rule(json!({ "ipsec": "", "icmp_typename": "" }));
+        plain["_id"] = "r2".into();
+        let site = json!({ "networkconf": [lan()], "firewallrule": [rule(fields.clone()), plain] });
+        let (config, warnings) = round_trip(&fields.to_string(), site).await;
+        assert_eq!(config.firewall.lan_in.len(), 1, "{fields}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("LAN_IN firewall rule \"r\""), "{warnings:?}");
+    }
+    for fields in [
+        json!({ "src_limiting_enabled": true, "src_limiting_type": "firewall_group" }),
+        json!({ "src": "any", "src_firewallgroup_id": "g1" }),
+        json!({ "src": "any", "src_limiting_enabled": true }),
+    ] {
+        let forward = json!({ "_id": "p1", "name": "ssh", "dst_port": "22",
+                                  "fwd": "10.0.0.2", "fwd_port": "22" });
+        let site = json!({ "portforward": [with(forward, &fields)] });
+        let (config, warnings) = round_trip(&fields.to_string(), site).await;
+        assert!(config.port_forward.is_empty(), "{fields}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+    let other = json!({
+        "firewallgroup": [{ "_id": "g", "name": "G", "group_type": "new", "group_members": [] }],
+        "firewallrule": [rule(json!({ "action": "new" }))],
+        "static-dns": [{ "_id": "d", "key": "a.lan", "value": "v", "record_type": "NEW" }],
+        "trafficrules": [traffic_rule(json!({
+            "action": "RATE_LIMIT", "bandwidth_limit": { "enabled": true }
+        }))]
+    });
+    let (_, warnings) = round_trip("unknown values", other).await;
+    assert_eq!(warnings.len(), 4, "{warnings:?}");
+}
+
+#[tokio::test]
+async fn a_name_that_two_records_have_is_exported_as_an_id() {
+    let twins = [
+        json!({ "_id": "other", "name": "LAN", "purpose": "guest", "ip_subnet": "10.2.0.1/24" }),
+        json!({ "_id": "other", "name": "LAN", "purpose": "site-vpn", "vpn_type": "ipsec-vpn" }),
+    ];
+    for twin in twins {
+        let group = |id: &str| json!({ "_id": id, "name": "G", "group_type": "address-group", "group_members": [id] });
+        let site = json!({
+            "networkconf": [lan(), twin],
+            "firewallgroup": [group("g1"), group("g2")],
+            "firewallrule": [rule(json!({ "src_networkconf_id": "lan",
+                "src_networkconf_type": "NETv4", "dst_firewallgroup_ids": ["g1"] }))],
+            "trafficrules": [traffic_rule(json!({
+                "target_devices": [{ "type": "NETWORK", "network_id": "lan" }]
+            }))],
+            "user": [{ "_id": "u1", "mac": MAC, "use_fixedip": true, "fixed_ip": "10.0.0.4",
+                       "network_id": "lan" }]
+        });
+        let (config, _) = round_trip("shared names", site.clone()).await;
+        let rule = &config.firewall.lan_in[0];
+        assert_eq!(rule.src_network.as_deref(), Some("lan"));
+        assert_eq!(rule.dst_firewallgroup, ["g1"]);
+
+        for (condition, value) in
+            [("src_network", json!("LAN")), ("dst_firewallgroup", json!(["G"]))]
+        {
+            let mut rule = json!({ "name": "r", "enabled": true });
+            rule[condition] = value;
+            let mut sections = serde_json::to_value(&config).unwrap();
+            sections["firewall"] = json!({ "lan_in": [rule] });
+            let error = refuse(site.clone(), sections).await;
+            assert!(error.contains("more than one"), "{error}");
+        }
+    }
+}

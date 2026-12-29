@@ -62,7 +62,7 @@ async fn hosts_sites_and_devices() {
 }
 
 #[tokio::test]
-async fn metrics_and_sd_wan() {
+async fn isp_metrics() {
     let server = MockServer::start_async().await;
     let metrics = json!([{ "metricType": "1h", "hostId": "h1", "siteId": "s1", "periods": [{}] }]);
     server
@@ -89,11 +89,6 @@ async fn metrics_and_sd_wan() {
             })));
         })
         .await;
-    let config = json!({ "id": "w1", "name": "Offices", "type": "sdwan-hbsp" });
-    reply(&server, GET, "/v1/sd-wan-configs".into(), data(json!([config]))).await;
-    reply(&server, GET, "/v1/sd-wan-configs/w1".into(), data(config)).await;
-    let status = data(json!({ "generateStatus": "OK" }));
-    reply(&server, GET, "/v1/sd-wan-configs/w1/status".into(), status).await;
     let cloud = client(&server);
 
     let range = MetricRange::Last("7d".to_string());
@@ -111,6 +106,17 @@ async fn metrics_and_sd_wan() {
     query.site_id = "s2".to_string();
     let err = cloud.query_isp_metrics(interval, &[query]).await.unwrap_err();
     assert!(err.to_string().contains("site s2 not found"), "{err}");
+}
+
+#[tokio::test]
+async fn sd_wan() {
+    let server = MockServer::start_async().await;
+    let config = json!({ "id": "w1", "name": "Offices", "type": "sdwan-hbsp" });
+    reply(&server, GET, "/v1/sd-wan-configs".into(), data(json!([config]))).await;
+    reply(&server, GET, "/v1/sd-wan-configs/w1".into(), data(config)).await;
+    let status = data(json!({ "generateStatus": "OK" }));
+    reply(&server, GET, "/v1/sd-wan-configs/w1/status".into(), status).await;
+    let cloud = client(&server);
 
     assert_eq!(cloud.sd_wan_configs().await.unwrap()[0].id, "w1");
     assert_eq!(cloud.sd_wan_config("w1").await.unwrap().name.as_deref(), Some("Offices"));
