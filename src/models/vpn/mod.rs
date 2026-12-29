@@ -50,9 +50,14 @@ impl Record {
         }
     }
 
+    /// Take a text. An empty one stays in the record, so that it is written
+    /// back as it was.
     fn text(&mut self, field: &str) -> Option<String> {
+        if self.0.get(field)?.as_str() == Some("") {
+            return None;
+        }
         match self.0.remove(field)? {
-            Value::String(text) if !text.is_empty() => Some(text),
+            Value::String(text) => Some(text),
             Value::Number(number) => Some(number.to_string()),
             _ => None,
         }

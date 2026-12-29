@@ -122,7 +122,7 @@ async fn sync_dns_settings(run: &mut Run<'_>, dns: &DnsConfig) -> Result<()> {
     };
     let undo = RollbackAction::Upsert {
         resource: ResourceKind::DnsSettings,
-        payload: undo_payload(&current, &update)?,
+        payload: undo_payload(current, update.clone()),
     };
     let service = DnsService::new(run.client);
     run.make(change, undo, service.update_settings(&update)).await

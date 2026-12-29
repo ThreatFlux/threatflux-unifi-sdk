@@ -196,7 +196,8 @@ async fn a_peer_switch_is_used_where_the_record_has_one() {
             when.method(PUT).path(format!("{SITE_V2}/wireguard/wg/users/batch")).json_body(
                 json!([{
                     "_id": "p1", "networkId": "wg", "name": "Phone", "interface_ip": "10.9.0.2",
-                    "public_key": "peer-public", "allowed_ips": [], "enabled": true
+                    "interface_ipv6": "", "public_key": "peer-public", "preshared_key": "",
+                    "allowed_ips": [], "enabled": true
                 }]),
             );
             then.status(200).json_body(json!([{

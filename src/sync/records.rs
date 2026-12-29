@@ -2,10 +2,11 @@
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::client::UnifiClient;
 use crate::error::Result;
+use crate::models::vpn::VpnRecord;
 use crate::models::{
     ClientGroup, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, Network, PortForward,
     SiteVpn, TrafficRule, WireGuardPeer, WireGuardServer,
@@ -36,6 +37,24 @@ pub(super) trait Record: Serialize + DeserializeOwned + Send + Sync {
     /// Fail if the controller would not take this as a new record.
     fn check_new(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// The record as an undo stores it, with the controller's field names.
+    fn to_stored(&self) -> Result<Value> {
+        Ok(serde_json::to_value(self)?)
+    }
+
+    fn from_stored(record: Value) -> Result<Self> {
+        Ok(serde_json::from_value(record)?)
+    }
+
+    /// The record that takes [`Self::create`] back, if that changes one that
+    /// exists.
+    fn before_create(
+        &self,
+        _client: &UnifiClient,
+    ) -> impl Future<Output = Result<Option<Value>>> + Send {
+        async { Ok(None) }
     }
 
     /// Create this record and return its ID.
@@ -91,6 +110,26 @@ macro_rules! record {
     };
 }
 
+/// Store a VPN as the controller does, whose fields differ from the model's.
+macro_rules! vpn_record {
+    ($model:ident, $create:ident, $update:ident, $delete:ident $($other:item)*) => {
+        record!(
+            $model.name,
+            VpnService { $create, $update, $delete }
+
+            fn to_stored(&self) -> Result<Value> {
+                self.to_record()
+            }
+
+            fn from_stored(record: Value) -> Result<Self> {
+                Self::from_record(record)
+            }
+
+            $($other)*
+        );
+    };
+}
+
 record!(Network.name, NetworkService { create, update, delete });
 record!(FirewallGroup.name, FirewallService { create_group, update_group, delete_group });
 record!(
@@ -109,17 +148,15 @@ record!(
 );
 record!(PortForward.name, PortForwardService { create, update, delete });
 record!(TrafficRule.description, TrafficService { create, update, delete });
-record!(
-    WireGuardServer.name,
-    VpnService { create_wireguard_server, update_wireguard_server, delete_wireguard_server }
+vpn_record!(
+    WireGuardServer,
+    create_wireguard_server,
+    update_wireguard_server,
+    delete_wireguard_server
 );
-record!(
-    WireGuardPeer.name,
-    VpnService { create_wireguard_peer, update_wireguard_peer, delete_wireguard_peer }
-);
-record!(
-    SiteVpn.name,
-    VpnService { create_site_vpn, update_site_vpn, delete_site_vpn }
+vpn_record!(WireGuardPeer, create_wireguard_peer, update_wireguard_peer, delete_wireguard_peer);
+vpn_record!(
+    SiteVpn, create_site_vpn, update_site_vpn, delete_site_vpn
 
     fn check_new(&self) -> Result<()> {
         Self::check_new(self)
@@ -141,6 +178,25 @@ impl Record for DhcpReservation {
         self.mac_address.to_lowercase()
     }
 
+    /// The client may be known already, with a name and a network of its own.
+    async fn before_create(&self, client: &UnifiClient) -> Result<Option<Value>> {
+        let known = ClientService::new(client).find::<Value>(&self.mac_address).await?;
+        Ok(known.map(|known| {
+            let mut fields = json!({ "mac": self.name(), "use_fixedip": false });
+            for (field, changes) in
+                [("name", self.name.is_some()), ("network_id", self.network_id.is_some())]
+            {
+                if changes {
+                    fields[field] = known[field].as_str().unwrap_or_default().into();
+                }
+            }
+            if let Some(ip) = known["fixed_ip"].as_str() {
+                fields["fixed_ip"] = ip.into();
+            }
+            fields
+        }))
+    }
+
     async fn create(&self, client: &UnifiClient) -> Result<Option<String>> {
         Ok(Some(DhcpService::new(client).create_reservation(self).await?.mac_address))
     }
@@ -154,6 +210,11 @@ impl Record for DhcpReservation {
     }
 
     async fn restore(client: &UnifiClient, payload: &Value) -> Result<Option<String>> {
+        if payload["use_fixedip"] == false {
+            let mac = payload["mac"].as_str().unwrap_or_default();
+            ClientService::new(client).update_fields(mac, payload).await?;
+            return Ok(None);
+        }
         let reservation: Self = serde_json::from_value(payload.clone())?;
         reservation.create(client).await?;
         Ok(None)

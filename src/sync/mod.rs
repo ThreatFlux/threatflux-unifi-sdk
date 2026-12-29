@@ -231,10 +231,8 @@ impl Run<'_> {
         }
         for current in records {
             if let Some(id) = current.id() {
-                let undo = RollbackAction::Upsert {
-                    resource: T::KIND,
-                    payload: serde_json::to_value(&current)?,
-                };
+                let undo =
+                    RollbackAction::Upsert { resource: T::KIND, payload: current.to_stored()? };
                 let change = record_change(SyncAction::Delete, &current);
                 self.make(change, undo, T::delete(self.client, &id)).await?;
             }
@@ -245,8 +243,10 @@ impl Run<'_> {
     /// Plan an update, or make it.
     async fn update<T: Record>(&mut self, current: &T, update: &T) -> Result<()> {
         let id = record_id(current)?;
-        let undo =
-            RollbackAction::Upsert { resource: T::KIND, payload: undo_payload(current, update)? };
+        let undo = RollbackAction::Upsert {
+            resource: T::KIND,
+            payload: undo_payload(current.to_stored()?, update.to_stored()?),
+        };
         let change = record_change(SyncAction::Update, update);
         self.make(change, undo, update.update(self.client, &id)).await
     }
@@ -271,10 +271,14 @@ impl Run<'_> {
         desired.check_new()?;
         let mut created = None;
         if !self.options.dry_run {
+            let before = desired.before_create(self.client).await?;
             created = desired.create(self.client).await?;
-            if let Some(id) = created.clone() {
-                self.report.rollback.push(RollbackAction::Delete { resource: T::KIND, id });
-            }
+            let undo = match (before, created.clone()) {
+                (Some(payload), _) => Some(RollbackAction::Upsert { resource: T::KIND, payload }),
+                (None, Some(id)) => Some(RollbackAction::Delete { resource: T::KIND, id }),
+                (None, None) => None,
+            };
+            self.report.rollback.extend(undo);
         }
         self.report.changes.push(record_change(SyncAction::Create, desired));
         Ok(created)

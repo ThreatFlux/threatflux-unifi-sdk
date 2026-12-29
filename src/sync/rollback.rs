@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 
-use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::client::UnifiClient;
@@ -18,17 +17,14 @@ use super::{ResourceKind, RollbackAction};
 
 /// Fields that are left out of an undo where the update added them. An empty
 /// value may be refused there, and the other fields make them meaningless.
-const NOT_EMPTIED: [&str; 3] = ["src_networkconf_type", "dst_networkconf_type", "extra"];
+const NOT_EMPTIED: [&str; 2] = ["src_networkconf_type", "dst_networkconf_type"];
 
 /// The record that takes an update back.
 ///
 /// A controller may keep a field that a request leaves out, so the fields that
 /// the update added are sent empty.
-pub(super) fn undo_payload<T: Serialize>(current: &T, update: &T) -> Result<Value> {
-    let mut payload = serde_json::to_value(current)?;
-    if let (Value::Object(fields), Value::Object(updated)) =
-        (&mut payload, serde_json::to_value(update)?)
-    {
+pub(super) fn undo_payload(mut payload: Value, update: Value) -> Value {
+    if let (Value::Object(fields), Value::Object(updated)) = (&mut payload, update) {
         for (field, value) in updated {
             if !fields.contains_key(&field)
                 && !NOT_EMPTIED.contains(&field.as_str())
@@ -38,7 +34,7 @@ pub(super) fn undo_payload<T: Serialize>(current: &T, update: &T) -> Result<Valu
             }
         }
     }
-    Ok(payload)
+    payload
 }
 
 /// The empty value of the same type. Numbers have none.
@@ -155,12 +151,12 @@ pub(super) async fn write_back<T: Record>(
     client: &UnifiClient,
     payload: &Value,
 ) -> Result<Option<String>> {
-    let old: T = serde_json::from_value(payload.clone())?;
+    let old = T::from_stored(payload.clone())?;
     let mut new = payload.clone();
     if let Some(fields) = new.as_object_mut() {
         fields.remove("_id");
     }
-    let new: T = serde_json::from_value(new)?;
+    let new = T::from_stored(new)?;
     if let Some(id) = record_id(payload) {
         match old.update(client, id).await {
             Ok(()) => return Ok(None),

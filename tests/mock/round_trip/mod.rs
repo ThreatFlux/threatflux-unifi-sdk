@@ -80,7 +80,11 @@ async fn serve(server: &MockServer, collections: &Value) {
     }
     get(format!("{SITE_V2}/wireguard/wg/users"), data("wireguard/users")).await;
     get(format!("{SITE}/stat/sysinfo"), envelope(json!([{ "version": "8.6.9" }]))).await;
-    get(format!("{SITE}/stat/user/{MAC}"), envelope(json!([{ "_id": "u1", "mac": MAC }]))).await;
+    get(
+        format!("{SITE}/stat/user/{MAC}"),
+        envelope(json!([{ "_id": "u1", "mac": MAC, "name": "Old" }])),
+    )
+    .await;
 }
 
 /// Accept writes and log them, but refuse updates of what is gone.

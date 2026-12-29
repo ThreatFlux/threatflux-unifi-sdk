@@ -93,3 +93,51 @@ async fn dns_settings_are_compared_reported_and_undone() {
     let error = apply(&client, &dns(&["9.9.9.9"]), plan).await.unwrap_err();
     assert!(matches!(error, UnifiError::NotSupported(_)), "{error}");
 }
+
+#[tokio::test]
+async fn an_undo_of_a_vpn_empties_the_fields_of_its_record() {
+    let server = json!({ "_id": "wg", "name": "VPN", "enabled": true,
+        "purpose": "remote-user-vpn", "vpn_type": "wireguard-server",
+        "ip_subnet": "10.9.0.1/24", "local_port": 51820,
+        "dhcpd_dns_enabled": true, "dhcpd_dns_1": "10.9.0.1" });
+    let peer = json!({ "_id": "p1", "name": "Phone", "public_key": "k", "networkId": "wg",
+        "interface_ip": "10.9.0.2", "allowed_ips": [] });
+    let site = Site::new(json!({ "networkconf": [server], "wireguard/users": [peer] })).await;
+    let client = connect(&site.server).await;
+    let config = load(json!({ "vpn": { "wireguard": {
+        "name": "VPN", "enabled": true, "network": "10.9.0.1/24",
+        "dns": ["10.9.0.1", "9.9.9.9"],
+        "clients": [{ "name": "Phone", "public_key": "k", "preshared_key": "new" }]
+    } } }))
+    .unwrap();
+    let report = apply(&client, &config, APPLY).await.unwrap();
+    assert_eq!(report.changes.len(), 2, "{:?}", report.changes);
+    let writes = site.writes();
+    assert_eq!(writes[0].1["dhcpd_dns_2"], "9.9.9.9");
+
+    report.rollback(&client).await.unwrap();
+    let writes = site.writes();
+    assert!(writes[0].1.to_string().contains(r#""preshared_key":"""#), "{}", writes[0].1);
+    let mut undo = server;
+    for field in ["dhcpd_dns_2", "dhcpd_dns_3", "dhcpd_dns_4"] {
+        undo[field] = "".into();
+    }
+    assert_eq!(writes[1], ("PUT rest/networkconf/wg".to_string(), undo));
+}
+
+#[tokio::test]
+async fn an_undo_of_a_reservation_gives_a_known_client_its_name_back() {
+    let site = Site::new(json!({ "networkconf": [lan()] })).await;
+    let client = connect(&site.server).await;
+    let config = load(json!({ "dhcp_reservations": [
+        { "mac": MAC, "ip": "10.0.0.4", "name": "New", "network": "LAN" }
+    ] }))
+    .unwrap();
+    let report = apply(&client, &config, APPLY).await.unwrap();
+    let fields = json!({ "fixed_ip": "10.0.0.4", "use_fixedip": true, "name": "New",
+                         "network_id": "lan" });
+    assert_eq!(site.writes(), [("PUT rest/user/u1".to_string(), fields)]);
+    report.rollback(&client).await.unwrap();
+    let undo = json!({ "mac": MAC, "use_fixedip": false, "name": "Old", "network_id": "" });
+    assert_eq!(site.writes(), [("PUT rest/user/u1".to_string(), undo)]);
+}
