@@ -1,0 +1,217 @@
+//! The firewall groups, firewall rules, port forwards and traffic rules sections.
+
+use crate::config::{FirewallRuleConfig, TrafficRuleConfig};
+use crate::error::{Result, UnifiError};
+use crate::models::traffic::TrafficSchedule;
+use crate::models::{FirewallGroup, FirewallRule, TrafficRule};
+use crate::services::firewall::current_rule_index;
+use crate::services::{FirewallService, PortForwardService, TrafficService};
+use crate::types::{FirewallRuleset, OpenEnum};
+
+use super::compare::{Desired, Found, match_records};
+use super::export::{describes_port_forward, describes_rule, describes_traffic_rule};
+use super::references::References;
+use super::{Run, deletable, list_if_wanted};
+
+/// Returns all groups, and those to delete once nothing refers to them.
+pub(super) async fn sync_firewall_groups(
+    run: &mut Run<'_>,
+) -> Result<(References, Vec<FirewallGroup>)> {
+    let existing = FirewallService::new(run.client).list_groups().await?;
+    let mut references = References::to_groups(&existing);
+    let groups = run.config.firewall_groups.iter();
+    let models: Vec<_> = groups.map(|group| (group, group.to_model())).collect();
+    let (found, mut rest) = match_records(
+        &models,
+        existing,
+        |(_, desired), current| u8::from(desired.name == current.name),
+        |(_, desired), current| Desired::new(desired)?.update(current),
+    )?;
+    references.add(run.write(&models, found).await?);
+
+    rest.retain(|group| run.options.prune && group.group_type.is_known() && deletable(group));
+    references.remove(rest.iter().map(|group| &group.id));
+    Ok((references, rest))
+}
+
+/// Rank a record with the right name. One that a config can describe is the
+/// better match, because an export leaves out the others.
+const fn closeness(same_name: bool, describable: bool) -> u8 {
+    match (same_name, describable) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+    }
+}
+
+/// Rulesets that a config file has a list for.
+const CONFIG_RULESETS: [FirewallRuleset; 10] = [
+    FirewallRuleset::WanIn,
+    FirewallRuleset::WanOut,
+    FirewallRuleset::WanLocal,
+    FirewallRuleset::LanIn,
+    FirewallRuleset::LanOut,
+    FirewallRuleset::LanLocal,
+    FirewallRuleset::GuestIn,
+    FirewallRuleset::GuestOut,
+    FirewallRuleset::GuestLocal,
+    FirewallRuleset::InterVlan,
+];
+
+fn desired_rule(
+    config: &FirewallRuleConfig,
+    mut model: FirewallRule,
+    current: &FirewallRule,
+) -> Result<Desired> {
+    // The same rule has an index ten times as high on current controllers.
+    if let Some(index) = current_rule_index(model.rule_index)
+        && current.rule_index >= 20_000
+    {
+        model.rule_index = index;
+    }
+    // The same network with another type stands for its gateway address only,
+    // which is less than what NETv4 would match.
+    let mut unmanaged = Vec::new();
+    if model.src_networkconf_id == current.src_networkconf_id {
+        unmanaged.push("src_networkconf_type");
+    }
+    if model.dst_networkconf_id == current.dst_networkconf_id {
+        unmanaged.push("dst_networkconf_type");
+    }
+    if config.rule_index.is_none() {
+        unmanaged.push("rule_index");
+    }
+    Ok(Desired::new(&model)?.without(&unmanaged).clearing(&[
+        "src_address",
+        "src_networkconf_id",
+        "src_firewallgroup_ids",
+        "src_mac_address",
+        "src_port",
+        "dst_address",
+        "dst_networkconf_id",
+        "dst_firewallgroup_ids",
+        "dst_port",
+    ]))
+}
+
+pub(super) async fn sync_firewall_rules(
+    run: &mut Run<'_>,
+    networks: &References,
+    groups: &References,
+) -> Result<()> {
+    let desired_rules = run.config.firewall.all_rules();
+    if desired_rules.is_empty() && !run.options.prune {
+        return Ok(());
+    }
+    let mut existing = match FirewallService::new(run.client).list_rules().await {
+        Ok(rules) => rules,
+        // A zone-based site has no legacy rules to prune.
+        Err(UnifiError::NotSupported(_)) if desired_rules.is_empty() => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    // A config can't hold rules of other rulesets, so they are left alone.
+    existing.retain(|rule| CONFIG_RULESETS.contains(&rule.ruleset));
+    let mut models = Vec::new();
+    for (ruleset, rule) in desired_rules {
+        let owner = format!("firewall rule {:?}", rule.name);
+        let networks = networks.ids_of(&owner, rule.src_network.iter().chain(&rule.dst_network))?;
+        let rule_groups = rule.src_firewallgroup.iter().chain(&rule.dst_firewallgroup);
+        let groups = groups.ids_of(&owner, rule_groups)?;
+        models.push((rule, rule.to_model(ruleset, &networks, &groups)?));
+    }
+    let (found, mut rest) = match_records(
+        &models,
+        existing,
+        |(_, desired), current| {
+            let same = desired.name == current.name && desired.ruleset == current.ruleset;
+            closeness(same, describes_rule(current))
+        },
+        |(config, desired), current| {
+            desired_rule(config, desired.clone(), current)?.update(current)
+        },
+    )?;
+    run.write(&models, found).await?;
+
+    rest.retain(|rule| describes_rule(rule) && deletable(rule));
+    run.prune(rest).await
+}
+
+pub(super) async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
+    let forwards = &run.config.port_forward;
+    if forwards.is_empty() && !run.options.prune {
+        return Ok(());
+    }
+    let existing = PortForwardService::new(run.client).list().await?;
+    let models = forwards
+        .iter()
+        .map(|forward| Ok((forward, forward.to_model()?)))
+        .collect::<Result<Vec<_>>>()?;
+    let (found, mut rest) = match_records(
+        &models,
+        existing,
+        |(_, desired), current| {
+            closeness(desired.name == current.name, describes_port_forward(current))
+        },
+        |(config, desired), current| {
+            let unmanaged: &[&str] =
+                if config.pfwd_interface.is_none() { &["pfwd_interface"] } else { &[] };
+            Desired::new(desired)?.without(unmanaged).update(current)
+        },
+    )?;
+    run.write(&models, found).await?;
+
+    rest.retain(|forward| describes_port_forward(forward) && deletable(forward));
+    run.prune(rest).await
+}
+
+pub(super) async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References) -> Result<()> {
+    let rules = &run.config.traffic_rules;
+    if rules.is_empty() && !run.options.prune {
+        return Ok(());
+    }
+    let existing = TrafficService::new(run.client).list().await;
+    let existing = list_if_wanted(existing, !rules.is_empty())?;
+    let models = rules
+        .iter()
+        .map(|rule| Ok((rule, traffic_rule_model(rule, networks)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let (mut found, mut rest) = match_records(
+        &models,
+        existing,
+        |(_, desired), current| {
+            let same = desired.description == current.description;
+            closeness(same, describes_traffic_rule(current))
+        },
+        |(config, desired), current| {
+            // Without a schedule, a rule applies at all times.
+            let unmanaged: &[&str] = if config.schedule.is_none() && current.schedule.is_none() {
+                &["schedule"]
+            } else {
+                &[]
+            };
+            Desired::new(desired)?.without(unmanaged).update(current)
+        },
+    )?;
+    for found in &mut found {
+        if let Found::Changed { current, update } = found
+            && update.schedule.is_some()
+        {
+            // So that an undo takes the new schedule back.
+            current.schedule.get_or_insert_with(TrafficSchedule::always);
+        }
+    }
+    run.write(&models, found).await?;
+
+    // Leave rules alone that a config can't hold.
+    rest.retain(|rule| describes_traffic_rule(rule) && deletable(rule));
+    run.prune(rest).await
+}
+
+fn traffic_rule_model(config: &TrafficRuleConfig, networks: &References) -> Result<TrafficRule> {
+    let mut rule = config.to_model()?;
+    let owner = format!("traffic rule {:?}", config.description);
+    for network in rule.target_devices.iter_mut().filter_map(|target| target.network_id.as_mut()) {
+        *network = networks.id_of(&owner, network)?;
+    }
+    Ok(rule)
+}

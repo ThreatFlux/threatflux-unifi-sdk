@@ -3,31 +3,36 @@
 //! A record that a config can't describe is left out, because the config would
 //! describe a different one. Such records are not pruned either.
 
+mod traffic;
+
 use serde_json::Value;
 use tracing::warn;
 
 use crate::client::UnifiClient;
 use crate::config::convert::DHCP_DNS_FIELDS;
-use crate::config::schema::{
-    BandwidthLimitConfig, BlockedClientConfig, ClientGroupConfig, ClientsConfig, DhcpConfig,
-    DhcpReservationConfig, DnsConfig, DnsFilteringConfig, DnsRecordConfig, FirewallConfig,
-    FirewallGroupConfig, FirewallRuleConfig, MatchingTargetConfig, NetworkConfig,
-    PortForwardConfig, PortForwardSourceConfig, ScheduleConfig, SiteToSiteConfig,
-    TargetDevicesConfig, TrafficActionConfig, TrafficRuleConfig, UnifiConnectionConfig,
-    UnifiDeclarativeConfig, VpnConfig, WireGuardClientConfig, WireGuardConfig,
+use crate::config::{
+    BlockedClientConfig, ClientGroupConfig, ClientsConfig, DhcpConfig, DhcpReservationConfig,
+    DnsConfig, DnsFilteringConfig, DnsRecordConfig, FirewallConfig, FirewallGroupConfig,
+    FirewallRuleConfig, NetworkConfig, PortForwardConfig, PortForwardSourceConfig,
+    SiteToSiteConfig, UnifiConnectionConfig, UnifiDeclarativeConfig, VpnConfig,
+    WireGuardClientConfig, WireGuardConfig,
 };
 use crate::error::{Result, UnifiError};
 use crate::models::{
     Client, ClientGroup, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, Network,
-    PortForward, SiteVpn, TrafficRule, WireGuardPeer, WireGuardServer,
+    PortForward, SiteVpn, WireGuardPeer, WireGuardServer,
 };
 use crate::services::{
     ClientService, DhcpService, DnsService, FirewallService, NetworkService, PortForwardService,
     TrafficService, VpnService,
 };
-use crate::types::{DnsFilterLevel, FirewallRuleset, NetworkPurpose, OpenEnum};
+use crate::types::{DnsFilterLevel, FirewallRuleset, OpenEnum};
 
-use super::{References, dhcp_dns, dns_filtering, dns_settings, dns_upstream, is_local_network};
+pub(super) use self::traffic::describes_traffic_rule;
+use self::traffic::export_traffic_rules;
+use super::dns::{dns_filtering, dns_settings, dns_upstream};
+use super::networks::{dhcp_dns, in_section};
+use super::references::References;
 
 /// Export current configuration into a declarative config object.
 ///
@@ -128,7 +133,7 @@ fn export_networks(networks: Vec<Network>) -> Vec<NetworkConfig> {
     networks
         .into_iter()
         // VPN records have their own section and hold private keys.
-        .filter(|net| is_local_network(net.purpose) || net.purpose == NetworkPurpose::Wan)
+        .filter(in_section)
         .map(|mut net| {
             // Without servers, leave the list out: an empty one turns DNS off.
             let dns = Some(dhcp_dns(&net)).filter(|servers| !servers.is_empty());
@@ -198,6 +203,26 @@ pub(super) fn describes_rule(rule: &FirewallRule) -> bool {
         && !is_set(rule.extra.get("protocol_match_excepted"))
 }
 
+/// The list for a ruleset, or `None` if a config has none.
+const fn rules_of(
+    config: &mut FirewallConfig,
+    ruleset: FirewallRuleset,
+) -> Option<&mut Vec<FirewallRuleConfig>> {
+    Some(match ruleset {
+        FirewallRuleset::WanIn => &mut config.wan_in,
+        FirewallRuleset::WanOut => &mut config.wan_out,
+        FirewallRuleset::WanLocal => &mut config.wan_local,
+        FirewallRuleset::LanIn => &mut config.lan_in,
+        FirewallRuleset::LanOut => &mut config.lan_out,
+        FirewallRuleset::LanLocal => &mut config.lan_local,
+        FirewallRuleset::GuestIn => &mut config.guest_in,
+        FirewallRuleset::GuestOut => &mut config.guest_out,
+        FirewallRuleset::GuestLocal => &mut config.guest_local,
+        FirewallRuleset::InterVlan => &mut config.inter_vlan,
+        _ => return None,
+    })
+}
+
 fn export_firewall(
     rules: Vec<FirewallRule>,
     networks: &References,
@@ -210,26 +235,11 @@ fn export_firewall(
         |ids: Vec<String>| ids.iter().map(|id| groups.name_of(id)).collect::<Vec<_>>();
     let mut config = FirewallConfig::default();
     for rule in rules {
-        let list = match rule.ruleset {
-            FirewallRuleset::WanIn => &mut config.wan_in,
-            FirewallRuleset::WanOut => &mut config.wan_out,
-            FirewallRuleset::WanLocal => &mut config.wan_local,
-            FirewallRuleset::LanIn => &mut config.lan_in,
-            FirewallRuleset::LanOut => &mut config.lan_out,
-            FirewallRuleset::LanLocal => &mut config.lan_local,
-            FirewallRuleset::GuestIn => &mut config.guest_in,
-            FirewallRuleset::GuestOut => &mut config.guest_out,
-            FirewallRuleset::GuestLocal => &mut config.guest_local,
-            FirewallRuleset::InterVlan => &mut config.inter_vlan,
-            _ => {
-                warnings.push(skipped(&format!("{} firewall rule", rule.ruleset), &rule.name));
-                continue;
-            }
-        };
-        if !describes_rule(&rule) {
+        let list = rules_of(&mut config, rule.ruleset).filter(|_| describes_rule(&rule));
+        let Some(list) = list else {
             warnings.push(skipped(&format!("{} firewall rule", rule.ruleset), &rule.name));
             continue;
-        }
+        };
         list.push(FirewallRuleConfig {
             name: rule.name,
             enabled: rule.enabled,
@@ -301,111 +311,6 @@ fn export_port_forwards(
         });
     }
     configs
-}
-
-fn export_traffic_rules(
-    rules: &[TrafficRule],
-    networks: &References,
-    warnings: &mut Vec<String>,
-) -> Vec<TrafficRuleConfig> {
-    let mut configs = Vec::new();
-    for rule in rules {
-        match traffic_rule_config(rule, networks) {
-            Some(config) => configs.push(config),
-            None => warnings.push(skipped("traffic rule", &rule.description)),
-        }
-    }
-    configs
-}
-
-pub(super) fn describes_traffic_rule(rule: &TrafficRule) -> bool {
-    traffic_rule_config(rule, &References::to_networks(&[])).is_some()
-}
-
-/// Describe a traffic rule in a config, or return `None` if the config could
-/// only describe a different rule.
-fn traffic_rule_config(rule: &TrafficRule, networks: &References) -> Option<TrafficRuleConfig> {
-    let limit = rule.bandwidth_limit.as_ref().filter(|limit| limit.enabled);
-    let action = match (rule.action.as_str(), limit) {
-        ("BLOCK", None) => TrafficActionConfig::Block,
-        ("ALLOW", None) => TrafficActionConfig::Allow,
-        ("RATE_LIMIT", Some(limit))
-            if limit.download_kbps.is_some() || limit.upload_kbps.is_some() =>
-        {
-            TrafficActionConfig::Limit
-        }
-        _ => return None,
-    };
-    let [target] = rule.target_devices.as_slice() else {
-        return None;
-    };
-    let target_devices = match (target.target_type.as_str(), &target.network_id, &target.client_mac)
-    {
-        ("ALL_CLIENTS", _, _) => TargetDevicesConfig::AllClients,
-        ("NETWORK", Some(id), _) => TargetDevicesConfig::Network { network: networks.name_of(id) },
-        ("CLIENT", _, Some(mac)) => TargetDevicesConfig::Client { mac: mac.clone() },
-        _ => return None,
-    };
-    let matching_target = match rule.matching_target.as_str() {
-        "INTERNET" => MatchingTargetConfig::AllTraffic,
-        "APP" => {
-            let [app] = rule.app_ids.as_slice() else { return None };
-            MatchingTargetConfig::App { app_id: app.to_string() }
-        }
-        "APP_CATEGORY" => {
-            let [category] = rule.app_category_ids.as_slice() else { return None };
-            MatchingTargetConfig::AppCategory { category_id: category.to_string() }
-        }
-        "DOMAIN" if rule.domains.iter().all(|d| d.ports.is_empty() && d.port_ranges.is_empty()) => {
-            MatchingTargetConfig::Domain {
-                domains: rule.domains.iter().map(|domain| domain.domain.clone()).collect(),
-            }
-        }
-        "IP" if rule
-            .ip_addresses
-            .iter()
-            .all(|address| address.ports.is_empty() && address.port_ranges.is_empty())
-            && rule
-                .extra
-                .get("ip_ranges")
-                .and_then(|ranges| ranges.as_array())
-                .is_none_or(Vec::is_empty) =>
-        {
-            MatchingTargetConfig::IpAddress {
-                addresses: rule.ip_addresses.iter().map(|ip| ip.ip_or_subnet.clone()).collect(),
-            }
-        }
-        "REGION" => MatchingTargetConfig::Region { regions: rule.regions.clone() },
-        _ => return None,
-    };
-    let schedule = match &rule.schedule {
-        None => None,
-        Some(schedule) if schedule.mode == "ALWAYS" => None,
-        Some(schedule)
-            if schedule.mode == "EVERY_WEEK"
-                && schedule.time_all_day != Some(true)
-                && schedule.repeat_on_days.iter().all(OpenEnum::is_known) =>
-        {
-            Some(ScheduleConfig {
-                days: schedule.repeat_on_days.clone(),
-                start_time: schedule.time_range_start.clone()?,
-                end_time: schedule.time_range_end.clone()?,
-            })
-        }
-        Some(_) => return None,
-    };
-    Some(TrafficRuleConfig {
-        description: rule.description.clone(),
-        enabled: rule.enabled,
-        action,
-        matching_target,
-        target_devices,
-        schedule,
-        bandwidth_limit: limit.map(|limit| BandwidthLimitConfig {
-            download_kbps: limit.download_kbps,
-            upload_kbps: limit.upload_kbps,
-        }),
-    })
 }
 
 fn export_wireguard(

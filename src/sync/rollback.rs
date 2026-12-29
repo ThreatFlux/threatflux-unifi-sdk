@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::client::UnifiClient;
@@ -12,11 +11,9 @@ use crate::models::{
     ClientGroup, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, Network, PortForward,
     SiteVpn, TrafficRule, WireGuardPeer, WireGuardServer,
 };
-use crate::services::{
-    ClientService, DhcpService, DnsService, FirewallService, NetworkService, PortForwardService,
-    TrafficService, VpnService,
-};
+use crate::services::{ClientService, DnsService};
 
+use super::records::Record;
 use super::{ResourceKind, RollbackAction};
 
 /// Fields that are left out of an undo where the update added them. An empty
@@ -72,12 +69,13 @@ pub(super) async fn undo(
 ) -> Result<()> {
     match action {
         RollbackAction::Delete { resource, id } => {
-            delete(client, *resource, new_ids.get(id).unwrap_or(id)).await
+            let id = new_ids.get(id).unwrap_or(id);
+            Undo::Delete(id).write(client, *resource).await.map(drop)
         }
         RollbackAction::Upsert { resource, payload } => {
             let mut payload = payload.clone();
             replace_ids(&mut payload, new_ids);
-            let new_id = upsert(client, *resource, &payload).await?;
+            let new_id = Undo::Restore(&payload).write(client, *resource).await?;
             if let (Some(old_id), Some(new_id)) = (record_id(&payload), new_id) {
                 new_ids.insert(old_id.to_string(), new_id);
             }
@@ -109,147 +107,68 @@ fn replace_ids(value: &mut Value, new_ids: &HashMap<String, String>) {
     }
 }
 
-async fn delete(client: &UnifiClient, resource: ResourceKind, id: &str) -> Result<()> {
-    match resource {
-        ResourceKind::Network => NetworkService::new(client).delete(id).await,
-        ResourceKind::FirewallGroup => FirewallService::new(client).delete_group(id).await,
-        ResourceKind::FirewallRule => FirewallService::new(client).delete_rule(id).await,
-        ResourceKind::PortForward => PortForwardService::new(client).delete(id).await,
-        ResourceKind::TrafficRule => TrafficService::new(client).delete(id).await,
-        ResourceKind::WireGuardServer => VpnService::new(client).delete_wireguard_server(id).await,
-        ResourceKind::WireGuardPeer => VpnService::new(client).delete_wireguard_peer(id).await,
-        ResourceKind::SiteVpn => VpnService::new(client).delete_site_vpn(id).await,
-        ResourceKind::DnsRecord => DnsService::new(client).delete(id).await,
-        ResourceKind::ClientGroup => ClientService::new(client).delete_group(id).await,
-        ResourceKind::DhcpReservation => DhcpService::new(client).delete_reservation(id).await,
-        ResourceKind::DnsSettings | ResourceKind::BlockedClient => Ok(()),
-    }
+/// The write that undoes a change.
+#[derive(Clone, Copy)]
+enum Undo<'a> {
+    Delete(&'a str),
+    Restore(&'a Value),
 }
 
-/// Write a record back, or create it again if it is gone. Returns the ID of a
-/// record that was created again.
-async fn upsert(
-    client: &UnifiClient,
-    resource: ResourceKind,
-    payload: &Value,
-) -> Result<Option<String>> {
-    let id = record_id(payload);
-    Ok(match resource {
-        ResourceKind::Network => {
-            let service = NetworkService::new(client);
-            let (old, new) = models::<Network>(payload)?;
-            write_back(id.map(|id| service.update(id, &old)), service.create(&new))
-                .await?
-                .and_then(|record| record.id)
+impl Undo<'_> {
+    /// Returns the ID of a record that was created again.
+    async fn write(self, client: &UnifiClient, resource: ResourceKind) -> Result<Option<String>> {
+        match resource {
+            ResourceKind::Network => self.write_record::<Network>(client).await,
+            ResourceKind::FirewallGroup => self.write_record::<FirewallGroup>(client).await,
+            ResourceKind::FirewallRule => self.write_record::<FirewallRule>(client).await,
+            ResourceKind::PortForward => self.write_record::<PortForward>(client).await,
+            ResourceKind::TrafficRule => self.write_record::<TrafficRule>(client).await,
+            ResourceKind::WireGuardServer => self.write_record::<WireGuardServer>(client).await,
+            ResourceKind::WireGuardPeer => self.write_record::<WireGuardPeer>(client).await,
+            ResourceKind::SiteVpn => self.write_record::<SiteVpn>(client).await,
+            ResourceKind::DhcpReservation => self.write_record::<DhcpReservation>(client).await,
+            ResourceKind::DnsRecord => self.write_record::<DnsRecord>(client).await,
+            ResourceKind::ClientGroup => self.write_record::<ClientGroup>(client).await,
+            ResourceKind::DnsSettings => self.write_dns_settings(client).await,
+            ResourceKind::BlockedClient => Ok(None),
         }
-        ResourceKind::FirewallGroup => {
-            let service = FirewallService::new(client);
-            let (old, new) = models::<FirewallGroup>(payload)?;
-            write_back(id.map(|id| service.update_group(id, &old)), service.create_group(&new))
-                .await?
-                .and_then(|record| record.id)
+    }
+
+    async fn write_record<T: Record>(self, client: &UnifiClient) -> Result<Option<String>> {
+        match self {
+            Self::Delete(id) => T::delete(client, id).await.map(|()| None),
+            Self::Restore(payload) => T::restore(client, payload).await,
         }
-        ResourceKind::FirewallRule => {
-            let service = FirewallService::new(client);
-            let (old, new) = models::<FirewallRule>(payload)?;
-            write_back(id.map(|id| service.update_rule(id, &old)), service.create_rule(&new))
-                .await?
-                .and_then(|record| record.id)
-        }
-        ResourceKind::PortForward => {
-            let service = PortForwardService::new(client);
-            let (old, new) = models::<PortForward>(payload)?;
-            write_back(id.map(|id| service.update(id, &old)), service.create(&new))
-                .await?
-                .and_then(|record| record.id)
-        }
-        ResourceKind::TrafficRule => {
-            let service = TrafficService::new(client);
-            let (old, new) = models::<TrafficRule>(payload)?;
-            write_back(id.map(|id| service.update(id, &old)), service.create(&new))
-                .await?
-                .and_then(|record| record.id)
-        }
-        ResourceKind::WireGuardServer => {
-            let service = VpnService::new(client);
-            let (old, new) = models::<WireGuardServer>(payload)?;
-            write_back(
-                id.map(|id| service.update_wireguard_server(id, &old)),
-                service.create_wireguard_server(&new),
-            )
-            .await?
-            .and_then(|record| record.id)
-        }
-        ResourceKind::WireGuardPeer => {
-            let service = VpnService::new(client);
-            let (old, new) = models::<WireGuardPeer>(payload)?;
-            write_back(
-                id.map(|id| service.update_wireguard_peer(id, &old)),
-                service.create_wireguard_peer(&new),
-            )
-            .await?
-            .and_then(|record| record.id)
-        }
-        ResourceKind::SiteVpn => {
-            let service = VpnService::new(client);
-            let (old, new) = models::<SiteVpn>(payload)?;
-            write_back(
-                id.map(|id| service.update_site_vpn(id, &old)),
-                service.create_site_vpn(&new),
-            )
-            .await?
-            .and_then(|record| record.id)
-        }
-        ResourceKind::DnsRecord => {
-            let service = DnsService::new(client);
-            let (old, new) = models::<DnsRecord>(payload)?;
-            write_back(id.map(|id| service.update(id, &old)), service.create(&new))
-                .await?
-                .and_then(|record| record.id)
-        }
-        ResourceKind::ClientGroup => {
-            let service = ClientService::new(client);
-            let (old, new) = models::<ClientGroup>(payload)?;
-            write_back(id.map(|id| service.update_group(id, &old)), service.create_group(&new))
-                .await?
-                .and_then(|record| record.id)
-        }
-        ResourceKind::DhcpReservation => {
-            let reservation: DhcpReservation = serde_json::from_value(payload.clone())?;
-            DhcpService::new(client).create_reservation(&reservation).await?;
-            None
-        }
-        ResourceKind::DnsSettings => {
+    }
+
+    async fn write_dns_settings(self, client: &UnifiClient) -> Result<Option<String>> {
+        if let Self::Restore(payload) = self {
             DnsService::new(client).update_settings(payload).await?;
-            None
         }
-        ResourceKind::BlockedClient => None,
-    })
-}
-
-/// Read a record as it was, and as a new one without its ID.
-fn models<T: DeserializeOwned>(payload: &Value) -> Result<(T, T)> {
-    let mut new = payload.clone();
-    if let Some(fields) = new.as_object_mut() {
-        fields.remove("_id");
+        Ok(None)
     }
-    Ok((serde_json::from_value(payload.clone())?, serde_json::from_value(new)?))
 }
 
 /// Update a record, or create it if there is none to update. Any other failure
 /// is returned, because creating a record that still exists would duplicate it.
-async fn write_back<T: Send>(
-    update: Option<impl Future<Output = Result<T>> + Send>,
-    create: impl Future<Output = Result<T>> + Send,
-) -> Result<Option<T>> {
-    if let Some(update) = update {
-        match update.await {
-            Ok(_) => return Ok(None),
+pub(super) async fn write_back<T: Record>(
+    client: &UnifiClient,
+    payload: &Value,
+) -> Result<Option<String>> {
+    let old: T = serde_json::from_value(payload.clone())?;
+    let mut new = payload.clone();
+    if let Some(fields) = new.as_object_mut() {
+        fields.remove("_id");
+    }
+    let new: T = serde_json::from_value(new)?;
+    if let Some(id) = record_id(payload) {
+        match old.update(client, id).await {
+            Ok(()) => return Ok(None),
             Err(error) if is_missing(&error) => {}
             Err(error) => return Err(error),
         }
     }
-    create.await.map(Some)
+    new.create(client).await
 }
 
 /// Whether the controller says that it has no such record.

@@ -1,0 +1,161 @@
+//! How each kind of record is written, for a sync and for undoing one.
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::client::UnifiClient;
+use crate::error::Result;
+use crate::models::{
+    ClientGroup, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, Network, PortForward,
+    SiteVpn, TrafficRule, WireGuardPeer, WireGuardServer,
+};
+use crate::services::{
+    ClientService, DhcpService, DnsService, FirewallService, NetworkService, PortForwardService,
+    TrafficService, VpnService,
+};
+
+use super::ResourceKind;
+use super::rollback::write_back;
+
+/// A record that a sync can create, update and delete.
+pub(super) trait Record: Serialize + DeserializeOwned + Send + Sync {
+    const KIND: ResourceKind;
+
+    /// The ID that the writes take.
+    fn id(&self) -> Option<String>;
+
+    /// The name in a plan.
+    fn name(&self) -> String;
+
+    /// The details in a plan.
+    fn details(&self) -> Option<String> {
+        None
+    }
+
+    /// Fail if the controller would not take this as a new record.
+    fn check_new(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Create this record and return its ID.
+    fn create(&self, client: &UnifiClient) -> impl Future<Output = Result<Option<String>>> + Send;
+
+    fn update(&self, client: &UnifiClient, id: &str) -> impl Future<Output = Result<()>> + Send;
+
+    fn delete(client: &UnifiClient, id: &str) -> impl Future<Output = Result<()>> + Send;
+
+    /// Write a record back, or create it again if it is gone. Returns the ID
+    /// of a record that was created again.
+    fn restore(
+        client: &UnifiClient,
+        payload: &Value,
+    ) -> impl Future<Output = Result<Option<String>>> + Send {
+        write_back::<Self>(client, payload)
+    }
+}
+
+/// Implement [`Record`] for a model that has the name of its kind, with the
+/// field that names it, the service that writes it and that service's methods.
+macro_rules! record {
+    (
+        $model:ident.$name:ident,
+        $service:ident { $create:ident, $update:ident, $delete:ident }
+        $($other:item)*
+    ) => {
+        impl Record for $model {
+            const KIND: ResourceKind = ResourceKind::$model;
+
+            fn id(&self) -> Option<String> {
+                self.id.clone()
+            }
+
+            fn name(&self) -> String {
+                self.$name.clone()
+            }
+
+            async fn create(&self, client: &UnifiClient) -> Result<Option<String>> {
+                Ok($service::new(client).$create(self).await?.id)
+            }
+
+            async fn update(&self, client: &UnifiClient, id: &str) -> Result<()> {
+                $service::new(client).$update(id, self).await.map(drop)
+            }
+
+            async fn delete(client: &UnifiClient, id: &str) -> Result<()> {
+                $service::new(client).$delete(id).await
+            }
+
+            $($other)*
+        }
+    };
+}
+
+record!(Network.name, NetworkService { create, update, delete });
+record!(FirewallGroup.name, FirewallService { create_group, update_group, delete_group });
+record!(
+    FirewallRule.name,
+    FirewallService { create_legacy_rule, update_legacy_rule, delete_rule }
+
+    fn details(&self) -> Option<String> {
+        Some(self.ruleset.to_string())
+    }
+
+    /// A sync checks this once for all rules. An undo may come much later.
+    async fn restore(client: &UnifiClient, payload: &Value) -> Result<Option<String>> {
+        FirewallService::new(client).require_legacy_firewall().await?;
+        write_back::<Self>(client, payload).await
+    }
+);
+record!(PortForward.name, PortForwardService { create, update, delete });
+record!(TrafficRule.description, TrafficService { create, update, delete });
+record!(
+    WireGuardServer.name,
+    VpnService { create_wireguard_server, update_wireguard_server, delete_wireguard_server }
+);
+record!(
+    WireGuardPeer.name,
+    VpnService { create_wireguard_peer, update_wireguard_peer, delete_wireguard_peer }
+);
+record!(
+    SiteVpn.name,
+    VpnService { create_site_vpn, update_site_vpn, delete_site_vpn }
+
+    fn check_new(&self) -> Result<()> {
+        Self::check_new(self)
+    }
+);
+record!(DnsRecord.key, DnsService { create, update, delete });
+record!(ClientGroup.name, ClientService { create_group, update_group, delete_group });
+
+/// A reservation is part of a client's record, so its MAC address is its ID,
+/// and creating it also updates it.
+impl Record for DhcpReservation {
+    const KIND: ResourceKind = ResourceKind::DhcpReservation;
+
+    fn id(&self) -> Option<String> {
+        Some(self.name())
+    }
+
+    fn name(&self) -> String {
+        self.mac_address.to_lowercase()
+    }
+
+    async fn create(&self, client: &UnifiClient) -> Result<Option<String>> {
+        Ok(Some(DhcpService::new(client).create_reservation(self).await?.mac_address))
+    }
+
+    async fn update(&self, client: &UnifiClient, _id: &str) -> Result<()> {
+        self.create(client).await.map(drop)
+    }
+
+    async fn delete(client: &UnifiClient, id: &str) -> Result<()> {
+        DhcpService::new(client).delete_reservation(id).await
+    }
+
+    async fn restore(client: &UnifiClient, payload: &Value) -> Result<Option<String>> {
+        let reservation: Self = serde_json::from_value(payload.clone())?;
+        reservation.create(client).await?;
+        Ok(None)
+    }
+}
