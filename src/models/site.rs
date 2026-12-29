@@ -193,6 +193,117 @@ pub struct SystemInfo {
     pub timezone: Option<String>,
 }
 
+/// Search of the system log.
+///
+/// The default finds entries of every category and severity of the last 30
+/// days. The API is not documented by Ubiquiti; the names of the severities
+/// below `HIGH` are not confirmed.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemLogQuery {
+    /// Text to search for.
+    pub search_text: String,
+
+    /// `LOW`, `MEDIUM`, `HIGH` or `VERY_HIGH`.
+    pub severities: Vec<String>,
+
+    /// Start of the time range, in milliseconds since 1970.
+    pub timestamp_from: i64,
+
+    /// End of the time range, in milliseconds since 1970.
+    pub timestamp_to: i64,
+
+    /// Categories, such as `SECURITY`.
+    pub categories: Vec<String>,
+
+    /// Kind of log.
+    #[serde(rename = "type")]
+    pub log_type: String,
+
+    /// Page to return, from 0.
+    pub page_number: u32,
+
+    /// Entries per page.
+    pub page_size: u32,
+}
+
+impl Default for SystemLogQuery {
+    fn default() -> Self {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+        let names = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+        Self {
+            search_text: String::new(),
+            severities: names(&["LOW", "MEDIUM", "HIGH", "VERY_HIGH"]),
+            timestamp_from: now - 30 * 24 * 3600 * 1000,
+            timestamp_to: now,
+            categories: names(&[
+                "CLIENT_DEVICES",
+                "INTERNET_AND_WAN",
+                "POWER",
+                "SECURITY",
+                "SOFTWARE_UPDATES",
+                "UNIFI_DEVICES",
+                "UNIFI_ETHERNET_PORTS",
+                "VPN",
+            ]),
+            log_type: "GENERAL".to_string(),
+            page_number: 0,
+            page_size: 100,
+        }
+    }
+}
+
+/// Page of system log entries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemLogPage {
+    /// Entries on this page.
+    pub data: Vec<SystemLogEntry>,
+
+    /// Number of this page, from 0.
+    #[serde(default)]
+    pub page_number: u32,
+
+    /// Entries on all pages.
+    #[serde(default)]
+    pub total_element_count: u64,
+
+    /// Number of pages.
+    #[serde(default)]
+    pub total_page_count: u32,
+}
+
+/// Entry of the system log.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemLogEntry {
+    /// Entry ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+
+    /// Kind of entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+
+    /// Category.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+
+    /// Severity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+
+    /// Time in milliseconds since 1970.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<i64>,
+
+    /// Message with placeholders for `parameters`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_raw: Option<String>,
+
+    /// Everything else, such as `parameters`.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

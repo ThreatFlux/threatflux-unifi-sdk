@@ -37,6 +37,11 @@ async fn list(server: &MockServer, collection: &'static str, data: Value) {
         .await;
 }
 
+async fn version(server: &MockServer, version: &str) {
+    let info = envelope(json!([{ "version": version }]));
+    reply(server, GET, format!("{SITE}/stat/sysinfo"), info).await;
+}
+
 #[tokio::test]
 async fn unmentioned_settings_are_not_changed() {
     let server = unifi_os().await;
@@ -69,6 +74,7 @@ async fn a_rule_with_an_unknown_reference_stops_the_sync_before_any_write() {
     list(&server, "networkconf", networks()).await;
     list(&server, "firewallgroup", json!([])).await;
     list(&server, "firewallrule", json!([])).await;
+    version(&server, "8.6.9").await;
     let writes = server
         .mock_async(|when, then| {
             when.method(POST).path_includes("/rest/");
@@ -181,6 +187,8 @@ async fn site(server: &MockServer, rules: Value, traffic: Value) {
         }]),
     )
     .await;
+    let release = if rules == json!([]) { "11.1.69" } else { "8.6.9" };
+    version(server, release).await;
     list(server, "firewallrule", rules).await;
     list(server, "portforward", json!([])).await;
     list(server, "user", json!([])).await;
@@ -243,4 +251,29 @@ async fn an_export_describes_the_same_site() {
         changes.iter().all(|(resource, _)| *resource == ResourceKind::WireGuardServer),
         "{changes:?}"
     );
+}
+
+#[tokio::test]
+async fn legacy_rules_are_not_recreated_on_a_zone_based_site() {
+    let server = unifi_os().await;
+    site(&server, json!([]), json!([])).await;
+    let writes = server
+        .mock_async(|when, then| {
+            when.method(POST).path_includes("/rest/");
+            then.status(200).json_body(envelope(json!([])));
+        })
+        .await;
+    let client = connect(&server).await;
+    let rules = config(json!({
+        "networks": [{ "name": "New", "subnet": "10.1.0.1/24" }],
+        "firewall": { "lan_in": [{ "name": "admin", "enabled": true }] }
+    }));
+    let err = diff(&client, &rules).await.unwrap_err();
+    assert!(matches!(err, threatflux_unifi_sdk::UnifiError::NotSupported(_)), "{err}");
+    apply(&client, &rules, APPLY).await.unwrap_err();
+    assert_eq!(writes.calls_async().await, 0);
+
+    // The other sections still work.
+    apply(&client, &config(json!({})), PRUNE).await.unwrap();
+    assert!(export_config(&client).await.unwrap().firewall.all_rules().is_empty());
 }

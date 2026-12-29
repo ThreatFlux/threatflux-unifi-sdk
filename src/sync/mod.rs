@@ -17,6 +17,7 @@ use crate::models::{
     Client, ClientGroup, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, Network,
     PortForward, SiteVpn, TrafficRule, WireGuardPeer, WireGuardServer,
 };
+use crate::services::firewall::current_rule_index;
 use crate::services::{
     ClientService, DhcpService, DnsService, FirewallService, NetworkService, PortForwardService,
     TrafficService, VpnService,
@@ -145,6 +146,10 @@ async fn apply_all(
     options: SyncOptions,
     report: &mut SyncReport,
 ) -> Result<()> {
+    if !config.firewall.all_rules().is_empty() {
+        // Before anything is written: these rules would not take effect.
+        FirewallService::new(client).require_legacy_firewall().await?;
+    }
     let networks = sync_networks(client, config, options, report).await?;
     let firewall_groups = sync_firewall_groups(client, config, options, report).await?;
     sync_firewall_rules(client, config, options, report, &networks, &firewall_groups).await?;
@@ -408,8 +413,18 @@ fn check_rule_references(
     Ok(())
 }
 
-fn desired_rule(config: &FirewallRuleConfig, model: &FirewallRule) -> Result<Desired> {
-    let mut desired = Desired::new(model)?.clearing(&[
+fn desired_rule(
+    config: &FirewallRuleConfig,
+    mut model: FirewallRule,
+    current: &FirewallRule,
+) -> Result<Desired> {
+    // The same rule has an index ten times as high on current controllers.
+    if let Some(index) = current_rule_index(model.rule_index)
+        && current.rule_index >= 20_000
+    {
+        model.rule_index = index;
+    }
+    let mut desired = Desired::new(&model)?.clearing(&[
         "src_address",
         "src_networkconf_id",
         "src_firewallgroup_ids",
@@ -439,7 +454,12 @@ async fn sync_firewall_rules(
         return Ok(());
     }
     let service = FirewallService::new(client);
-    let existing = service.list_rules().await?;
+    let existing = match service.list_rules().await {
+        Ok(rules) => rules,
+        // A zone-based site has no legacy rules to prune.
+        Err(UnifiError::NotSupported(_)) if desired_rules.is_empty() => return Ok(()),
+        Err(error) => return Err(error),
+    };
     let mut by_key: HashMap<String, FirewallRule> = HashMap::new();
     // A config can't hold rules of other rulesets, so they are left alone.
     for rule in existing.into_iter().filter(|rule| CONFIG_RULESETS.contains(&rule.ruleset)) {
@@ -455,7 +475,9 @@ async fn sync_firewall_rules(
         let key = format!("{}::{}", ruleset, rule_cfg.name);
         if let Some(current) = by_key.get(&key) {
             seen.insert(key.clone());
-            if let Some(update) = desired_rule(rule_cfg, &desired_model)?.update(current)? {
+            if let Some(update) =
+                desired_rule(rule_cfg, desired_model.clone(), current)?.update(current)?
+            {
                 report.changes.push(SyncChange {
                     resource: ResourceKind::FirewallRule,
                     name: rule_cfg.name.clone(),
@@ -480,7 +502,7 @@ async fn sync_firewall_rules(
                 details: Some(ruleset.to_string()),
             });
             if !options.dry_run {
-                let created = service.create_rule(&desired_model).await?;
+                let created = service.create_legacy_rule(&desired_model).await?;
                 if let Some(id) = created.id {
                     report
                         .rollback
@@ -1908,7 +1930,14 @@ pub async fn export_config(client: &UnifiClient) -> Result<UnifiDeclarativeConfi
 
     let networks = network_service.list().await?;
     let firewall_groups = firewall_service.list_groups().await?;
-    let firewall_rules = firewall_service.list_rules().await?;
+    let firewall_rules = match firewall_service.list_rules().await {
+        Ok(rules) => rules,
+        Err(UnifiError::NotSupported(reason)) => {
+            warn!("Exporting no firewall rules: {reason}");
+            Vec::new()
+        }
+        Err(error) => return Err(error),
+    };
     let port_forwards = port_forward_service.list().await?;
     let traffic_rules = traffic_service.list().await?;
     let wireguard_servers = vpn_service.list_wireguard_servers().await?;

@@ -8,6 +8,8 @@ This file records changes that need more context than a commit subject.
 
 ### Added
 
+- `FirewallService::uses_zone_based_firewall`, `SiteService::list_health` and
+  `SiteService::system_log`.
 - DNS records of type MX, NS, PTR, SOA, SRV and TXT.
 - `VpnService::wireguard_client_config` writes a client's configuration file
   for a given endpoint and private key.
@@ -63,6 +65,20 @@ This file records changes that need more context than a commit subject.
 
 ### Fixed
 
+- Legacy firewall rules are refused on sites with the zone-based firewall,
+  which includes every site from Network 11 on. An empty rule list there is an
+  error instead of "no rules", so `diff` and `sync` no longer plan to create
+  every rule again. If the controller's answers don't settle which firewall a
+  site uses, nothing is written.
+- `create_rule` retries a rule index of the old range (2000, 4000) as one of the
+  current range (20000, 40000) when the controller refuses it, and
+  `reorder_rules` keeps to the indexes that the rules already have.
+- `get_events` and `get_alarms` read the system log on controllers without the
+  event and alarm lists.
+- `SiteService::list`, `get_stats` and `get_health`, and with it
+  `unifi-cli status`, read the paths and shapes that controllers use.
+- `BackupService::download_bytes` replaces `download`, which returned a binary
+  file as text.
 - DNS records and traffic rules use the v2 API (`static-dns`,
   `trafficrules`), where controllers keep them. WireGuard servers and
   site-to-site VPNs are read from the network collection, and WireGuard peers

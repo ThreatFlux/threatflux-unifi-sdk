@@ -5,6 +5,8 @@ use threatflux_unifi_sdk::{UnifiClient, UnifiConfig};
 mod client;
 mod devices;
 mod dns;
+mod firewall;
+mod site;
 mod sync;
 mod traffic;
 mod vpn;
