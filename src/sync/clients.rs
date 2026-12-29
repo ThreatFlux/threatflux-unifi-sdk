@@ -2,17 +2,19 @@
 
 use std::collections::HashSet;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::config::convert::{checked_mac, normal_mac};
+use crate::config::schema::DhcpReservationConfig;
 use crate::error::{Result, UnifiError};
 use crate::models::DhcpReservation;
 use crate::services::{ClientService, DhcpService};
 
 use super::compare::{Desired, Found, match_records};
+use super::records::Record;
 use super::references::References;
-use super::rollback::collect_references;
-use super::{ResourceKind, RollbackAction, Run, SyncAction, change};
+use super::rollback::{collect_references, undo_payload};
+use super::{ResourceKind, RollbackAction, Run, SyncAction, change, record_change};
 
 pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &References) -> Result<()> {
     let reservations = &run.config.dhcp_reservations;
@@ -20,6 +22,33 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &Referen
         return Ok(());
     }
     let existing = DhcpService::new(run.client).list_reservations().await?;
+    let models = reservation_models(reservations, networks)?;
+    let (found, rest) = match_records(
+        &models,
+        existing,
+        |(_, desired), current| {
+            u8::from(desired.mac_address.eq_ignore_ascii_case(&current.mac_address))
+        },
+        |(_, desired), current| Desired::new(desired)?.without(&["mac"]).update(current),
+    )?;
+    for ((_, desired), found) in models.into_iter().zip(found) {
+        match found {
+            Found::Unchanged(current) => {
+                collect_references(current.to_stored()?, &mut run.in_use);
+            }
+            Found::Changed { current, update } => {
+                update_reservation(run, current.to_stored()?, &update).await?;
+            }
+            Found::Missing => create_reservation(run, desired).await?,
+        }
+    }
+    run.prune(rest).await
+}
+
+fn reservation_models<'a>(
+    reservations: &'a [DhcpReservationConfig],
+    networks: &References,
+) -> Result<Vec<(&'a DhcpReservationConfig, DhcpReservation)>> {
     let mut models = Vec::new();
     let mut macs = HashSet::new();
     for desired in reservations {
@@ -36,29 +65,81 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &Referen
         }
         models.push((desired, model));
     }
-    let (found, rest) = match_records(
-        &models,
-        existing,
-        |(_, desired), current| {
-            u8::from(desired.mac_address.eq_ignore_ascii_case(&current.mac_address))
-        },
-        |(_, desired), current| Desired::new(desired)?.without(&["mac"]).update(current),
-    )?;
-    for ((_, desired), found) in models.iter().zip(&found) {
-        if matches!(found, Found::Missing) {
-            spare_network_of(run, desired).await?;
-        }
-    }
-    run.write(&models, found).await?;
-    run.prune(rest).await
+    Ok(models)
 }
 
-/// Keep the network that a new reservation takes over from its client's
-/// record, because the config names none.
-async fn spare_network_of(run: &mut Run<'_>, desired: &DhcpReservation) -> Result<()> {
-    if run.options.prune && desired.network_id.is_none() {
-        let client = ClientService::new(run.client).find::<Value>(&desired.mac_address).await?;
-        collect_references(client.unwrap_or_default(), &mut run.in_use);
+async fn update_reservation(
+    run: &mut Run<'_>,
+    current: Value,
+    update: &DhcpReservation,
+) -> Result<()> {
+    let id = client_id(&current)?;
+    let undo = undo_payload(current, update.to_stored()?);
+    write_reservation(run, SyncAction::Update, update, Some(id), Some(undo)).await
+}
+
+/// Reserve an address for a client that has none.
+///
+/// The client's record is read once. The write, its undo and the network that a
+/// prune spares all follow from that, whatever happens to the client meanwhile.
+async fn create_reservation(run: &mut Run<'_>, mut desired: DhcpReservation) -> Result<()> {
+    let known = ClientService::new(run.client).find::<Value>(&desired.mac_address).await?;
+    let undo = known.as_ref().map(|known| without_reservation(&desired, known));
+    let id = known.as_ref().map(client_id).transpose()?;
+    let known = known.unwrap_or_default();
+    if desired.network_id.is_none() {
+        // Sent although it stays the same, so that it is the one spared.
+        desired.network_id =
+            known["network_id"].as_str().filter(|id| !id.is_empty()).map(ToString::to_string);
+    }
+    write_reservation(run, SyncAction::Create, &desired, id, undo).await
+}
+
+fn client_id(record: &Value) -> Result<String> {
+    record["_id"].as_str().map(ToString::to_string).ok_or_else(|| {
+        UnifiError::InvalidResponse(format!("client {} was returned without an ID", record["mac"]))
+    })
+}
+
+/// The fields that give a known client back what a new reservation changes.
+fn without_reservation(desired: &DhcpReservation, known: &Value) -> Value {
+    // It may have got a reservation since the list was read.
+    let reserved =
+        known["use_fixedip"] == true && known["fixed_ip"].as_str().is_some_and(|ip| !ip.is_empty());
+    let mut fields = json!({ "mac": desired.name(), "use_fixedip": reserved });
+    for (field, changes) in
+        [("name", desired.name.is_some()), ("network_id", desired.network_id.is_some())]
+    {
+        if changes {
+            fields[field] = known[field].as_str().unwrap_or_default().into();
+        }
+    }
+    if let Some(ip) = known["fixed_ip"].as_str() {
+        fields["fixed_ip"] = ip.into();
+    }
+    fields
+}
+
+/// Plan a reservation, or write it to the record of the client `id`. Without
+/// `undo`, the client is new, and the undo finds it by its MAC address.
+async fn write_reservation(
+    run: &mut Run<'_>,
+    action: SyncAction,
+    reservation: &DhcpReservation,
+    id: Option<String>,
+    undo: Option<Value>,
+) -> Result<()> {
+    let resource = ResourceKind::DhcpReservation;
+    let undo = undo.map_or_else(
+        || RollbackAction::Delete { resource, id: reservation.name() },
+        |payload| RollbackAction::Upsert { resource, payload },
+    );
+    collect_references(reservation.to_stored()?, &mut run.in_use);
+    let service = DhcpService::new(run.client);
+    let write = service.write_reservation(reservation, id.as_deref());
+    // The controller may say that the client is in another network by now.
+    if let Some(stored) = run.make(record_change(action, reservation), undo, write).await? {
+        collect_references(stored.to_stored()?, &mut run.in_use);
     }
     Ok(())
 }

@@ -31,6 +31,7 @@ impl Site {
     /// which get the reply for a record that no longer exists. The peers of the
     /// server `silent` are written without a reply, and records that have
     /// `unread` or `garbled` in them with one that has no record or isn't JSON.
+    /// The reply to one with `moved` in it has a network of that ID.
     async fn new(collections: Value) -> Self {
         let server = unifi_os().await;
         serve(&server, &collections).await;
@@ -125,8 +126,9 @@ async fn record_writes(server: &MockServer, log: Arc<Mutex<Vec<String>>>) {
 /// The reply to the write number `count`.
 fn written_reply(uri: &str, request: &str, count: usize) -> HttpMockResponse {
     // Has what every kind of record needs.
+    let network = if request.contains("moved") { "moved" } else { "" };
     let record = json!({
-        "_id": format!("new-{count}"), "name": "n", "ruleset": "LAN_IN", "action": "drop",
+        "_id": format!("new-{count}"), "network_id": network, "name": "n", "ruleset": "LAN_IN", "action": "drop",
         "group_type": "address-group", "dst_port": "1", "fwd": "h", "fwd_port": "1", "mac": MAC,
         "fixed_ip": "10.0.0.4", "key": "k", "value": "v", "record_type": "A"
     });

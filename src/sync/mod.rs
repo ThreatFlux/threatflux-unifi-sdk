@@ -323,25 +323,27 @@ impl Run<'_> {
             payload: undo_payload(current.to_stored()?, update.to_stored()?),
         };
         let change = record_change(SyncAction::Update, update);
-        self.make(change, undo, update.update(self.client, &id)).await
+        self.make(change, undo, update.update(self.client, &id)).await.map(drop)
     }
 
-    /// Plan a change, or make it and record it once it succeeded.
+    /// Plan a change, or make it and record it once it succeeded. Returns what
+    /// the write did, which is nothing if it is only planned.
     async fn make<R: Send>(
         &mut self,
         change: SyncChange,
         undo: RollbackAction,
         write: impl Future<Output = Result<R>> + Send,
-    ) -> Result<()> {
+    ) -> Result<Option<R>> {
+        let mut written = None;
         if !self.options.dry_run {
             let result = write.await;
             if may_be_made(&result) {
                 self.report.rollback.push(undo);
             }
-            result?;
+            written = Some(result?);
         }
         self.report.changes.push(change);
-        Ok(())
+        Ok(written)
     }
 
     /// Plan a new record, or create it. Returns its ID and name, for others to
@@ -351,14 +353,10 @@ impl Run<'_> {
         let created = if self.options.dry_run {
             None
         } else {
-            let before = desired.before_create(self.client).await?;
             let result = desired.create(self.client).await;
             if may_be_made(&result) {
                 let id = result.as_ref().ok().cloned().flatten();
-                self.report.rollback.push(before.map_or_else(
-                    || desired.undo_create(id),
-                    |payload| RollbackAction::Upsert { resource: T::KIND, payload },
-                ));
+                self.report.rollback.push(desired.undo_create(id));
             }
             result?
         };

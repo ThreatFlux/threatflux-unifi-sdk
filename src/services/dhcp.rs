@@ -70,6 +70,18 @@ impl<'a> DhcpService<'a> {
         &self,
         reservation: &DhcpReservation,
     ) -> Result<DhcpReservation> {
+        let clients = ClientService::new(self.client);
+        let known = clients.find::<Client>(&reservation.mac_address).await?;
+        let id = known.and_then(|client| client.id);
+        self.write_reservation(reservation, id.as_deref()).await
+    }
+
+    /// Write a reservation to the record of a known client, or to a new one.
+    pub(crate) async fn write_reservation(
+        &self,
+        reservation: &DhcpReservation,
+        client_id: Option<&str>,
+    ) -> Result<DhcpReservation> {
         let mut payload = serde_json::json!({
             "fixed_ip": reservation.ip_address,
             "use_fixedip": true
@@ -81,10 +93,8 @@ impl<'a> DhcpService<'a> {
             payload["network_id"] = network_id.as_str().into();
         }
 
-        let clients = ClientService::new(self.client);
-        let known = clients.find::<Client>(&reservation.mac_address).await?;
-        let result: Vec<DhcpReservation> = if let Some(id) = known.and_then(|client| client.id) {
-            let path = format!("rest/user/{}", path_segment(&id)?);
+        let result: Vec<DhcpReservation> = if let Some(id) = client_id {
+            let path = format!("rest/user/{}", path_segment(id)?);
             self.client.put(&path, &payload).await?
         } else {
             payload["mac"] = reservation.mac_address.to_lowercase().into();

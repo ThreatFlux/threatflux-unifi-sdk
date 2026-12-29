@@ -49,15 +49,6 @@ pub(super) trait Record: Serialize + DeserializeOwned + Send + Sync {
         Ok(serde_json::from_value(record)?)
     }
 
-    /// The record that takes [`Self::create`] back, if that changes one that
-    /// exists.
-    fn before_create(
-        &self,
-        _client: &UnifiClient,
-    ) -> impl Future<Output = Result<Option<Value>>> + Send {
-        async { Ok(None) }
-    }
-
     /// Create this record and return its ID.
     fn create(&self, client: &UnifiClient) -> impl Future<Output = Result<Option<String>>> + Send;
 
@@ -233,28 +224,6 @@ impl Record for DhcpReservation {
         self.mac_address.to_lowercase()
     }
 
-    /// The client may be known already, with a name and a network of its own.
-    async fn before_create(&self, client: &UnifiClient) -> Result<Option<Value>> {
-        let known = ClientService::new(client).find::<Value>(&self.mac_address).await?;
-        Ok(known.map(|known| {
-            // It may have got a reservation since the list was read.
-            let reserved = known["use_fixedip"] == true
-                && known["fixed_ip"].as_str().is_some_and(|ip| !ip.is_empty());
-            let mut fields = json!({ "mac": self.name(), "use_fixedip": reserved });
-            for (field, changes) in
-                [("name", self.name.is_some()), ("network_id", self.network_id.is_some())]
-            {
-                if changes {
-                    fields[field] = known[field].as_str().unwrap_or_default().into();
-                }
-            }
-            if let Some(ip) = known["fixed_ip"].as_str() {
-                fields["fixed_ip"] = ip.into();
-            }
-            fields
-        }))
-    }
-
     async fn create(&self, client: &UnifiClient) -> Result<Option<String>> {
         Ok(Some(DhcpService::new(client).create_reservation(self).await?.mac_address))
     }
@@ -265,11 +234,6 @@ impl Record for DhcpReservation {
 
     async fn delete(client: &UnifiClient, id: &str) -> Result<()> {
         DhcpService::new(client).delete_reservation(id).await
-    }
-
-    /// The MAC address is known even if the reply can't be read.
-    fn undo_create(&self, _id: Option<String>) -> RollbackAction {
-        RollbackAction::Delete { resource: Self::KIND, id: self.name() }
     }
 
     async fn restore(client: &UnifiClient, payload: &Value) -> Result<Option<String>> {

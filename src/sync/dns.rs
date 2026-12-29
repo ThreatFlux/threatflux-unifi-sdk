@@ -123,5 +123,5 @@ async fn sync_dns_settings(run: &mut Run<'_>, dns: &DnsConfig) -> Result<()> {
         payload: undo_payload(current, update.clone()),
     };
     let service = DnsService::new(run.client);
-    run.make(change, undo, service.update_settings(&update)).await
+    run.make(change, undo, service.update_settings(&update)).await.map(drop)
 }
