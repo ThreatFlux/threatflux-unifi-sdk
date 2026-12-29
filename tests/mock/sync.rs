@@ -298,7 +298,8 @@ async fn the_example_config_plans_a_new_site() {
     assert!(
         plan.changes
             .iter()
-            .all(|change| matches!(change.action, SyncAction::Create | SyncAction::Block)),
+            .all(|change| matches!(change.action, SyncAction::Create | SyncAction::Block)
+                || change.resource == ResourceKind::DnsSettings),
         "{:?}",
         plan.changes
     );

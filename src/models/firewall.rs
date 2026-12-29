@@ -37,7 +37,7 @@ pub struct FirewallRule {
     pub protocol: Protocol,
 
     /// Source firewall group IDs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub src_firewallgroup_ids: Vec<String>,
 
     /// Source IP address or CIDR.
@@ -61,7 +61,7 @@ pub struct FirewallRule {
     pub src_port: Option<String>,
 
     /// Destination firewall group IDs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub dst_firewallgroup_ids: Vec<String>,
 
     /// Destination IP address or CIDR.

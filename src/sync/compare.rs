@@ -8,6 +8,7 @@
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
+use crate::config::schema::normal_mac;
 use crate::error::Result;
 
 /// Fields that identify a record and are never compared or changed.
@@ -128,11 +129,20 @@ fn covers(desired: &Value, current: &Value) -> bool {
         }
         (Value::Number(number), Value::String(text))
         | (Value::String(text), Value::Number(number)) => number.to_string() == *text,
+        (Value::String(desired), Value::String(current)) => {
+            desired == current
+                || normal_mac(desired).is_some_and(|mac| normal_mac(current) == Some(mac))
+        }
         _ => desired == current,
     }
 }
 
+/// Write what `desired` asks for into `current`, and leave what already matches
+/// as it is, with any fields that the SDK does not know.
 fn overlay(current: &mut Value, desired: Value) {
+    if covers(&desired, current) {
+        return;
+    }
     match (current, desired) {
         (Value::Object(current), Value::Object(desired)) => {
             for (field, value) in desired {
@@ -144,6 +154,14 @@ fn overlay(current: &mut Value, desired: Value) {
                     }
                 }
             }
+        }
+        (Value::Array(items), Value::Array(desired)) => {
+            let old = std::mem::take(items);
+            items.extend(
+                desired
+                    .into_iter()
+                    .map(|item| old.iter().find(|old| covers(&item, old)).cloned().unwrap_or(item)),
+            );
         }
         // Clear a field with the empty value of its own type.
         (Value::String(text), Value::Null) => text.clear(),
@@ -208,6 +226,27 @@ mod tests {
             update(&desired, &current).unwrap(),
             json!({ "_id": "r1", "limit": { "down": 2, "burst": 9 }, "x_extra": 1 })
         );
+    }
+
+    #[test]
+    fn list_entries_that_stay_keep_unknown_fields() {
+        let current = json!({
+            "on": true, "domains": [{ "domain": "a", "x": 1 }, { "domain": "b", "x": 2 }]
+        });
+        let desired = json!({ "on": false, "domains": [{ "domain": "a" }, { "domain": "b" }] });
+        assert_eq!(update(&desired, &current).unwrap()["domains"], current["domains"]);
+        let desired = json!({ "domains": [{ "domain": "c" }, { "domain": "b" }] });
+        assert_eq!(
+            update(&desired, &current).unwrap()["domains"],
+            json!([{ "domain": "c" }, { "domain": "b", "x": 2 }])
+        );
+    }
+
+    #[test]
+    fn a_mac_address_is_the_same_in_every_form() {
+        let current = json!({ "mac": "AA:BB:CC:DD:EE:0F" });
+        assert_eq!(update(&json!({ "mac": "aa:bb:cc:dd:ee:0f" }), &current), None);
+        assert!(update(&json!({ "mac": "aa:bb:cc:dd:ee:0e" }), &current).is_some());
     }
 
     #[test]
