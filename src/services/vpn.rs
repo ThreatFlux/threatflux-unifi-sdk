@@ -305,18 +305,7 @@ impl<'a> VpnService<'a> {
             .ok_or_else(|| missing("the peer's private key"))?;
         let public_key =
             server.public_key.as_deref().ok_or_else(|| missing("the server's public key"))?;
-        let addresses: Vec<String> = [(&peer.interface_ip, 32), (&peer.interface_ipv6, 128)]
-            .into_iter()
-            .filter_map(|(address, prefix)| {
-                address.as_ref().map(|address| {
-                    if address.contains('/') {
-                        address.clone()
-                    } else {
-                        format!("{address}/{prefix}")
-                    }
-                })
-            })
-            .collect();
+        let addresses = tunnel_addresses(peer);
         if addresses.is_empty() {
             return Err(missing("the peer's tunnel address"));
         }
@@ -356,6 +345,21 @@ fn peer_server(peer: &WireGuardPeer) -> Result<&str> {
     peer.server_id.as_deref().filter(|id| !id.is_empty()).ok_or_else(|| {
         UnifiError::InvalidInput(format!("WireGuard peer {:?} has no server_id", peer.name))
     })
+}
+
+/// The addresses of a peer in the tunnel, each with a prefix length.
+fn tunnel_addresses(peer: &WireGuardPeer) -> Vec<String> {
+    [(&peer.interface_ip, 32), (&peer.interface_ipv6, 128)]
+        .into_iter()
+        .filter_map(|(address, prefix)| {
+            let address = address.as_ref()?;
+            Some(if address.contains('/') {
+                address.clone()
+            } else {
+                format!("{address}/{prefix}")
+            })
+        })
+        .collect()
 }
 
 fn first_record<T: VpnRecord>(records: Vec<Value>) -> Result<T> {
