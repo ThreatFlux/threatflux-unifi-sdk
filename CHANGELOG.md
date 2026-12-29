@@ -6,7 +6,19 @@ This file records changes that need more context than a commit subject.
 
 ## [Unreleased]
 
+### Added
+
+- `UnifiClient::connect_with_api_key` signs in with an `X-API-KEY` header
+  instead of a session. Username and password sign-in is unchanged.
+- `UnifiClient::connect_with_two_factor` signs in to accounts that need a
+  two-factor code. `connect` returns `UnifiError::TwoFactorRequired` for them.
+- `UnifiClient::request` and `get_bytes` reach any endpoint of the private,
+  v2 and official APIs with the client's authentication and error handling.
+
 ### Changed
+
+- **Breaking:** `UnifiError` is `#[non_exhaustive]`. Add a `_` arm where you
+  match on it.
 
 - Replaced the internal Chrono clock with `time`. Public `Timeframe` values
   and the traffic API still use signed 64-bit Unix seconds. Custom ranges
@@ -24,6 +36,14 @@ This file records changes that need more context than a commit subject.
 
 ### Fixed
 
+- Writes to UniFi OS consoles send the CSRF token that the console expects. It
+  is read from the login header or from the claim inside the `TOKEN` cookie,
+  and follows the console's `X-Updated-CSRF-Token` rotation. The SDK used to
+  send the whole cookie.
+- Consoles that answer the login probe with a status other than 405 or 404 are
+  no longer taken for classic controllers.
+- `delete` reports errors and expired sessions like the other methods, and
+  `logout` sends the session it ends.
 - `DeviceService::set_poe_mode` and `configure_port` no longer erase settings
   on other switch ports. The controller replaces the whole `port_overrides`
   list on each write, and the SDK used to send back only the five fields it

@@ -60,10 +60,9 @@
 //! - Controller-type detection is a login-endpoint heuristic, not version
 //!   negotiation.
 //! - The SDK has no automatic request replay or backoff policy.
-//! - Typed GET/POST/PUT and raw GET paths return
-//!   [`UnifiError::SessionExpired`] on 401 without replaying the failed
-//!   request. A caller retry causes login before the next request. DELETE uses
-//!   a separate error path and does not clear session state on 401.
+//! - Every request returns [`UnifiError::SessionExpired`] on 401 without
+//!   being replayed. A caller retry causes login before the next request. With
+//!   an API key, 401 is [`UnifiError::AuthenticationFailed`] instead.
 //! - Service-name Cargo features are compatibility markers and do not currently
 //!   gate modules or dependencies.
 
@@ -75,7 +74,7 @@ pub mod services;
 pub mod sync;
 pub mod types;
 
-pub use client::{ControllerType, UnifiClient, UnifiConfig};
+pub use client::{ApiScope, ControllerType, UnifiClient, UnifiConfig};
 pub use config::{UnifiConnectionConfig, UnifiDeclarativeConfig, load_config};
 pub use error::{ApiResponse, ApiResponseMeta, Result, UnifiError};
 pub use models::{
@@ -83,6 +82,7 @@ pub use models::{
     DnsRecord, FirewallGroup, FirewallRule, Network, PortForward, RouteTableEntry, Site, SiteStats,
     SiteVpn, StaticRoute, SystemInfo, TrafficRule, WireGuardPeer, WireGuardServer,
 };
+pub use reqwest::Method;
 pub use services::{
     BackupService, ClientService, DeviceService, DhcpService, DnsService, FirewallService,
     NetworkService, PortForwardService, RoutingService, SiteService, TrafficService, VpnService,

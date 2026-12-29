@@ -2,6 +2,7 @@ use httpmock::prelude::*;
 use serde_json::{Value, json};
 use threatflux_unifi_sdk::{UnifiClient, UnifiConfig};
 
+mod client;
 mod devices;
 
 /// Path prefix of the private site API behind UniFi OS.

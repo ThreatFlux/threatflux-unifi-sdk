@@ -7,6 +7,7 @@ pub type Result<T> = std::result::Result<T, UnifiError>;
 
 /// Errors that can occur when interacting with the UniFi controller.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum UnifiError {
     /// Authentication failed (invalid credentials or session expired).
     #[error("authentication failed: {0}")]
@@ -15,6 +16,10 @@ pub enum UnifiError {
     /// Session has expired and needs re-authentication.
     #[error("session expired")]
     SessionExpired,
+
+    /// The account needs a two-factor code to sign in.
+    #[error("two-factor code required")]
+    TwoFactorRequired,
 
     /// CSRF token is missing or invalid.
     #[error("CSRF token error: {0}")]
@@ -107,7 +112,10 @@ impl UnifiError {
     /// Check if this error indicates authentication is needed.
     #[must_use]
     pub const fn needs_auth(&self) -> bool {
-        matches!(self, Self::AuthenticationFailed(_) | Self::SessionExpired)
+        matches!(
+            self,
+            Self::AuthenticationFailed(_) | Self::SessionExpired | Self::TwoFactorRequired
+        )
     }
 }
 

@@ -1,0 +1,194 @@
+use super::*;
+use threatflux_unifi_sdk::{ApiScope, ControllerType, Method, UnifiError};
+
+/// Unsigned JWT whose payload is `{"userId":"u1","csrfToken":"csrf-login"}`.
+const TOKEN: &str = "e30.eyJ1c2VySWQiOiJ1MSIsImNzcmZUb2tlbiI6ImNzcmYtbG9naW4ifQ.sig";
+
+async fn status(server: &MockServer, path: &'static str, status: u16) {
+    server
+        .mock_async(move |when, then| {
+            when.method(GET).path(path);
+            then.status(status);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn writes_send_the_csrf_token_and_follow_its_rotation() {
+    let server = MockServer::start_async().await;
+    status(&server, "/api/auth/login", 405).await;
+    server
+        .mock_async(|when, then| {
+            when.method(POST).path("/api/auth/login");
+            then.status(200)
+                .header("set-cookie", format!("TOKEN={TOKEN}; path=/; httponly"))
+                .json_body(json!({}));
+        })
+        .await;
+    let first = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(format!("{SITE}/cmd/stamgr"))
+                .header("x-csrf-token", "csrf-login")
+                .header("cookie", format!("TOKEN={TOKEN}"));
+            then.status(200)
+                .header("x-updated-csrf-token", "csrf-next")
+                .json_body(envelope(json!([])));
+        })
+        .await;
+    let second = server
+        .mock_async(|when, then| {
+            when.method(DELETE)
+                .path(format!("{SITE}/rest/user/u1"))
+                .header("x-csrf-token", "csrf-next");
+            then.status(200).json_body(envelope(json!([])));
+        })
+        .await;
+
+    let client = connect(&server).await;
+    let _: Value = client.post("cmd/stamgr", &json!({ "cmd": "kick-sta" })).await.unwrap();
+    client.delete("rest/user/u1").await.unwrap();
+    first.assert_async().await;
+    second.assert_async().await;
+}
+
+#[tokio::test]
+async fn detects_controllers_whatever_the_login_probe_answers() {
+    // (login probe, root page, expected type)
+    let cases = [
+        (405, 500, ControllerType::UnifiOs),
+        (404, 200, ControllerType::Classic),
+        (401, 200, ControllerType::UnifiOs),
+        (401, 404, ControllerType::Classic),
+    ];
+    for (login, root, expected) in cases {
+        let server = MockServer::start_async().await;
+        status(&server, "/api/auth/login", login).await;
+        status(&server, "/", root).await;
+        let path = match expected {
+            ControllerType::UnifiOs => "/api/auth/login",
+            ControllerType::Classic => "/api/login",
+        };
+        server
+            .mock_async(|when, then| {
+                when.method(POST).path(path);
+                then.status(200).json_body(envelope(json!([])));
+            })
+            .await;
+        let client = connect(&server).await;
+        assert_eq!(client.controller_type().await, Some(expected), "{login} {root}");
+    }
+}
+
+async fn two_factor_console() -> MockServer {
+    let server = MockServer::start_async().await;
+    status(&server, "/api/auth/login", 405).await;
+    server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/api/auth/login")
+                .header("cookie", "UBIC_2FA=challenge")
+                .json_body_includes(r#"{"username":"user","ubic_2fa_token":"123456"}"#);
+            then.status(200).json_body(json!({}));
+        })
+        .await;
+    server
+        .mock_async(|when, then| {
+            when.method(POST).path("/api/auth/login");
+            then.status(499).json_body(json!({ "token": "UBIC_2FA=challenge" }));
+        })
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn two_factor_sign_in() {
+    let server = two_factor_console().await;
+    let config = UnifiConfig::new(server.base_url(), "user", "pass");
+
+    let err = UnifiClient::connect(config.clone()).await.unwrap_err();
+    assert!(matches!(err, UnifiError::TwoFactorRequired), "{err}");
+    let err = UnifiClient::connect_with_two_factor(config.clone(), "000000").await.unwrap_err();
+    assert!(matches!(err, UnifiError::AuthenticationFailed(_)), "{err}");
+    let client = UnifiClient::connect_with_two_factor(config, "123456").await.unwrap();
+    assert!(client.is_authenticated().await);
+}
+
+#[tokio::test]
+async fn api_key_replaces_the_session() {
+    let server = MockServer::start_async().await;
+    status(&server, "/api/auth/login", 405).await;
+    server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/proxy/network/integration/v1/info")
+                .header("x-api-key", "key-1")
+                .header_missing("cookie");
+            then.status(200).json_body(json!({ "applicationVersion": "10.1.84" }));
+        })
+        .await;
+    server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/proxy/network/v2/api/site/default/nat")
+                .header("x-api-key", "key-1");
+            then.status(200).header("set-cookie", "TOKEN=ignored").json_body(json!([{ "a": 1 }]));
+        })
+        .await;
+    let config = UnifiConfig::for_api_key(server.base_url());
+
+    let client = UnifiClient::connect_with_api_key(config.clone(), "key-1").await.unwrap();
+    for _ in 0..2 {
+        let rules: Value =
+            client.request(Method::GET, ApiScope::SiteV2, "nat", &[], None).await.unwrap();
+        assert_eq!(rules, json!([{ "a": 1 }]));
+    }
+    client.logout().await.unwrap();
+    assert!(client.is_authenticated().await);
+    assert!(!format!("{client:?}").contains("key-1"));
+}
+
+#[tokio::test]
+async fn rejected_api_key_is_an_authentication_error() {
+    let server = MockServer::start_async().await;
+    status(&server, "/api/auth/login", 405).await;
+    status(&server, "/proxy/network/integration/v1/info", 401).await;
+    let err = UnifiClient::connect_with_api_key(UnifiConfig::for_api_key(server.base_url()), "bad")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, UnifiError::AuthenticationFailed(_)), "{err}");
+}
+
+#[tokio::test]
+async fn every_method_reports_errors_the_same_way() {
+    let server = unifi_os().await;
+    server
+        .mock_async(|when, then| {
+            when.method(DELETE).path(format!("{SITE}/rest/user/expired"));
+            then.status(401);
+        })
+        .await;
+    server
+        .mock_async(|when, then| {
+            when.method(DELETE).path(format!("{SITE}/rest/user/invalid"));
+            then.status(400).json_body(json!({
+                "meta": { "rc": "error", "msg": "api.err.IdInvalid" }, "data": []
+            }));
+        })
+        .await;
+    server
+        .mock_async(|when, then| {
+            when.method(GET).path(format!("{SITE}/busy"));
+            then.status(429).header("retry-after", "7");
+        })
+        .await;
+    let client = connect(&server).await;
+
+    let err = client.delete("rest/user/invalid").await.unwrap_err();
+    assert!(err.to_string().contains("api.err.IdInvalid"), "{err}");
+    let err = client.get::<Value>("busy").await.unwrap_err();
+    assert!(matches!(err, UnifiError::RateLimited { retry_after_secs: Some(7) }), "{err}");
+    let err = client.delete("rest/user/expired").await.unwrap_err();
+    assert!(matches!(err, UnifiError::SessionExpired), "{err}");
+    assert!(!client.is_authenticated().await);
+}

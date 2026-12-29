@@ -4,22 +4,27 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{
-    Client, Response, StatusCode,
+    Client, Method, Response, StatusCode,
     header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, SET_COOKIE},
 };
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use tokio::sync::RwLock;
 use tracing::{debug, instrument, warn};
 use url::Url;
 
-use crate::error::{ApiResponse, Result, UnifiError};
+use crate::error::{Result, UnifiError};
 
 /// Default timeout for HTTP requests.
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
 /// Default site name.
 const DEFAULT_SITE: &str = "default";
+
+/// Status UniFi OS answers a login with when a two-factor code is missing.
+const STATUS_TWO_FACTOR: u16 = 499;
 
 /// Configuration for the UniFi client.
 ///
@@ -64,6 +69,16 @@ impl UnifiConfig {
             verify_ssl: false,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
         }
+    }
+
+    /// Create a configuration for [`UnifiClient::connect_with_api_key`].
+    ///
+    /// The username and password stay empty. Unlike [`Self::new`], TLS
+    /// certificates are verified: an API key is long-lived, so it should not
+    /// be sent to a controller whose identity is unknown.
+    #[must_use]
+    pub fn for_api_key(host: impl Into<String>) -> Self {
+        Self::new(host, "", "").with_verify_ssl(true)
     }
 
     /// Set the site name.
@@ -111,15 +126,44 @@ pub enum ControllerType {
     Classic,
 }
 
+/// The part of a controller's HTTP API that a path is relative to.
+///
+/// Used with [`UnifiClient::request`] to reach endpoints that have no typed
+/// service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ApiScope {
+    /// Private site API: `/api/s/{site}/`.
+    Site,
+    /// Private v2 site API: `/v2/api/site/{site}/`.
+    SiteV2,
+    /// Root of the Network application, for paths such as `api/self/sites`.
+    Application,
+    /// Official Network API: `/integration/v1/`. Needs an API key.
+    Official,
+}
+
+/// How requests are authenticated.
+#[derive(Debug)]
+enum Auth {
+    /// Username and password from the configuration, with a session cookie.
+    Login,
+    /// Value of the `X-API-KEY` header, marked sensitive so that it is never
+    /// printed.
+    ApiKey(HeaderValue),
+}
+
 /// Client for interacting with UniFi controllers.
 #[derive(Debug)]
 pub struct UnifiClient {
-    /// HTTP client with cookie store.
+    /// HTTP client.
     client: Client,
     /// Configuration.
     config: UnifiConfig,
     /// Base URL parsed.
     base_url: Url,
+    /// Authentication method.
+    auth: Auth,
     /// Session state.
     session: Arc<RwLock<SessionState>>,
     /// Detected controller type.
@@ -131,43 +175,53 @@ impl UnifiClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the connection or authentication fails.
+    /// Returns an error if the connection or authentication fails, and
+    /// [`UnifiError::TwoFactorRequired`] if the account needs a two-factor
+    /// code.
     #[instrument(skip(config), fields(host = %config.host, site = %config.site))]
     pub async fn connect(config: UnifiConfig) -> Result<Self> {
-        let base_url = Self::parse_base_url(&config.host)?;
+        let unifi = Self::build(config, Auth::Login)?;
+        unifi.login().await?;
+        Ok(unifi)
+    }
 
-        let client = Client::builder()
-            .danger_accept_invalid_certs(!config.verify_ssl)
-            .timeout(Duration::from_secs(config.timeout_secs))
-            .build()
-            .map_err(UnifiError::HttpError)?;
+    /// Create a client and authenticate with a password and two-factor code.
+    ///
+    /// The code works once, so the client can't sign in again by itself after
+    /// the session expires. Use an API key or a local account without
+    /// two-factor sign-in for unattended work.
+    #[instrument(skip(config, code), fields(host = %config.host, site = %config.site))]
+    pub async fn connect_with_two_factor(config: UnifiConfig, code: &str) -> Result<Self> {
+        let unifi = Self::build(config, Auth::Login)?;
+        unifi.login_with_two_factor(code).await?;
+        Ok(unifi)
+    }
 
-        let unifi = Self {
-            client,
-            config,
-            base_url,
-            session: Arc::new(RwLock::new(SessionState::default())),
-            controller_type: RwLock::new(None),
-        };
-
+    /// Create a client that authenticates with an API key.
+    ///
+    /// API keys are created in the controller under Integrations. The key is
+    /// checked against the official API before this returns. The username and
+    /// password in `config` are not used; see [`UnifiConfig::for_api_key`].
+    #[instrument(skip(config, api_key), fields(host = %config.host, site = %config.site))]
+    pub async fn connect_with_api_key(config: UnifiConfig, api_key: &str) -> Result<Self> {
+        let unifi = Self::build(config, Auth::ApiKey(api_key_header(api_key)?))?;
         unifi.login().await?;
         Ok(unifi)
     }
 
     /// Create a client without connecting (for testing).
     pub fn new_disconnected(config: UnifiConfig) -> Result<Self> {
+        Self::build(config, Auth::Login)
+    }
+
+    fn build(config: UnifiConfig, auth: Auth) -> Result<Self> {
         let base_url = Self::parse_base_url(&config.host)?;
-
-        let client = Client::builder()
-            .danger_accept_invalid_certs(!config.verify_ssl)
-            .timeout(Duration::from_secs(config.timeout_secs))
-            .build()
-            .map_err(UnifiError::HttpError)?;
-
+        let client = http_client(config.verify_ssl, config.timeout_secs)?;
         Ok(Self {
             client,
             config,
             base_url,
+            auth,
             session: Arc::new(RwLock::new(SessionState::default())),
             controller_type: RwLock::new(None),
         })
@@ -212,171 +266,185 @@ impl UnifiClient {
     }
 
     /// Authenticate with the controller.
+    ///
+    /// With an API key there is no session, so this checks the key instead.
     #[instrument(skip(self))]
     pub async fn login(&self) -> Result<()> {
+        self.authenticate(None).await
+    }
+
+    /// Authenticate with the password and a two-factor code.
+    #[instrument(skip(self, code))]
+    pub async fn login_with_two_factor(&self, code: &str) -> Result<()> {
+        self.authenticate(Some(code)).await
+    }
+
+    async fn authenticate(&self, two_factor: Option<&str>) -> Result<()> {
         debug!("Attempting login to UniFi controller");
-
-        // Detect controller type and get login URL
         let controller_type = self.detect_controller_type().await?;
+        *self.controller_type.write().await = Some(controller_type);
 
-        let login_url = match controller_type {
-            ControllerType::UnifiOs => self.base_url.join("/api/auth/login")?,
-            ControllerType::Classic => self.base_url.join("/api/login")?,
-        };
+        if matches!(self.auth, Auth::ApiKey(_)) {
+            let url = self.scoped_url(ApiScope::Official, "info").await?;
+            let response = self.send(Method::GET, url, None).await?;
+            self.read_body(response).await?;
+            self.session.write().await.authenticated = true;
+            return Ok(());
+        }
 
-        let login_payload = serde_json::json!({
+        let login_url = self.base_url.join(match controller_type {
+            ControllerType::UnifiOs => "/api/auth/login",
+            ControllerType::Classic => "/api/login",
+        })?;
+        // Tokens of an earlier session must not be sent with the new login.
+        *self.session.write().await = SessionState::default();
+
+        let mut payload = serde_json::json!({
             "username": self.config.username,
             "password": self.config.password,
         });
+        let mut response = self.post_login(&login_url, &payload).await?;
 
-        let response = self
-            .client
-            .post(login_url)
-            .header(CONTENT_TYPE, "application/json")
-            .json(&login_payload)
-            .send()
-            .await
-            .map_err(|e| UnifiError::ConnectionError(e.to_string()))?;
+        if two_factor_required(response.status, &response.body) {
+            let Some(code) = two_factor else {
+                return Err(UnifiError::TwoFactorRequired);
+            };
+            // The challenge carries a cookie that ties the code to this login.
+            if let Some(cookie) = response.body.get("token").and_then(Value::as_str) {
+                self.session.write().await.store_cookie(cookie);
+            }
+            payload["ubic_2fa_token"] = Value::from(code);
+            response = self.post_login(&login_url, &payload).await?;
+            if two_factor_required(response.status, &response.body) {
+                return Err(UnifiError::AuthenticationFailed(
+                    "the two-factor code was not accepted".to_string(),
+                ));
+            }
+        }
 
-        let status = response.status();
-
-        // Extract CSRF token from response headers or cookies
-        self.extract_csrf_token(&response).await;
-
+        let status = response.status;
         if status == StatusCode::OK || status == StatusCode::NO_CONTENT {
-            let mut session = self.session.write().await;
-            session.authenticated = true;
-            *self.controller_type.write().await = Some(controller_type);
+            self.session.write().await.authenticated = true;
             debug!("Login successful, controller type: {:?}", controller_type);
             Ok(())
         } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             Err(UnifiError::AuthenticationFailed("Invalid username or password".to_string()))
+        } else if status == StatusCode::TOO_MANY_REQUESTS {
+            Err(UnifiError::RateLimited { retry_after_secs: response.retry_after_secs })
         } else {
-            let body = response.text().await.unwrap_or_default();
-            Err(UnifiError::AuthenticationFailed(format!(
-                "Login failed with status {status}: {body}"
-            )))
+            Err(UnifiError::AuthenticationFailed(format!("Login failed with status {status}")))
         }
     }
 
+    async fn post_login(&self, url: &Url, payload: &Value) -> Result<LoginReply> {
+        let response = self
+            .client
+            .post(url.clone())
+            .headers(self.build_headers().await)
+            .json(payload)
+            .send()
+            .await
+            .map_err(connection_error)?;
+        self.extract_session_data(&response).await;
+        let status = response.status();
+        let retry_after_secs = retry_after(response.headers());
+        let text = response.text().await.unwrap_or_default();
+        let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Ok(LoginReply { status, retry_after_secs, body })
+    }
+
     /// Logout from the controller.
+    ///
+    /// Does nothing for a client that uses an API key.
     #[instrument(skip(self))]
     pub async fn logout(&self) -> Result<()> {
-        let controller_type = self.controller_type().await;
-        let logout_url = match controller_type {
-            Some(ControllerType::UnifiOs) => self.base_url.join("/api/auth/logout")?,
-            _ => self.base_url.join("/api/logout")?,
-        };
+        if matches!(self.auth, Auth::ApiKey(_)) {
+            return Ok(());
+        }
+        let logout_url = self.base_url.join(match self.controller_type().await {
+            Some(ControllerType::UnifiOs) => "/api/auth/logout",
+            _ => "/api/logout",
+        })?;
+        let _ = self.send(Method::POST, logout_url, None).await;
 
-        let _ = self.client.post(logout_url).send().await;
-
-        let mut session = self.session.write().await;
-        session.authenticated = false;
-        session.csrf_token = None;
-        session.cookies.clear();
-
+        *self.session.write().await = SessionState::default();
         debug!("Logged out from UniFi controller");
         Ok(())
     }
 
     /// Detect the controller type (UniFi OS vs Classic).
     async fn detect_controller_type(&self) -> Result<ControllerType> {
-        // Try UniFi OS endpoint first (UDM Pro, etc.)
-        let unifi_os_url = self.base_url.join("/api/auth/login")?;
-        let response = self
-            .client
-            .get(unifi_os_url)
-            .send()
-            .await
-            .map_err(|e| UnifiError::ConnectionError(e.to_string()))?;
-
-        // UniFi OS returns 405 Method Not Allowed for GET on login
-        // Classic controller returns 404
-        if response.status() == StatusCode::METHOD_NOT_ALLOWED {
+        let login = self.probe("/api/auth/login").await?;
+        // UniFi OS only accepts POST on this path, and the classic controller
+        // does not have it.
+        if login.status() == StatusCode::METHOD_NOT_ALLOWED {
+            return Ok(ControllerType::UnifiOs);
+        }
+        if login.status() == StatusCode::NOT_FOUND {
+            return Ok(ControllerType::Classic);
+        }
+        // Some releases answer the first probe with another status, such as
+        // 401. UniFi OS serves its own page at the root; the classic
+        // controller redirects to /manage.
+        let root = self.probe("/").await?;
+        if root.status() == StatusCode::OK && root.url().path() == "/" {
             Ok(ControllerType::UnifiOs)
         } else {
             Ok(ControllerType::Classic)
         }
     }
 
-    /// Extract CSRF token and cookies from response headers.
-    async fn extract_session_data(&self, response: &Response) {
-        let mut session = self.session.write().await;
-
-        // Try X-CSRF-Token header first
-        if let Some(token) = response.headers().get("x-csrf-token")
-            && let Ok(token_str) = token.to_str()
-        {
-            session.csrf_token = Some(token_str.to_string());
-            debug!("Extracted CSRF token from header");
-        }
-
-        // Extract cookies from Set-Cookie headers
-        for cookie in response.headers().get_all(SET_COOKIE) {
-            if let Ok(cookie_str) = cookie.to_str() {
-                // Parse cookie name=value from "name=value; path=/; ..."
-                if let Some(name_value) = cookie_str.split(';').next()
-                    && let Some((name, value)) = name_value.split_once('=')
-                {
-                    let name = name.trim().to_string();
-                    let value = value.trim().to_string();
-
-                    // Also extract CSRF token if present in cookie
-                    if name == "csrf_token" || name == "TOKEN" {
-                        session.csrf_token = Some(value.clone());
-                        debug!("Extracted CSRF token from cookie: {}", name);
-                    }
-
-                    session.cookies.insert(name, value);
-                }
-            }
-        }
+    async fn probe(&self, path: &str) -> Result<Response> {
+        self.client.get(self.base_url.join(path)?).send().await.map_err(connection_error)
     }
 
-    /// Legacy method name for compatibility.
-    async fn extract_csrf_token(&self, response: &Response) {
-        self.extract_session_data(response).await;
+    /// Store the CSRF token and cookies that a response sets.
+    async fn extract_session_data(&self, response: &Response) {
+        if matches!(self.auth, Auth::ApiKey(_)) {
+            return;
+        }
+        let header = |name| {
+            response.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_string)
+        };
+        let mut session = self.session.write().await;
+        for cookie in response.headers().get_all(SET_COOKIE) {
+            if let Ok(cookie) = cookie.to_str() {
+                session.store_cookie(cookie);
+            }
+        }
+        // A token in a header is newer than the one inside a cookie.
+        if let Some(token) = header("x-updated-csrf-token").or_else(|| header("x-csrf-token")) {
+            session.csrf_token = Some(token);
+        }
     }
 
     /// Build the API URL for a given path.
     pub fn api_url(&self, path: &str) -> Result<Url> {
-        let controller_type = futures::executor::block_on(async {
-            self.controller_type().await.unwrap_or(ControllerType::UnifiOs)
-        });
-
-        let full_path = match controller_type {
-            ControllerType::UnifiOs => {
-                format!(
-                    "/proxy/network/api/s/{}/{}",
-                    self.config.site,
-                    path.trim_start_matches('/')
-                )
-            }
-            ControllerType::Classic => {
-                format!("/api/s/{}/{}", self.config.site, path.trim_start_matches('/'))
-            }
-        };
-
-        self.base_url.join(&full_path).map_err(UnifiError::InvalidUrl)
+        futures::executor::block_on(self.api_url_async(path))
     }
 
     /// Build the API URL for a given path (async version).
     pub async fn api_url_async(&self, path: &str) -> Result<Url> {
-        let controller_type = self.controller_type().await.unwrap_or(ControllerType::UnifiOs);
+        self.scoped_url(ApiScope::Site, path).await
+    }
 
-        let full_path = match controller_type {
-            ControllerType::UnifiOs => {
-                format!(
-                    "/proxy/network/api/s/{}/{}",
-                    self.config.site,
-                    path.trim_start_matches('/')
-                )
-            }
-            ControllerType::Classic => {
-                format!("/api/s/{}/{}", self.config.site, path.trim_start_matches('/'))
-            }
+    async fn scoped_url(&self, scope: ApiScope, path: &str) -> Result<Url> {
+        let prefix = match self.controller_type().await.unwrap_or(ControllerType::UnifiOs) {
+            ControllerType::UnifiOs => "/proxy/network",
+            ControllerType::Classic => "",
         };
-
+        let path = path.trim_start_matches('/');
+        let resource = path.split(['?', '#']).next().unwrap_or_default();
+        if resource.split('/').any(|part| matches!(part, "." | "..")) {
+            return Err(UnifiError::InvalidInput(format!("path leaves its API scope: {path}")));
+        }
+        let site = &self.config.site;
+        let full_path = match scope {
+            ApiScope::Site => format!("{prefix}/api/s/{}/{path}", path_segment(site)?),
+            ApiScope::SiteV2 => format!("{prefix}/v2/api/site/{}/{path}", path_segment(site)?),
+            ApiScope::Application => format!("{prefix}/{path}"),
+            ApiScope::Official => format!("{prefix}/integration/v1/{path}"),
+        };
         self.base_url.join(&full_path).map_err(UnifiError::InvalidUrl)
     }
 
@@ -384,6 +452,10 @@ impl UnifiClient {
     async fn build_headers(&self) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Auth::ApiKey(key) = &self.auth {
+            headers.insert("x-api-key", key.clone());
+            return headers;
+        }
 
         let session = self.session.read().await;
 
@@ -411,25 +483,76 @@ impl UnifiClient {
         headers
     }
 
+    /// Send a request and record any session data in the reply.
+    async fn send(&self, method: Method, url: Url, body: Option<Vec<u8>>) -> Result<Response> {
+        debug!("{method} {url}");
+        let mut request = self.client.request(method, url).headers(self.build_headers().await);
+        if let Some(body) = body {
+            request = request.body(body);
+        }
+        let response = request.send().await.map_err(connection_error)?;
+        self.extract_session_data(&response).await;
+        Ok(response)
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<Vec<u8>>,
+    ) -> Result<T> {
+        let response = self.send(method, url, body).await?;
+        parse_body(&self.read_body(response).await?)
+    }
+
+    /// Call an endpoint that has no typed service.
+    ///
+    /// `path` is relative to `scope` and `query` is appended to it. The reply
+    /// envelope of the private API is removed. An empty reply reads as JSON
+    /// `null`, so use `serde_json::Value` or `Option<T>` for endpoints that
+    /// return no content.
+    ///
+    /// ```rust,no_run
+    /// # async fn example(client: &threatflux_unifi_sdk::UnifiClient)
+    /// # -> threatflux_unifi_sdk::Result<()> {
+    /// use threatflux_unifi_sdk::{ApiScope, Method};
+    ///
+    /// let rules: serde_json::Value =
+    ///     client.request(Method::GET, ApiScope::SiteV2, "nat", &[], None).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[instrument(skip(self, query, body), fields(path = %path))]
+    pub async fn request<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        scope: ApiScope,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<T> {
+        self.ensure_authenticated().await?;
+        let url = with_query(self.scoped_url(scope, path).await?, query);
+        let body = body.map(serde_json::to_vec).transpose()?;
+        self.call(method, url, body).await
+    }
+
+    /// Download a file, such as a backup archive.
+    #[instrument(skip(self), fields(path = %path))]
+    pub async fn get_bytes(&self, scope: ApiScope, path: &str) -> Result<Vec<u8>> {
+        self.ensure_authenticated().await?;
+        let url = self.scoped_url(scope, path).await?;
+        let response = self.send(Method::GET, url, None).await?;
+        let response = self.check_status(response).await?;
+        let bytes =
+            response.bytes().await.map_err(|e| UnifiError::InvalidResponse(e.to_string()))?;
+        Ok(bytes.to_vec())
+    }
+
     /// Perform a GET request to the API.
     #[instrument(skip(self), fields(path = %path))]
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        self.ensure_authenticated().await?;
-
-        let url = self.api_url_async(path).await?;
-        let headers = self.build_headers().await;
-
-        debug!("GET {}", url);
-
-        let response = self
-            .client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| UnifiError::ConnectionError(e.to_string()))?;
-
-        self.handle_response(response).await
+        self.get_with_query(path, &[]).await
     }
 
     /// Perform a GET request to the API with query parameters.
@@ -439,108 +562,33 @@ impl UnifiClient {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T> {
-        self.ensure_authenticated().await?;
-
-        let mut url = self.api_url_async(path).await?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            for (key, value) in query {
-                pairs.append_pair(key, value);
-            }
-        }
-        let headers = self.build_headers().await;
-
-        debug!("GET {}?{}", url.path(), url.query().unwrap_or_default());
-
-        let response = self
-            .client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| UnifiError::ConnectionError(e.to_string()))?;
-
-        self.handle_response(response).await
+        self.request(Method::GET, ApiScope::Site, path, query, None).await
     }
 
     /// Perform a POST request to the API.
     #[instrument(skip(self, body), fields(path = %path))]
     pub async fn post<T: DeserializeOwned, B: Serialize>(&self, path: &str, body: &B) -> Result<T> {
         self.ensure_authenticated().await?;
-
         let url = self.api_url_async(path).await?;
-        let headers = self.build_headers().await;
-
-        debug!("POST {}", url);
-
-        let response = self
-            .client
-            .post(url)
-            .headers(headers)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| UnifiError::ConnectionError(e.to_string()))?;
-
-        // Update CSRF token from response
-        self.extract_csrf_token(&response).await;
-
-        self.handle_response(response).await
+        self.call(Method::POST, url, Some(serde_json::to_vec(body)?)).await
     }
 
     /// Perform a PUT request to the API.
     #[instrument(skip(self, body), fields(path = %path))]
     pub async fn put<T: DeserializeOwned, B: Serialize>(&self, path: &str, body: &B) -> Result<T> {
         self.ensure_authenticated().await?;
-
         let url = self.api_url_async(path).await?;
-        let headers = self.build_headers().await;
-
-        debug!("PUT {}", url);
-
-        let response = self
-            .client
-            .put(url)
-            .headers(headers)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| UnifiError::ConnectionError(e.to_string()))?;
-
-        self.extract_csrf_token(&response).await;
-
-        self.handle_response(response).await
+        self.call(Method::PUT, url, Some(serde_json::to_vec(body)?)).await
     }
 
     /// Perform a DELETE request to the API.
     #[instrument(skip(self), fields(path = %path))]
     pub async fn delete(&self, path: &str) -> Result<()> {
         self.ensure_authenticated().await?;
-
         let url = self.api_url_async(path).await?;
-        let headers = self.build_headers().await;
-
-        debug!("DELETE {}", url);
-
-        let response = self
-            .client
-            .delete(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| UnifiError::ConnectionError(e.to_string()))?;
-
-        self.extract_csrf_token(&response).await;
-
-        let status = response.status();
-        if status.is_success() {
-            Ok(())
-        } else if status == StatusCode::NOT_FOUND {
-            Err(UnifiError::NotFound("Resource not found".to_string()))
-        } else {
-            let body = response.text().await.unwrap_or_default();
-            Err(UnifiError::api_error(status.as_str(), body))
-        }
+        let response = self.send(Method::DELETE, url, None).await?;
+        self.check_status(response).await?;
+        Ok(())
     }
 
     /// Perform a command request (POST to /cmd/{manager}).
@@ -563,107 +611,201 @@ impl UnifiClient {
         Ok(())
     }
 
-    /// Handle API response and extract data.
-    async fn handle_response<T: DeserializeOwned>(&self, response: Response) -> Result<T> {
+    /// Turn an unsuccessful status into an error.
+    async fn check_status(&self, response: Response) -> Result<Response> {
         let status = response.status();
-
-        // Check for auth errors
+        if status.is_success() {
+            return Ok(response);
+        }
         if status == StatusCode::UNAUTHORIZED {
-            let mut session = self.session.write().await;
-            session.authenticated = false;
-            return Err(UnifiError::SessionExpired);
+            return Err(self.unauthorized().await);
         }
+        status_error(response).await
+    }
 
-        if status == StatusCode::FORBIDDEN {
-            return Err(UnifiError::AuthenticationFailed("Access forbidden".to_string()));
+    async fn unauthorized(&self) -> UnifiError {
+        match self.auth {
+            Auth::ApiKey(_) => {
+                UnifiError::AuthenticationFailed("the API key was not accepted".to_string())
+            }
+            Auth::Login => {
+                self.session.write().await.authenticated = false;
+                UnifiError::SessionExpired
+            }
         }
+    }
 
-        if status == StatusCode::NOT_FOUND {
-            return Err(UnifiError::NotFound("Resource not found".to_string()));
-        }
-
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse().ok());
-            return Err(UnifiError::RateLimited { retry_after_secs: retry_after });
-        }
-
-        // Parse response body
-        let body = response.text().await.map_err(|e| UnifiError::InvalidResponse(e.to_string()))?;
-
-        if !status.is_success() {
-            return Err(UnifiError::api_error(status.as_str(), body));
-        }
-
-        // Try to parse as API response wrapper first
-        if let Ok(api_response) = serde_json::from_str::<ApiResponse<T>>(&body) {
-            return api_response.into_result();
-        }
-
-        // Fall back to direct deserialization
-        serde_json::from_str(&body).map_err(|e| {
-            UnifiError::InvalidResponse(format!("Failed to parse response: {e}, body: {body}"))
-        })
+    async fn read_body(&self, response: Response) -> Result<String> {
+        let response = self.check_status(response).await?;
+        response.text().await.map_err(|e| UnifiError::InvalidResponse(e.to_string()))
     }
 
     /// Get raw response for custom handling.
     pub async fn get_raw(&self, path: &str) -> Result<String> {
-        self.ensure_authenticated().await?;
-
-        let url = self.api_url_async(path).await?;
-        let headers = self.build_headers().await;
-
-        let response = self
-            .client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| UnifiError::ConnectionError(e.to_string()))?;
-
-        let status = response.status();
-        if status == StatusCode::UNAUTHORIZED {
-            let mut session = self.session.write().await;
-            session.authenticated = false;
-            return Err(UnifiError::SessionExpired);
-        }
-
-        response.text().await.map_err(|e| UnifiError::InvalidResponse(e.to_string()))
+        self.get_raw_with_query(path, &[]).await
     }
 
     /// Get raw response for custom handling with query parameters.
     pub async fn get_raw_with_query(&self, path: &str, query: &[(&str, String)]) -> Result<String> {
         self.ensure_authenticated().await?;
-
-        let mut url = self.api_url_async(path).await?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            for (key, value) in query {
-                pairs.append_pair(key, value);
-            }
+        let url = with_query(self.api_url_async(path).await?, query);
+        let response = self.send(Method::GET, url, None).await?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            return Err(self.unauthorized().await);
         }
-        let headers = self.build_headers().await;
-
-        let response = self
-            .client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| UnifiError::ConnectionError(e.to_string()))?;
-
-        let status = response.status();
-        if status == StatusCode::UNAUTHORIZED {
-            let mut session = self.session.write().await;
-            session.authenticated = false;
-            return Err(UnifiError::SessionExpired);
-        }
-
         response.text().await.map_err(|e| UnifiError::InvalidResponse(e.to_string()))
     }
+}
+
+/// Reply to a login request.
+struct LoginReply {
+    status: StatusCode,
+    retry_after_secs: Option<u64>,
+    body: Value,
+}
+
+impl SessionState {
+    /// Store the `name=value` part of a `Set-Cookie` value.
+    fn store_cookie(&mut self, cookie: &str) {
+        let Some((name, value)) =
+            cookie.split(';').next().and_then(|pair| pair.trim().split_once('='))
+        else {
+            return;
+        };
+        let csrf_token = match name {
+            // Classic controllers use the cookie value itself.
+            "csrf_token" => Some(value.to_string()),
+            // UniFi OS puts it in a claim of its session token.
+            "TOKEN" => csrf_claim(value),
+            _ => None,
+        };
+        if csrf_token.is_some() {
+            self.csrf_token = csrf_token;
+        }
+        self.cookies.insert(name.to_string(), value.to_string());
+    }
+}
+
+/// Read the `csrfToken` claim of a UniFi OS session token (a JWT).
+fn csrf_claim(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    let claims = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    let claims: Value = serde_json::from_slice(&claims).ok()?;
+    claims.get("csrfToken")?.as_str().map(str::to_string)
+}
+
+/// Whether a login reply asks for a two-factor code.
+fn two_factor_required(status: StatusCode, body: &Value) -> bool {
+    status.as_u16() == STATUS_TWO_FACTOR
+        || body.pointer("/meta/msg").and_then(Value::as_str) == Some("api.err.Ubic2faTokenRequired")
+}
+
+/// Build the HTTP client.
+///
+/// Redirects to another origin are not followed, because reqwest would send
+/// the API key header along.
+pub(crate) fn http_client(verify_ssl: bool, timeout_secs: u64) -> Result<Client> {
+    let same_origin = reqwest::redirect::Policy::custom(|attempt| {
+        let first = attempt.previous().first().map(Url::origin);
+        if first == Some(attempt.url().origin()) && attempt.previous().len() < 10 {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    Client::builder()
+        .danger_accept_invalid_certs(!verify_ssl)
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(same_origin)
+        .build()
+        .map_err(UnifiError::HttpError)
+}
+
+/// Build the value of an API key header.
+pub(crate) fn api_key_header(api_key: &str) -> Result<HeaderValue> {
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
+        return Err(UnifiError::InvalidInput("the API key is empty".to_string()));
+    }
+    let mut value = HeaderValue::from_str(api_key).map_err(|_| {
+        UnifiError::InvalidInput("the API key has characters a header can't carry".to_string())
+    })?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+/// Encode a value as one path segment.
+///
+/// Rejects values that would name a different resource, such as an empty ID.
+pub(crate) fn path_segment(value: &str) -> Result<String> {
+    let mut url = Url::parse("http://localhost/")?;
+    if let Ok(mut segments) = url.path_segments_mut() {
+        segments.push(value);
+    }
+    let encoded = url.path().trim_start_matches('/');
+    if encoded.is_empty() {
+        return Err(UnifiError::InvalidInput(format!("invalid ID or name in a path: {value:?}")));
+    }
+    Ok(encoded.to_string())
+}
+
+pub(crate) fn connection_error(error: reqwest::Error) -> UnifiError {
+    // The URL can hold identifiers and adds nothing the caller doesn't know.
+    UnifiError::ConnectionError(error.without_url().to_string())
+}
+
+pub(crate) fn retry_after(headers: &HeaderMap) -> Option<u64> {
+    headers.get("retry-after")?.to_str().ok()?.trim().parse().ok()
+}
+
+pub(crate) fn with_query(mut url: Url, query: &[(&str, String)]) -> Url {
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query);
+    }
+    url
+}
+
+/// Convert a failed response, 401 aside, into an error.
+pub(crate) async fn status_error<T>(response: Response) -> Result<T> {
+    let status = response.status();
+    Err(match status {
+        StatusCode::FORBIDDEN => UnifiError::AuthenticationFailed("Access forbidden".to_string()),
+        StatusCode::NOT_FOUND => UnifiError::NotFound("Resource not found".to_string()),
+        StatusCode::TOO_MANY_REQUESTS => {
+            UnifiError::RateLimited { retry_after_secs: retry_after(response.headers()) }
+        }
+        _ => {
+            let body = response.text().await.unwrap_or_default();
+            // The v2 and official APIs describe the error with their own code.
+            let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            match (parsed["code"].as_str(), parsed["message"].as_str()) {
+                (Some(code), message) => UnifiError::api_error(code, message.unwrap_or(&body)),
+                _ => UnifiError::api_error(status.as_str(), body),
+            }
+        }
+    })
+}
+
+/// Parse a successful reply, removing the private API's envelope.
+///
+/// Errors leave the body out, because it can hold passphrases and keys.
+pub(crate) fn parse_body<T: DeserializeOwned>(body: &str) -> Result<T> {
+    let invalid = |e| UnifiError::InvalidResponse(format!("Failed to parse response: {e}"));
+    let mut value: Value = if body.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(body).map_err(invalid)?
+    };
+    if let Some(rc) = value.pointer("/meta/rc").and_then(Value::as_str) {
+        if rc != "ok" {
+            let message = value.pointer("/meta/msg").and_then(Value::as_str);
+            return Err(UnifiError::api_error(rc, message.unwrap_or("unknown error")));
+        }
+        value = value.get_mut("data").map(Value::take).ok_or_else(|| {
+            UnifiError::InvalidResponse("response marked ok but no data present".to_string())
+        })?;
+    }
+    serde_json::from_value(value).map_err(invalid)
 }
 
 #[cfg(test)]
@@ -706,5 +848,52 @@ mod tests {
         assert_eq!(config.site, "default");
         assert!(!config.verify_ssl);
         assert_eq!(config.timeout_secs, 30);
+        assert!(UnifiConfig::for_api_key("host").verify_ssl);
+    }
+
+    #[test]
+    fn csrf_token_comes_from_the_session_token_claim() {
+        let claims = URL_SAFE_NO_PAD.encode(r#"{"userId":"u1","csrfToken":"csrf-1"}"#);
+        let mut session = SessionState::default();
+        session.store_cookie(&format!("TOKEN=header.{claims}.signature; Path=/; HttpOnly"));
+        assert_eq!(session.csrf_token.as_deref(), Some("csrf-1"));
+
+        session.store_cookie("TOKEN=not-a-jwt");
+        assert_eq!(session.csrf_token.as_deref(), Some("csrf-1"));
+        session.store_cookie("csrf_token=classic-1");
+        assert_eq!(session.csrf_token.as_deref(), Some("classic-1"));
+    }
+
+    #[test]
+    fn path_segment_encodes_and_rejects() {
+        assert_eq!(path_segment("a/b?c").unwrap(), "a%2Fb%3Fc");
+        for value in ["", ".", ".."] {
+            assert!(path_segment(value).is_err(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn api_key_is_not_printed() {
+        let auth = Auth::ApiKey(api_key_header("secret-key").unwrap());
+        assert!(!format!("{auth:?}").contains("secret-key"));
+        assert!(api_key_header("  ").is_err());
+    }
+
+    #[test]
+    fn parse_errors_leave_the_body_out() {
+        let err = parse_body::<Vec<String>>(r#"{"meta":{"rc":"ok"},"data":{"x_passphrase":"pw"}}"#)
+            .unwrap_err();
+        assert!(!err.to_string().contains("pw"));
+    }
+
+    #[tokio::test]
+    async fn scoped_paths_stay_in_their_scope() {
+        let config = UnifiConfig::new("https://host", "u", "p");
+        let client = UnifiClient::new_disconnected(config).unwrap();
+        let url = client.scoped_url(ApiScope::SiteV2, "trafficrules").await.unwrap();
+        assert_eq!(url.path(), "/proxy/network/v2/api/site/default/trafficrules");
+        let url = client.scoped_url(ApiScope::Official, "sites").await.unwrap();
+        assert_eq!(url.path(), "/proxy/network/integration/v1/sites");
+        assert!(client.scoped_url(ApiScope::Site, "../../x").await.is_err());
     }
 }
