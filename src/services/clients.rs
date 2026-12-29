@@ -1,8 +1,9 @@
 //! Client management service.
 
+use serde::de::DeserializeOwned;
 use tracing::instrument;
 
-use crate::client::UnifiClient;
+use crate::client::{UnifiClient, path_segment};
 use crate::error::{Result, UnifiError};
 use crate::models::client::{Client, ClientGroup, ClientStats};
 use crate::types::Timeframe;
@@ -34,11 +35,35 @@ impl<'a> ClientService<'a> {
     /// Get a client by MAC address.
     #[instrument(skip(self))]
     pub async fn get(&self, mac: &str) -> Result<Client> {
-        let clients: Vec<Client> = self.client.get(&format!("rest/user/{mac}")).await?;
-        clients
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::NotFound(format!("Client {mac} not found")))
+        self.find(mac).await?.ok_or_else(|| UnifiError::NotFound(format!("Client {mac} not found")))
+    }
+
+    /// Look up a known client by MAC address.
+    pub(crate) async fn find<T: DeserializeOwned>(&self, mac: &str) -> Result<Option<T>> {
+        // Controllers store MAC addresses in lower case.
+        let path = format!("stat/user/{}", path_segment(&mac.to_lowercase())?);
+        match self.client.get::<Vec<T>>(&path).await {
+            Ok(clients) => Ok(clients.into_iter().next()),
+            Err(UnifiError::NotFound(_)) => Ok(None),
+            Err(UnifiError::ApiError { message, .. })
+                if message.contains("api.err.UnknownUser") =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Change some fields of a known client.
+    ///
+    /// Records are updated by ID; the controller has no path for a MAC address.
+    pub(crate) async fn update_fields(&self, mac: &str, fields: &serde_json::Value) -> Result<()> {
+        let id = self.get(mac).await?.id.ok_or_else(|| {
+            UnifiError::InvalidResponse(format!("client {mac} was returned without an ID"))
+        })?;
+        let path = format!("rest/user/{}", path_segment(&id)?);
+        let _: serde_json::Value = self.client.put(&path, fields).await?;
+        Ok(())
     }
 
     /// Get a client by name.
@@ -108,58 +133,48 @@ impl<'a> ClientService<'a> {
     #[instrument(skip(self))]
     pub async fn set_fixed_ip(&self, mac: &str, ip: &str, network_id: &str) -> Result<()> {
         let payload = serde_json::json!({
-            "mac": mac,
             "use_fixedip": true,
             "fixed_ip": ip,
             "network_id": network_id
         });
-        let _: serde_json::Value = self.client.put(&format!("rest/user/{mac}"), &payload).await?;
-        Ok(())
+        self.update_fields(mac, &payload).await
     }
 
     /// Remove fixed IP from a client.
     #[instrument(skip(self))]
     pub async fn remove_fixed_ip(&self, mac: &str) -> Result<()> {
         let payload = serde_json::json!({
-            "mac": mac,
             "use_fixedip": false
         });
-        let _: serde_json::Value = self.client.put(&format!("rest/user/{mac}"), &payload).await?;
-        Ok(())
+        self.update_fields(mac, &payload).await
     }
 
     /// Set client name/alias.
     #[instrument(skip(self))]
     pub async fn set_name(&self, mac: &str, name: &str) -> Result<()> {
         let payload = serde_json::json!({
-            "mac": mac,
             "name": name
         });
-        let _: serde_json::Value = self.client.put(&format!("rest/user/{mac}"), &payload).await?;
-        Ok(())
+        self.update_fields(mac, &payload).await
     }
 
     /// Set client note.
     #[instrument(skip(self))]
     pub async fn set_note(&self, mac: &str, note: &str) -> Result<()> {
         let payload = serde_json::json!({
-            "mac": mac,
             "note": note,
             "noted": true
         });
-        let _: serde_json::Value = self.client.put(&format!("rest/user/{mac}"), &payload).await?;
-        Ok(())
+        self.update_fields(mac, &payload).await
     }
 
     /// Assign a client to a group.
     #[instrument(skip(self))]
     pub async fn assign_group(&self, mac: &str, group_id: &str) -> Result<()> {
         let payload = serde_json::json!({
-            "mac": mac,
             "usergroup_id": group_id
         });
-        let _: serde_json::Value = self.client.put(&format!("rest/user/{mac}"), &payload).await?;
-        Ok(())
+        self.update_fields(mac, &payload).await
     }
 
     /// List blocked clients.

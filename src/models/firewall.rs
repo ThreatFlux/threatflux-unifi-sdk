@@ -1,7 +1,10 @@
 //! Firewall rule and group models.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::models::de::lenient_int_or_default;
 use crate::types::{FirewallAction, FirewallGroupType, FirewallRuleset, IpsecMatch, Protocol};
 
 /// Firewall rule configuration.
@@ -19,7 +22,7 @@ pub struct FirewallRule {
     pub enabled: bool,
 
     /// Rule index for ordering (lower = higher priority).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_int_or_default")]
     pub rule_index: i32,
 
     /// Ruleset this rule belongs to.
@@ -108,6 +111,11 @@ pub struct FirewallRule {
     /// ICMP type name (for ICMP protocol).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icmp_typename: Option<String>,
+
+    /// Controller fields that have no field here. They are written back
+    /// unchanged.
+    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 const fn default_true() -> bool {
@@ -145,6 +153,7 @@ impl FirewallRule {
             ipsec: None,
             site_id: None,
             icmp_typename: None,
+            extra: HashMap::new(),
         }
     }
 

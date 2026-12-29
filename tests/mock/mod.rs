@@ -4,6 +4,7 @@ use threatflux_unifi_sdk::{UnifiClient, UnifiConfig};
 
 mod client;
 mod devices;
+mod sync;
 
 /// Path prefix of the private site API behind UniFi OS.
 const SITE: &str = "/proxy/network/api/s/default";

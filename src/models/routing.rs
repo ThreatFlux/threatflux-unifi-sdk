@@ -19,6 +19,8 @@
 //! assert_eq!(blackhole.route_type, "blackhole");
 //! ```
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 /// Static route configuration.
@@ -41,7 +43,9 @@ pub struct StaticRoute {
     pub network: String,
 
     /// Gateway/next-hop IP address.
-    #[serde(rename = "static-route_nexthop")]
+    ///
+    /// Empty for routes that go to an interface or nowhere.
+    #[serde(rename = "static-route_nexthop", default, skip_serializing_if = "String::is_empty")]
     pub gateway: String,
 
     /// Route type (nexthop-route, interface-route, blackhole).
@@ -59,6 +63,11 @@ pub struct StaticRoute {
     /// Site ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub site_id: Option<String>,
+
+    /// Controller fields that have no field here. They are written back
+    /// unchanged.
+    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 const fn default_true() -> bool {
@@ -87,6 +96,7 @@ impl StaticRoute {
             interface: None,
             distance: 1,
             site_id: None,
+            extra: HashMap::new(),
         }
     }
 
@@ -103,6 +113,7 @@ impl StaticRoute {
             interface: None,
             distance: 1,
             site_id: None,
+            extra: HashMap::new(),
         }
     }
 
@@ -119,6 +130,7 @@ impl StaticRoute {
             interface: Some(interface.into()),
             distance: 1,
             site_id: None,
+            extra: HashMap::new(),
         }
     }
 

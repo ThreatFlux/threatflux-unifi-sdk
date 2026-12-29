@@ -1,5 +1,7 @@
 //! UniFi device (AP, switch, gateway) models.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::types::DeviceType;
@@ -166,6 +168,11 @@ pub struct PortOverride {
     /// Aggregation group.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregate_num_ports: Option<u32>,
+
+    /// Controller fields that have no field here. They are written back
+    /// unchanged.
+    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 impl Device {

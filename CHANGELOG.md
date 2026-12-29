@@ -8,6 +8,8 @@ This file records changes that need more context than a commit subject.
 
 ### Added
 
+- `sync::apply_into` records changes in a report that the caller keeps when a
+  later change fails, so that they can be rolled back.
 - `UnifiClient::connect_with_api_key` signs in with an `X-API-KEY` header
   instead of a session. Username and password sign-in is unchanged.
 - `UnifiClient::connect_with_two_factor` signs in to accounts that need a
@@ -17,6 +19,16 @@ This file records changes that need more context than a commit subject.
 
 ### Changed
 
+- **Breaking:** `Protocol`, `FirewallAction`, `FirewallRuleset`,
+  `FirewallGroupType`, `NetworkPurpose`, `PoeMode`, `DayOfWeek`, `IpsecMatch`,
+  `DnsRecordType` and `SiteVpnType` are `#[non_exhaustive]` and have an `Other`
+  variant for values the SDK does not know. Add a `_` arm where you match on
+  them. Config files still reject unknown values, except for protocols.
+- **Breaking:** `FirewallRule`, `PortForward`, `StaticRoute` and `PortOverride`
+  have an `extra` field that keeps the controller's other fields. Use the
+  constructors, or add `extra: HashMap::new()` to struct literals.
+- Exported configs refer to networks and firewall groups by name, and leave out
+  VPN records, which hold private keys, from the networks section.
 - **Breaking:** `UnifiError` is `#[non_exhaustive]`. Add a `_` arm where you
   match on it.
 
@@ -36,6 +48,25 @@ This file records changes that need more context than a commit subject.
 
 ### Fixed
 
+- One value that the SDK does not know no longer makes a whole list
+  unreadable. This broke `NetworkService::list` on any site with a VPN client
+  network, and the firewall list on sites with IPv6 rules. `vlan` and other
+  numbers sent as `""` or as a string are read too.
+- PoE passive 24 V is written as `pasv24`, and AAAA and CNAME records use
+  their real type names. Config files with the earlier spellings still load.
+- `DhcpService` lists only clients with a fixed IP instead of failing on the
+  first client without one, and reservations, names, notes and groups are
+  written to the client's ID instead of its MAC address.
+- `diff` and `sync` compare only the settings that the config file sets, and
+  an update keeps every other setting on the controller. A default that the
+  file does not mention, such as DHCP, is no longer turned on.
+- `sync` reads and checks every section before it writes anything, and fails
+  on a rule that names an unknown network or group. It used to drop the
+  condition, which made the rule match all traffic.
+- `sync --prune` no longer deletes WAN and VPN records, which are stored with
+  the networks, or firewall rules that a config file can't express.
+- Rolling back creates a record again only if it is gone, not after any failed
+  update.
 - Writes to UniFi OS consoles send the CSRF token that the console expects. It
   is read from the login header or from the claim inside the `TOKEN` cookie,
   and follows the console's `X-Updated-CSRF-Token` rotation. The SDK used to

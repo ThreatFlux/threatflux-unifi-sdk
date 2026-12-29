@@ -9,8 +9,8 @@ use crate::models::{
     SiteVpn, TrafficRule, WireGuardPeer, WireGuardServer,
 };
 use crate::types::{
-    DnsFilterLevel, FirewallAction, FirewallGroupType, FirewallRuleset, NetworkPurpose, Protocol,
-    SiteVpnType,
+    DayOfWeek, DnsFilterLevel, FirewallAction, FirewallGroupType, FirewallRuleset, NetworkPurpose,
+    OpenEnum, Protocol, SiteVpnType,
 };
 
 fn default_site() -> String {
@@ -53,6 +53,32 @@ where
     }
 
     deserializer.deserialize_any(U64Visitor)
+}
+
+/// Read a value that this SDK has a name for.
+///
+/// Values from a controller may be unknown, but one in a config file is more
+/// likely a typing error, which must not reach the controller.
+fn known<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + OpenEnum + std::fmt::Display,
+{
+    let value = T::deserialize(deserializer)?;
+    if value.is_known() {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom(format!("unknown value `{value}`")))
+    }
+}
+
+fn known_days<'de, D>(deserializer: D) -> std::result::Result<Vec<DayOfWeek>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Day(#[serde(deserialize_with = "known")] DayOfWeek);
+    Ok(Vec::<Day>::deserialize(deserializer)?.into_iter().map(|day| day.0).collect())
 }
 
 /// Connection configuration for the UniFi controller.
@@ -133,7 +159,7 @@ pub struct UnifiDeclarativeConfig {
 pub struct NetworkConfig {
     pub name: String,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known")]
     pub purpose: NetworkPurpose,
 
     #[serde(default)]
@@ -221,7 +247,7 @@ pub struct DhcpConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FirewallGroupConfig {
     pub name: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "known")]
     pub group_type: FirewallGroupType,
     #[serde(default)]
     pub members: Vec<String>,
@@ -231,16 +257,12 @@ impl FirewallGroupConfig {
     /// Convert to SDK firewall group model.
     #[must_use]
     pub fn to_model(&self) -> FirewallGroup {
-        match self.group_type {
-            FirewallGroupType::AddressGroup => {
-                FirewallGroup::address_group(self.name.clone(), self.members.clone())
-            }
-            FirewallGroupType::Ipv6AddressGroup => {
-                FirewallGroup::ipv6_address_group(self.name.clone(), self.members.clone())
-            }
-            FirewallGroupType::PortGroup => {
-                FirewallGroup::port_group(self.name.clone(), self.members.clone())
-            }
+        FirewallGroup {
+            id: None,
+            name: self.name.clone(),
+            group_type: self.group_type,
+            group_members: self.members.clone(),
+            site_id: None,
         }
     }
 }
@@ -296,7 +318,7 @@ pub struct FirewallRuleConfig {
     pub enabled: bool,
     #[serde(default)]
     pub rule_index: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known")]
     pub action: FirewallAction,
     #[serde(default)]
     pub protocol: Protocol,
@@ -429,7 +451,8 @@ pub enum TargetDevicesConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleConfig {
-    pub days: Vec<crate::types::DayOfWeek>,
+    #[serde(deserialize_with = "known_days")]
+    pub days: Vec<DayOfWeek>,
     pub start_time: String,
     pub end_time: String,
 }
@@ -484,7 +507,7 @@ pub struct SiteToSiteConfig {
     pub name: String,
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known")]
     pub vpn_type: SiteVpnType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_ip: Option<String>,
@@ -522,7 +545,7 @@ pub struct DnsConfig {
 pub struct DnsRecordConfig {
     pub key: String,
     pub value: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known")]
     pub record_type: crate::types::DnsRecordType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<u32>,
@@ -597,7 +620,7 @@ impl PortForwardConfig {
         if let Some(src) = &self.src {
             match src {
                 PortForwardSourceConfig::Any => {
-                    model.src = None;
+                    model.src = Some("any".to_string());
                 }
                 PortForwardSourceConfig::Limited { src_ip, src_firewallgroup } => {
                     if let Some(ip) = src_ip {
