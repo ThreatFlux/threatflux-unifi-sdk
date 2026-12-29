@@ -46,6 +46,16 @@ impl Desired {
         self
     }
 
+    /// Like [`Self::clearing`], for fields of an object that the config sets.
+    pub fn clearing_in(mut self, object: &str, fields: &[&str]) -> Self {
+        if let Some(Value::Object(object)) = self.0.get_mut(object) {
+            for field in fields {
+                object.entry(*field).or_insert(Value::Null);
+            }
+        }
+        self
+    }
+
     /// The record to send, or `None` if the controller already matches.
     pub fn update<T: Serialize + DeserializeOwned>(self, current: &T) -> Result<Option<T>> {
         let mut record = serde_json::to_value(current)?;

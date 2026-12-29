@@ -251,3 +251,19 @@ async fn a_rule_that_no_longer_limits_turns_its_limit_off() {
     let written = writes[0].1.clone();
     assert_eq!(write(json!({ "trafficrules": [written] }), config, APPLY).await, []);
 }
+
+#[tokio::test]
+async fn a_direction_that_the_config_does_not_limit_has_no_limit() {
+    let site = |limit: Value| {
+        let rule = json!({ "action": "RATE_LIMIT", "bandwidth_limit": limit });
+        json!({ "trafficrules": [traffic_rule(rule)] })
+    };
+    let config = json!({ "traffic_rules": [{ "description": "t", "enabled": true,
+        "action": "limit", "target_devices": "all_clients", "matching_target": "all_traffic",
+        "bandwidth_limit": { "download_kbps": 5 } }] });
+    let both = json!({ "enabled": true, "download_limit_kbps": 5, "upload_limit_kbps": 2, "x": 1 });
+    let writes = write(site(both), config.clone(), APPLY).await;
+    let limit = json!({ "enabled": true, "download_limit_kbps": 5, "x": 1 });
+    assert_eq!(writes[0].1["bandwidth_limit"], limit);
+    assert_eq!(write(site(limit), config, APPLY).await, []);
+}

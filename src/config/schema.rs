@@ -447,6 +447,7 @@ pub struct ScheduleConfig {
     pub end_time: String,
 }
 
+/// A direction without a rate has no limit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BandwidthLimitConfig {
@@ -592,8 +593,11 @@ pub struct BlockedClientConfig {
 #[serde(deny_unknown_fields)]
 pub struct ClientGroupConfig {
     pub name: String,
+    /// In kbps, or -1 for no limit. An existing group keeps its limit if this
+    /// is left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qos_rate_max_down: Option<i32>,
+    /// Like `qos_rate_max_down`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qos_rate_max_up: Option<i32>,
 }

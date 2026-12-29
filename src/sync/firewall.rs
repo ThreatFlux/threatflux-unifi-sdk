@@ -226,7 +226,12 @@ fn traffic_rule_update(
             limit.enabled = false;
         }
     }
-    Desired::new(&desired)?.without(unmanaged).clearing(cleared).update(current)
+    // A direction that the config doesn't limit has no limit.
+    Desired::new(&desired)?
+        .without(unmanaged)
+        .clearing(cleared)
+        .clearing_in("bandwidth_limit", &["download_limit_kbps", "upload_limit_kbps"])
+        .update(current)
 }
 
 fn traffic_rule_model(config: &TrafficRuleConfig, networks: &References) -> Result<TrafficRule> {
