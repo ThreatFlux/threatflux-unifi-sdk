@@ -11,6 +11,7 @@ use crate::models::{
     ClientGroup, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, Network, PortForward,
     SiteVpn, TrafficRule, WireGuardPeer, WireGuardServer,
 };
+use crate::services::vpn::peer_server;
 use crate::services::{
     ClientService, DhcpService, DnsService, FirewallService, NetworkService, PortForwardService,
     TrafficService, VpnService,
@@ -63,6 +64,11 @@ pub(super) trait Record: Serialize + DeserializeOwned + Send + Sync {
     fn update(&self, client: &UnifiClient, id: &str) -> impl Future<Output = Result<()>> + Send;
 
     fn delete(client: &UnifiClient, id: &str) -> impl Future<Output = Result<()>> + Send;
+
+    /// Delete this record, as it was listed.
+    fn prune(&self, client: &UnifiClient, id: &str) -> impl Future<Output = Result<()>> + Send {
+        async { Self::delete(client, id).await }
+    }
 
     /// Write a record back, or create it again if it is gone. Returns the ID
     /// of a record that was created again.
@@ -154,7 +160,14 @@ vpn_record!(
     update_wireguard_server,
     delete_wireguard_server
 );
-vpn_record!(WireGuardPeer, create_wireguard_peer, update_wireguard_peer, delete_wireguard_peer);
+vpn_record!(
+    WireGuardPeer, create_wireguard_peer, update_wireguard_peer, delete_wireguard_peer
+
+    /// Only from the server it was listed for.
+    async fn prune(&self, client: &UnifiClient, id: &str) -> Result<()> {
+        VpnService::new(client).delete_peer_of(peer_server(self)?, id).await
+    }
+);
 vpn_record!(
     SiteVpn, create_site_vpn, update_site_vpn, delete_site_vpn
 

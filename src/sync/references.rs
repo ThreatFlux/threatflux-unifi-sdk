@@ -23,7 +23,7 @@ impl References {
         Self { kind: "firewall group", records: records.filter(|(id, _)| id.is_some()).collect() }
     }
 
-    pub(super) fn add(&mut self, records: Vec<(Option<String>, String)>) {
+    pub(super) fn add(&mut self, records: impl IntoIterator<Item = (Option<String>, String)>) {
         self.records.extend(records);
     }
 

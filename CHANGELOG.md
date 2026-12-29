@@ -179,6 +179,9 @@ This file records changes that need more context than a commit subject.
 - `sync --prune` deletes networks, site-to-site VPNs and firewall groups after
   the records that may refer to them, and refuses a rule that refers to one it
   would delete.
+- `sync` writes VPNs before firewall and traffic rules, so a rule can refer to
+  a new VPN, and one whose name a new VPN makes ambiguous is refused.
+- `list_wireguard_peers_for_server` leaves out peers that name another server.
 - Writes to UniFi OS consoles send the CSRF token that the console expects. It
   is read from the login header or from the claim inside the `TOKEN` cookie,
   and follows the console's `X-Updated-CSRF-Token` rotation. The SDK used to

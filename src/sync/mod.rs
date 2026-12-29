@@ -28,7 +28,7 @@ use self::firewall::sync_firewall;
 use self::networks::sync_networks;
 use self::records::Record;
 use self::rollback::{collect_references, undo, undo_payload};
-use self::vpn::{plan_site_vpns, sync_wireguard};
+use self::vpn::{sync_site_vpns, sync_wireguard};
 
 /// Sync action types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,11 +174,10 @@ async fn apply_all(
     }
     let run = &mut Run { client, config, options, report, in_use: HashSet::new() };
     let (mut networks, old_networks) = sync_networks(run).await?;
-    let (site_vpns, old_site_vpns) = plan_site_vpns(run).await?;
-    networks.remove(old_site_vpns.iter().map(|vpn| &vpn.id));
+    // VPNs are networks too, so rules can refer to them.
+    let old_site_vpns = sync_site_vpns(run, &mut networks).await?;
+    sync_wireguard(run, &mut networks).await?;
     let old_groups = sync_firewall(run, &networks).await?;
-    sync_wireguard(run).await?;
-    run.write(&site_vpns.models, site_vpns.found).await?;
     sync_dhcp_reservations(run, &networks).await?;
     sync_dns(run).await?;
     sync_client_groups(run).await?;
@@ -231,12 +230,7 @@ impl Run<'_> {
             match found {
                 Found::Unchanged(_) => {}
                 Found::Changed { current, update } => self.update(&current, &update).await?,
-                Found::Missing => {
-                    let id = self.create(desired).await?;
-                    if id.is_some() || self.options.dry_run {
-                        created.push((id, desired.name()));
-                    }
-                }
+                Found::Missing => created.extend(self.create(desired).await?),
             }
         }
         Ok(created)
@@ -254,7 +248,7 @@ impl Run<'_> {
                 let undo =
                     RollbackAction::Upsert { resource: T::KIND, payload: current.to_stored()? };
                 let change = record_change(SyncAction::Delete, &current);
-                self.make(change, undo, T::delete(self.client, &id)).await?;
+                self.make(change, undo, current.prune(self.client, &id)).await?;
             }
         }
         Ok(())
@@ -286,8 +280,9 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Plan a new record, or create it and return its ID.
-    async fn create<T: Record>(&mut self, desired: &T) -> Result<Option<String>> {
+    /// Plan a new record, or create it. Returns its ID and name, for others to
+    /// refer to. One that is only planned has no ID.
+    async fn create<T: Record>(&mut self, desired: &T) -> Result<Option<(Option<String>, String)>> {
         desired.check_new()?;
         let mut created = None;
         if !self.options.dry_run {
@@ -301,7 +296,8 @@ impl Run<'_> {
             self.report.rollback.extend(undo);
         }
         self.report.changes.push(record_change(SyncAction::Create, desired));
-        Ok(created)
+        let known = created.is_some() || self.options.dry_run;
+        Ok(known.then(|| (created, desired.name())))
     }
 }
 

@@ -97,10 +97,17 @@ impl<'a> VpnService<'a> {
             .collect()
     }
 
+    /// The peers of a server, without any that name another server.
     async fn peer_records(&self, server_id: &str) -> Result<Vec<Value>> {
         let path = format!("wireguard/{}/users", path_segment(server_id)?);
         let query = [("networkId", server_id.to_string())];
-        self.client.request(Method::GET, ApiScope::SiteV2, &path, &query, None).await
+        let mut peers: Vec<Value> =
+            self.client.request(Method::GET, ApiScope::SiteV2, &path, &query, None).await?;
+        peers.retain(|peer| match &peer["networkId"] {
+            Value::Null => true,
+            id => id == "" || id == server_id,
+        });
+        Ok(peers)
     }
 
     /// Find the peer whose `field` is `value` after a write with an empty
@@ -174,7 +181,12 @@ impl<'a> VpnService<'a> {
     #[instrument(skip(self))]
     pub async fn delete_wireguard_peer(&self, id: &str) -> Result<()> {
         let peer = self.get_wireguard_peer(id).await?;
-        let path = format!("wireguard/{}/users/batch_delete", path_segment(peer_server(&peer)?)?);
+        self.delete_peer_of(peer_server(&peer)?, id).await
+    }
+
+    /// Delete a peer of the server that it was listed for.
+    pub(crate) async fn delete_peer_of(&self, server_id: &str, id: &str) -> Result<()> {
+        let path = format!("wireguard/{}/users/batch_delete", path_segment(server_id)?);
         let ids = serde_json::json!([id]);
         let _: Value =
             self.client.request(Method::POST, ApiScope::SiteV2, &path, &[], Some(&ids)).await?;
@@ -361,7 +373,7 @@ impl<'a> VpnService<'a> {
 }
 
 /// The server that a peer belongs to.
-fn peer_server(peer: &WireGuardPeer) -> Result<&str> {
+pub(crate) fn peer_server(peer: &WireGuardPeer) -> Result<&str> {
     peer.server_id.as_deref().filter(|id| !id.is_empty()).ok_or_else(|| {
         UnifiError::InvalidInput(format!("WireGuard peer {:?} has no server_id", peer.name))
     })

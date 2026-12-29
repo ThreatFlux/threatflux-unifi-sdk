@@ -25,6 +25,48 @@ async fn a_new_network_that_makes_a_name_ambiguous_is_refused_in_the_plan() {
     assert!(error.contains("more than one"), "{error}");
 }
 
+/// VPN sections that add a network named Office.
+fn new_vpns() -> [Value; 2] {
+    [
+        json!({ "site_to_site": [{ "name": "Office", "remote_ip": "203.0.113.1", "psk": "k" }] }),
+        json!({ "wireguard": { "name": "Office", "network": "10.9.0.1/24" } }),
+    ]
+}
+
+#[tokio::test]
+async fn a_new_vpn_that_makes_a_name_ambiguous_is_refused_in_the_plan() {
+    let office = json!({ "_id": "o", "name": "Office", "purpose": "corporate" });
+    let rules = [
+        json!({ "firewall": { "lan_in": [{ "name": "r", "dst_network": "Office" }] } }),
+        json!({ "traffic_rules": [{ "description": "t",
+                                    "target_devices": { "network": { "network": "Office" } } }] }),
+    ];
+    for vpn in new_vpns() {
+        for sections in &rules {
+            let sections = with(sections.clone(), &json!({ "vpn": vpn }));
+            for options in [APPLY, SyncOptions { dry_run: true, prune: false }] {
+                let site = Site::new(json!({ "networkconf": [office] })).await;
+                let client = connect(&site.server).await;
+                let config = load(sections.clone()).unwrap();
+                let error = apply(&client, &config, options).await.unwrap_err();
+                assert!(error.to_string().contains("more than one"), "{error}");
+                assert_eq!(site.writes(), []);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rule_can_refer_to_a_new_vpn() {
+    for vpn in new_vpns() {
+        let firewall = json!({ "lan_in": [{ "name": "r", "dst_network": "Office" }] });
+        let writes = write(json!({}), json!({ "vpn": vpn, "firewall": firewall }), APPLY).await;
+        let paths: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["POST rest/networkconf", "POST rest/firewallrule"]);
+        assert_eq!(writes[1].1["dst_networkconf_id"], "new-1");
+    }
+}
+
 #[tokio::test]
 async fn a_network_is_not_matched_with_a_vpn_or_a_wan() {
     for purpose in ["site-vpn", "remote-user-vpn", "vpn-client", "wan"] {
@@ -366,7 +408,7 @@ async fn a_rule_cannot_refer_to_a_vpn_that_a_prune_deletes() {
 }
 
 #[tokio::test]
-async fn a_protected_peer_is_not_pruned() {
+async fn a_protected_peer_or_one_of_another_server_is_not_pruned() {
     let peer = |id: &str, fields: Value| {
         let peer = json!({ "_id": id, "networkId": "wg", "name": id, "public_key": id,
                            "interface_ip": "10.9.0.2", "allowed_ips": [] });
@@ -375,12 +417,15 @@ async fn a_protected_peer_is_not_pruned() {
     let site = json!({
         "networkconf": [{ "_id": "wg", "name": "WireGuard", "purpose": "remote-user-vpn",
             "vpn_type": "wireguard-server", "enabled": true, "ip_subnet": "10.9.0.1/24" }],
-        "wireguard/users": [peer("kept", json!({ "attr_no_delete": true })), peer("old", json!({}))]
+        "wireguard/users": [
+            peer("kept", json!({ "attr_no_delete": true })),
+            peer("other", json!({ "networkId": "wg2" })),
+            peer("old", json!({ "networkId": "" })),
+        ]
     });
     let config = json!({ "vpn": { "wireguard": { "enabled": true, "network": "10.9.0.1/24" } } });
     let writes = write(site, config, PRUNE).await;
     assert_eq!(writes.len(), 1, "{writes:?}");
     assert_eq!(writes[0].0, "POST wireguard/wg/users/batch_delete");
-    assert!(writes[0].1.to_string().contains("old"), "{writes:?}");
-    assert!(!writes[0].1.to_string().contains("kept"), "{writes:?}");
+    assert_eq!(writes[0].1, json!(["old"]));
 }
