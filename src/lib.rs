@@ -70,7 +70,9 @@ pub mod client;
 pub mod config;
 pub mod error;
 pub mod models;
+pub mod official;
 pub mod services;
+pub mod site_manager;
 pub mod sync;
 pub mod types;
 

@@ -8,6 +8,13 @@ This file records changes that need more context than a commit subject.
 
 ### Added
 
+- `official::NetworkApi`, a client for Ubiquiti's documented Network API as of
+  release 11.1: sites, devices, clients, networks, WiFi, hotspot vouchers and
+  guests, firewall zones and policies, ACL rules, DNS policies, traffic
+  matching lists, switching and reference data. It needs an API key.
+- `site_manager::SiteManagerClient` for the Site Manager API at `api.ui.com`:
+  hosts, sites, devices, internet metrics and SD-WAN configurations. It can also
+  carry the official Network API to a console through the cloud connector.
 - `FirewallService::uses_zone_based_firewall`, `SiteService::list_health` and
   `SiteService::system_log`.
 - DNS records of type MX, NS, PTR, SOA, SRV and TXT.

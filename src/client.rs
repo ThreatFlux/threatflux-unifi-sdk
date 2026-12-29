@@ -238,6 +238,12 @@ impl UnifiClient {
         Url::parse(&url_str).map_err(UnifiError::InvalidUrl)
     }
 
+    /// Whether requests are authenticated with an API key.
+    #[must_use]
+    pub const fn uses_api_key(&self) -> bool {
+        matches!(self.auth, Auth::ApiKey(_))
+    }
+
     /// Get the current site name.
     #[must_use]
     pub fn site(&self) -> &str {
