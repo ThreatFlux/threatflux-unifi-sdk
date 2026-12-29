@@ -7,7 +7,8 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{
     Client, Method, Response, StatusCode,
-    header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, SET_COOKIE},
+    header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, SET_COOKIE},
+    redirect::Policy,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -16,6 +17,7 @@ use tracing::{debug, instrument, warn};
 use url::Url;
 
 use crate::error::{Result, UnifiError};
+use crate::official::ApplicationInfo;
 
 /// Default timeout for HTTP requests.
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
@@ -36,7 +38,8 @@ const STATUS_TWO_FACTOR: u16 = 499;
 /// certificate.
 #[derive(Debug, Clone)]
 pub struct UnifiConfig {
-    /// Base URL of the UniFi controller (e.g., `https://192.168.1.1`).
+    /// Base URL of the UniFi controller (e.g., `https://192.168.1.1`). A path in
+    /// it is ignored.
     pub host: String,
     /// Username for authentication.
     pub username: String,
@@ -235,7 +238,8 @@ impl UnifiClient {
             format!("https://{host}")
         };
 
-        Url::parse(&url_str).map_err(UnifiError::InvalidUrl)
+        // Without the path, an address copied from the browser works too.
+        Ok(Url::parse(&url_str)?.join("/")?)
     }
 
     /// Whether requests are authenticated with an API key.
@@ -292,8 +296,8 @@ impl UnifiClient {
 
         if matches!(self.auth, Auth::ApiKey(_)) {
             let url = self.scoped_url(ApiScope::Official, "info").await?;
-            let response = self.send(Method::GET, url, None).await?;
-            self.read_body(response).await?;
+            // Without the version, this could be any page that the host serves.
+            let _: ApplicationInfo = self.call(Method::GET, url, None).await?;
             self.session.write().await.authenticated = true;
             return Ok(());
         }
@@ -393,15 +397,40 @@ impl UnifiClient {
         // 401. UniFi OS serves its own page at the root; the classic
         // controller redirects to /manage.
         let root = self.probe("/").await?;
-        if root.status() == StatusCode::OK && root.url().path() == "/" {
+        let status = root.status();
+        if status == StatusCode::OK {
             Ok(ControllerType::UnifiOs)
+        } else if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+            // This says nothing about the type, so don't send a password.
+            status_error(root).await
         } else {
             Ok(ControllerType::Classic)
         }
     }
 
+    /// Request a page that needs no sign-in.
+    ///
+    /// Fails if it is at another HTTPS address, as when the host is given with
+    /// `http://` and the controller only uses HTTPS.
     async fn probe(&self, path: &str) -> Result<Response> {
-        self.client.get(self.base_url.join(path)?).send().await.map_err(connection_error)
+        let url = self.base_url.join(path)?;
+        let response = self.client.get(url).send().await.map_err(connection_error)?;
+        let target = response
+            .headers()
+            .get(LOCATION)
+            .filter(|_| response.status().is_redirection())
+            .and_then(|location| response.url().join(location.to_str().ok()?).ok());
+        if let Some(target) = target
+            && target.scheme() == "https"
+            && target.origin() != self.base_url.origin()
+        {
+            return Err(UnifiError::ConfigError(format!(
+                "{} redirects to {}; use that address as the host",
+                self.base_url.origin().ascii_serialization(),
+                target.origin().ascii_serialization()
+            )));
+        }
+        Ok(response)
     }
 
     /// Store the CSRF token and cookies that a response sets.
@@ -565,7 +594,16 @@ impl UnifiClient {
     }
 
     pub(crate) async fn delete_v2(&self, path: &str) -> Result<()> {
-        let _: Value = self.request(Method::DELETE, ApiScope::SiteV2, path, &[], None).await?;
+        self.delete_in(ApiScope::SiteV2, path).await
+    }
+
+    /// Delete something. The reply can be empty or JSON without data, but a
+    /// page or an error that comes with status 200 is a failure.
+    async fn delete_in(&self, scope: ApiScope, path: &str) -> Result<()> {
+        self.ensure_authenticated().await?;
+        let url = self.scoped_url(scope, path).await?;
+        let response = self.send(Method::DELETE, url, None).await?;
+        parse_reply(&self.read_body(response).await?)?;
         Ok(())
     }
 
@@ -616,15 +654,7 @@ impl UnifiClient {
     /// Perform a DELETE request to the API.
     #[instrument(skip(self), fields(path = %path))]
     pub async fn delete(&self, path: &str) -> Result<()> {
-        self.ensure_authenticated().await?;
-        let url = self.api_url_async(path).await?;
-        let response = self.send(Method::DELETE, url, None).await?;
-        let body = self.read_body(response).await?;
-        // A failure can come with status 200. Other bodies mean nothing here.
-        if serde_json::from_str::<Value>(&body).is_ok() {
-            let _: Value = parse_body(&body)?;
-        }
-        Ok(())
+        self.delete_in(ApiScope::Site, path).await
     }
 
     /// Perform a command request (POST to /cmd/{manager}).
@@ -676,20 +706,18 @@ impl UnifiClient {
         response.text().await.map_err(|e| UnifiError::InvalidResponse(e.to_string()))
     }
 
-    /// Get raw response for custom handling.
+    /// Get the body of a reply as text. An unsuccessful status is an error.
     pub async fn get_raw(&self, path: &str) -> Result<String> {
         self.get_raw_with_query(path, &[]).await
     }
 
-    /// Get raw response for custom handling with query parameters.
+    /// Get the body of a reply as text, with query parameters. An unsuccessful
+    /// status is an error.
     pub async fn get_raw_with_query(&self, path: &str, query: &[(&str, String)]) -> Result<String> {
         self.ensure_authenticated().await?;
         let url = with_query(self.api_url_async(path).await?, query);
         let response = self.send(Method::GET, url, None).await?;
-        if response.status() == StatusCode::UNAUTHORIZED {
-            return Err(self.unauthorized().await);
-        }
-        response.text().await.map_err(|e| UnifiError::InvalidResponse(e.to_string()))
+        self.read_body(response).await
     }
 }
 
@@ -738,21 +766,13 @@ fn two_factor_required(status: StatusCode, body: &Value) -> bool {
 
 /// Build the HTTP client.
 ///
-/// Redirects to another origin are not followed, because reqwest would send
-/// the API key header along.
+/// Redirects are not followed. A redirected write would be repeated as a read
+/// and look like a success, and another origin would get the API key.
 pub(crate) fn http_client(verify_ssl: bool, timeout_secs: u64) -> Result<Client> {
-    let same_origin = reqwest::redirect::Policy::custom(|attempt| {
-        let first = attempt.previous().first().map(Url::origin);
-        if first == Some(attempt.url().origin()) && attempt.previous().len() < 10 {
-            attempt.follow()
-        } else {
-            attempt.stop()
-        }
-    });
     Client::builder()
         .danger_accept_invalid_certs(!verify_ssl)
         .timeout(Duration::from_secs(timeout_secs))
-        .redirect(same_origin)
+        .redirect(Policy::none())
         .build()
         .map_err(UnifiError::HttpError)
 }
@@ -799,20 +819,28 @@ pub(crate) fn connection_error(error: reqwest::Error) -> UnifiError {
     UnifiError::ConnectionError(message)
 }
 
-/// Join a relative path to `base`, which starts and ends with a slash.
+/// Join a relative path, which can have a query, to `base` below the path of
+/// `url`. `base` starts and ends with a slash.
 ///
-/// Fails if the result is not below `base` on the same origin, for example
-/// because of `..` in an ID from elsewhere. Credentials are only sent there.
+/// Fails if the path leaves `base`, for example because of `..` in an ID from
+/// elsewhere. Credentials are only sent below it. Which paths are accepted
+/// does not depend on `url` and `base`.
 pub(crate) fn join_below(url: &Url, base: &str, path: &str) -> Result<Url> {
     let outside = || UnifiError::InvalidInput(format!("not a path of this API: {path}"));
     let relative = path.strip_prefix('/').unwrap_or(path);
     if relative.starts_with(['/', '\\']) || Url::parse(relative).is_ok() {
         return Err(outside());
     }
-    let joined = url.join(&format!("{base}{relative}"))?;
-    if joined.origin() != url.origin() || !joined.path().starts_with(base) {
+    let root = Url::parse("http://localhost/-/")?;
+    let resolved = root.join(relative)?;
+    let below = resolved.path().strip_prefix(root.path()).ok_or_else(outside)?;
+    if resolved.origin() != root.origin() {
         return Err(outside());
     }
+    let mut joined = url.clone();
+    joined.set_path(&format!("{}{base}{below}", url.path().trim_end_matches('/')));
+    joined.set_query(resolved.query());
+    joined.set_fragment(None);
     Ok(joined)
 }
 
@@ -836,6 +864,10 @@ pub(crate) async fn status_error<T>(response: Response) -> Result<T> {
         StatusCode::TOO_MANY_REQUESTS => {
             UnifiError::RateLimited { retry_after_secs: retry_after(response.headers()) }
         }
+        _ if status.is_redirection() => UnifiError::api_error(
+            status.as_str(),
+            format!("the server answered with a redirect ({status}), which is not followed"),
+        ),
         _ => {
             let body = response.text().await.unwrap_or_default();
             // The v2 and official APIs describe the error with their own code.
@@ -848,26 +880,42 @@ pub(crate) async fn status_error<T>(response: Response) -> Result<T> {
     })
 }
 
-/// Parse a successful reply, removing the private API's envelope.
-///
-/// Errors leave the body out, because it can hold passphrases and keys.
-pub(crate) fn parse_body<T: DeserializeOwned>(body: &str) -> Result<T> {
-    let invalid = |e| UnifiError::InvalidResponse(format!("Failed to parse response: {e}"));
-    let mut value: Value = if body.trim().is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_str(body).map_err(invalid)?
-    };
-    if let Some(rc) = value.pointer("/meta/rc").and_then(Value::as_str) {
-        if rc != "ok" {
-            let message = value.pointer("/meta/msg").and_then(Value::as_str);
-            return Err(UnifiError::api_error(rc, message.unwrap_or("unknown error")));
+/// Describe a reply that can't be read, without the reply itself, because it
+/// can hold passphrases and keys.
+fn invalid_reply(error: &serde_json::Error) -> UnifiError {
+    UnifiError::InvalidResponse(format!("Failed to parse response: {error}"))
+}
+
+/// Return code in the envelope of the private API.
+fn return_code(reply: &Value) -> Option<&str> {
+    reply.pointer("/meta/rc").and_then(Value::as_str)
+}
+
+/// Read a reply as JSON. An empty one is `null`. Fails if its envelope reports
+/// an error, which can come with status 200.
+fn parse_reply(body: &str) -> Result<Value> {
+    if body.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    let reply: Value = serde_json::from_str(body).map_err(|e| invalid_reply(&e))?;
+    match return_code(&reply) {
+        Some(rc) if rc != "ok" => {
+            let message = reply.pointer("/meta/msg").and_then(Value::as_str);
+            Err(UnifiError::api_error(rc, message.unwrap_or("unknown error")))
         }
+        _ => Ok(reply),
+    }
+}
+
+/// Parse a successful reply, removing the private API's envelope.
+pub(crate) fn parse_body<T: DeserializeOwned>(body: &str) -> Result<T> {
+    let mut value = parse_reply(body)?;
+    if return_code(&value).is_some() {
         value = value.get_mut("data").map(Value::take).ok_or_else(|| {
             UnifiError::InvalidResponse("response marked ok but no data present".to_string())
         })?;
     }
-    serde_json::from_value(value).map_err(invalid)
+    serde_json::from_value(value).map_err(|e| invalid_reply(&e))
 }
 
 #[cfg(test)]
@@ -902,6 +950,10 @@ mod tests {
         // With port
         let url = UnifiClient::parse_base_url("192.168.1.1:8443").unwrap();
         assert_eq!(url.as_str(), "https://192.168.1.1:8443/");
+
+        // A page's address, copied from the browser
+        let url = UnifiClient::parse_base_url("https://192.168.1.1/network/default/#x").unwrap();
+        assert_eq!(url.as_str(), "https://192.168.1.1/");
     }
 
     #[test]

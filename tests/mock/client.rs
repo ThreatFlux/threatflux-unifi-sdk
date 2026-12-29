@@ -1,4 +1,5 @@
 use super::*;
+use threatflux_unifi_sdk::services::DnsService;
 use threatflux_unifi_sdk::{ApiScope, ControllerType, Method, UnifiError};
 
 /// Unsigned JWT whose payload is `{"userId":"u1","csrfToken":"csrf-login"}`.
@@ -60,6 +61,8 @@ async fn detects_controllers_whatever_the_login_probe_answers() {
         (404, 200, ControllerType::Classic),
         (401, 200, ControllerType::UnifiOs),
         (401, 404, ControllerType::Classic),
+        (401, 302, ControllerType::Classic),
+        (503, 200, ControllerType::UnifiOs),
     ];
     for (login, root, expected) in cases {
         let server = MockServer::start_async().await;
@@ -210,4 +213,121 @@ async fn every_method_reports_errors_the_same_way() {
     let err = client.delete("rest/user/expired").await.unwrap_err();
     assert!(matches!(err, UnifiError::SessionExpired), "{err}");
     assert!(!client.is_authenticated().await);
+}
+
+#[tokio::test]
+async fn an_overloaded_controller_gets_no_password() {
+    for code in [429, 502] {
+        let server = MockServer::start_async().await;
+        status(&server, "/api/auth/login", code).await;
+        status(&server, "/", code).await;
+        let login = server
+            .mock_async(|when, then| {
+                when.method(POST);
+                then.status(200).json_body(json!({}));
+            })
+            .await;
+        let config = UnifiConfig::new(server.base_url(), "user", "pass");
+        let err = UnifiClient::connect(config).await.unwrap_err();
+        match code {
+            429 => assert!(matches!(err, UnifiError::RateLimited { .. }), "{err}"),
+            _ => assert!(err.to_string().contains("502"), "{err}"),
+        }
+        login.assert_calls_async(0).await;
+    }
+}
+
+#[tokio::test]
+async fn a_controller_at_another_https_address_is_named() {
+    let server = MockServer::start_async().await;
+    let anything = server
+        .mock_async(|when, then| {
+            when.any_request();
+            then.status(301).header("location", "https://controller.example:8443/manage");
+        })
+        .await;
+    let config = UnifiConfig::new(server.base_url(), "user", "pass");
+    let err = UnifiClient::connect(config).await.unwrap_err();
+    assert!(matches!(err, UnifiError::ConfigError(_)), "{err}");
+    assert!(err.to_string().contains("redirects to https://controller.example:8443;"), "{err}");
+    anything.assert_calls_async(1).await;
+}
+
+#[tokio::test]
+async fn an_api_key_is_accepted_only_by_the_official_api() {
+    for body in ["<html>Sign in</html>", "", "[]", "{}", r#"{"applicationVersion":null}"#] {
+        let server = MockServer::start_async().await;
+        status(&server, "/api/auth/login", 405).await;
+        server
+            .mock_async(|when, then| {
+                when.method(GET).path("/proxy/network/integration/v1/info");
+                then.status(200).body(body);
+            })
+            .await;
+        let config = UnifiConfig::for_api_key(server.base_url());
+        let err = UnifiClient::connect_with_api_key(config, "key-1").await.unwrap_err();
+        assert!(matches!(err, UnifiError::InvalidResponse(_)), "{body}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn a_redirected_write_is_an_error() {
+    let server = unifi_os().await;
+    server
+        .mock_async(|when, then| {
+            when.path(format!("{SITE}/rest/user"));
+            then.status(302).header("location", "/login");
+        })
+        .await;
+    let login_page = reply(&server, GET, "/login".into(), envelope(json!([]))).await;
+    let client = connect(&server).await;
+
+    let err = client.post::<Value, _>("rest/user", &json!({})).await.unwrap_err();
+    assert!(err.to_string().contains("redirect (302 Found)"), "{err}");
+    assert!(client.delete("rest/user").await.is_err());
+    login_page.assert_calls_async(0).await;
+}
+
+#[tokio::test]
+async fn a_delete_needs_an_empty_or_json_reply() {
+    let server = unifi_os().await;
+    let client = connect(&server).await;
+    let cases = [
+        ("", true),
+        ("{}", true),
+        ("[]", true),
+        (r#"{"meta":{"rc":"ok"}}"#, true),
+        (r#"{"meta":{"rc":"ok"},"data":[]}"#, true),
+        (r#"{"meta":{"rc":"error","msg":"api.err.IdInvalid"}}"#, false),
+        ("<html>Sign in</html>", false),
+    ];
+    for (body, deleted) in cases {
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(DELETE);
+                then.status(200).body(body);
+            })
+            .await;
+        assert_eq!(client.delete("rest/user/u1").await.is_ok(), deleted, "{body}");
+        assert_eq!(DnsService::new(&client).delete("r1").await.is_ok(), deleted, "v2: {body}");
+        mock.assert_calls_async(2).await;
+        mock.delete_async().await;
+    }
+}
+
+#[tokio::test]
+async fn raw_text_needs_a_successful_status() {
+    let server = unifi_os().await;
+    status(&server, "/proxy/network/api/s/default/broken", 500).await;
+    server
+        .mock_async(|when, then| {
+            when.method(GET).path(format!("{SITE}/text")).query_param("a", "1");
+            then.status(200).body("plain");
+        })
+        .await;
+    let client = connect(&server).await;
+
+    assert!(client.get_raw("broken").await.is_err());
+    let text = client.get_raw_with_query("text", &[("a", "1".to_string())]).await.unwrap();
+    assert_eq!(text, "plain");
 }

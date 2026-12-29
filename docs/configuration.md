@@ -69,13 +69,15 @@ present code still defaults to false; callers must opt in to verification.
 2. sends GET `/api/auth/login`.
 3. Treats HTTP 405 as UniFi OS and 404 as classic. For any other status, it
    requests `/` and takes a page that is served there without a redirect as
-   UniFi OS.
+   UniFi OS. A 429 or server error on `/` too is returned as an error, before
+   any password is sent. So is a redirect to another HTTPS address, which the
+   error names.
 4. Logs in at `/api/auth/login` for UniFi OS or `/api/login` for classic.
 5. Accepts HTTP 200 or 204 as login success.
 6. Stores response cookies and CSRF tokens in memory.
 
-The detection rule is a heuristic. A proxy, authentication gateway, transient
-error, or changed controller response can cause classic routing to be selected.
+The detection rule is a heuristic. A proxy, authentication gateway, or changed
+controller response can cause classic routing to be selected.
 There is no public controller-type override.
 
 `connect_with_two_factor` adds a six-digit code to the login. Without one,
@@ -101,8 +103,8 @@ controller applied the operation before retrying.
 
 - `timeout_secs` configures reqwest's request timeout. The SDK does not
   validate a minimum or maximum.
-- Redirects are followed only within the same origin, so that credentials never
-  go to another host.
+- Redirects are not followed and are errors, so that credentials never go to
+  another host and a redirected write is never taken for a success.
 - The typed response handler maps 429 to `UnifiError::RateLimited` and parses
   an optional integer `Retry-After` value.
 - `UnifiError::is_retryable()` classifies selected variants; it does not
