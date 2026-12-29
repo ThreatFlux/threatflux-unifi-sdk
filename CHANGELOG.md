@@ -83,9 +83,9 @@ This file records changes that need more context than a commit subject.
 
 ### Fixed
 
-- A path or ID that holds `..`, also in encoded form, can't move a request to
-  another part of the controller's API, and `delete` reports a failure that the
-  controller sends with status 200.
+- A path or ID that holds `..`, also in encoded form, or a full URL can't move a
+  request to another part of the API or to another host, and `delete` reports a
+  failure that the controller sends with status 200.
 - Legacy firewall rules are refused on sites with the zone-based firewall,
   which includes every site from Network 11 on. An empty rule list there is an
   error instead of "no rules", so `diff` and `sync` no longer plan to create
@@ -94,8 +94,8 @@ This file records changes that need more context than a commit subject.
 - `create_rule` retries a rule index of the old range (2000, 4000) as one of the
   current range (20000, 40000) when the controller refuses it, and
   `reorder_rules` keeps to the indexes that the rules already have.
-- `get_events` and `get_alarms` read the system log on controllers without the
-  event and alarm lists.
+- `get_events` and `get_alarms` read the system log, on as many pages as needed,
+  on controllers without the event and alarm lists.
 - `SiteService::list`, `get_stats` and `get_health`, and with it
   `unifi-cli status`, read the paths and shapes that controllers use.
 - `BackupService::download_bytes` replaces `download`, which returned a binary
@@ -126,8 +126,13 @@ This file records changes that need more context than a commit subject.
   condition, which made the rule match all traffic.
 - `sync --prune` no longer deletes WAN and VPN records, which are stored with
   the networks, or firewall rules that a config file can't express.
-- Rolling back creates a record again only if it is gone, not after any failed
-  update.
+- `SyncReport` holds only changes that the controller confirmed. Rolling back
+  goes on after a step that fails, and creates a record again only if it is gone.
+- `sync` pairs records that share a name, such as SRV records or port forwards,
+  one to one. It used to compare them all with the last one, so that an
+  unchanged export could overwrite one and prune another.
+- `sync --prune` deletes networks and firewall groups after the records that may
+  refer to them, and refuses a rule that refers to one it would delete.
 - Writes to UniFi OS consoles send the CSRF token that the console expects. It
   is read from the login header or from the claim inside the `TOKEN` cookie,
   and follows the console's `X-Updated-CSRF-Token` rotation. The SDK used to

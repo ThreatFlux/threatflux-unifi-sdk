@@ -13,7 +13,7 @@ const ZONES_NOT_CONFIGURED: &str = "zone-based-firewall-not-configured";
 
 /// The index of current controllers for one of the range that older ones use.
 pub(crate) fn current_rule_index(index: i32) -> Option<i32> {
-    matches!(index, 2000..=2999 | 4000..=4999).then_some(index * 10)
+    matches!(index, 2000..=2999 | 4000..=4999).then(|| index * 10)
 }
 
 /// Service for managing firewall groups and the legacy firewall rules.
@@ -335,5 +335,20 @@ impl<'a> FirewallService<'a> {
             .with_state_invalid()
             .with_logging(true);
         self.create_rule(&rule).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::current_rule_index;
+
+    #[test]
+    fn only_old_rule_indexes_are_converted() {
+        for (index, current) in [(2000, 20_000), (2999, 29_990), (4000, 40_000), (4999, 49_990)] {
+            assert_eq!(current_rule_index(index), Some(current));
+        }
+        for index in [i32::MIN, -1, 0, 1999, 3000, 3999, 5000, 20_000, i32::MAX] {
+            assert_eq!(current_rule_index(index), None, "{index}");
+        }
     }
 }

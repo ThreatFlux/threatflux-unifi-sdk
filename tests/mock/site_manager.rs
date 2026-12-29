@@ -138,10 +138,42 @@ async fn the_network_api_works_through_the_cloud() {
     assert_eq!(api.info().await.unwrap().application_version, "11.1.65");
     let err = api.site("s1").unwrap().networks().list_all(None).await.unwrap_err();
     assert!(matches!(err, UnifiError::RateLimited { retry_after_secs: Some(20) }), "{err}");
-    assert!(
-        cloud
-            .request::<Value>(threatflux_unifi_sdk::Method::GET, "v1/../x", &[], None)
-            .await
-            .is_err()
-    );
+    // A path can't reach another console.
+    let get = threatflux_unifi_sdk::Method::GET;
+    let err = cloud.console_request::<Value>("h1", get, "../h2/x", &[], None).await.unwrap_err();
+    assert!(matches!(err, UnifiError::InvalidInput(_)), "{err}");
+}
+
+#[tokio::test]
+async fn the_api_key_is_not_sent_to_another_origin() {
+    let server = MockServer::start_async().await;
+    let other = MockServer::start_async().await;
+    let mut anything = Vec::new();
+    for server in [&server, &other] {
+        anything.push(
+            server
+                .mock_async(|when, then| {
+                    when.any_request();
+                    then.status(200).json_body(data(json!([])));
+                })
+                .await,
+        );
+    }
+    let cloud = client(&server);
+    let host = other.address();
+    for path in [
+        format!("http://{host}/v1/hosts"),
+        format!("//{host}/v1/hosts"),
+        format!("///{host}/v1/hosts"),
+        format!("\\{host}/v1/hosts"),
+        format!("/\\{host}/v1/hosts"),
+        format!("\\\\{host}/v1/hosts"),
+    ] {
+        let get = threatflux_unifi_sdk::Method::GET;
+        let err = cloud.request::<Value>(get, &path, &[], None).await.unwrap_err();
+        assert!(matches!(err, UnifiError::InvalidInput(_)), "{path}: {err}");
+    }
+    for mock in anything {
+        mock.assert_calls_async(0).await;
+    }
 }

@@ -2,6 +2,8 @@
 
 use reqwest::Method;
 use serde::de::DeserializeOwned;
+use std::collections::HashSet;
+
 use serde_json::Value;
 use tracing::instrument;
 
@@ -160,8 +162,7 @@ impl<'a> SiteService<'a> {
         let limit = limit.unwrap_or(100);
         let events =
             self.client.get_with_query("stat/event", &[("_limit", limit.to_string())]).await;
-        let query = SystemLogQuery { page_size: limit, ..SystemLogQuery::default() };
-        self.or_system_log(events, &query).await
+        self.or_system_log(events, SystemLogQuery::default(), limit as usize).await
     }
 
     /// Get alarms for the site.
@@ -174,21 +175,37 @@ impl<'a> SiteService<'a> {
             severities: vec!["HIGH".to_string(), "VERY_HIGH".to_string()],
             ..SystemLogQuery::default()
         };
-        self.or_system_log(self.client.get("stat/alarm").await, &query).await
+        self.or_system_log(self.client.get("stat/alarm").await, query, usize::MAX).await
     }
 
+    /// Read up to `limit` entries of the system log if there is no legacy list.
     async fn or_system_log(
         &self,
         legacy: Result<Vec<Value>>,
-        query: &SystemLogQuery,
+        mut query: SystemLogQuery,
+        limit: usize,
     ) -> Result<Vec<Value>> {
-        match legacy {
-            Err(UnifiError::NotFound(_)) => {
-                let page = self.system_log(query).await?;
-                page.data.iter().map(|entry| Ok(serde_json::to_value(entry)?)).collect()
-            }
-            result => result,
+        if !matches!(legacy, Err(UnifiError::NotFound(_))) {
+            return legacy;
         }
+        let mut entries = Vec::new();
+        let mut ids = HashSet::new();
+        // The time range of `query` is fixed, so new entries don't move the pages.
+        while entries.len() < limit {
+            let page = self.system_log(&query).await?;
+            let more = page.has_more(&query);
+            for entry in page.data {
+                if entry.id.as_ref().is_none_or(|id| ids.insert(id.clone())) {
+                    entries.push(serde_json::to_value(entry)?);
+                }
+            }
+            if !more {
+                break;
+            }
+            query.page_number += 1;
+        }
+        entries.truncate(limit);
+        Ok(entries)
     }
 
     /// Search the system log, which replaces events and alarms.

@@ -182,8 +182,27 @@ async fn every_method_reports_errors_the_same_way() {
             then.status(429).header("retry-after", "7");
         })
         .await;
+    server
+        .mock_async(|when, then| {
+            when.method(DELETE).path(format!("{SITE}/rest/user/refused"));
+            then.status(200).json_body(json!({
+                "meta": { "rc": "error", "msg": "api.err.ObjectReferred" }, "data": []
+            }));
+        })
+        .await;
+    server
+        .mock_async(|when, then| {
+            when.method(DELETE).path(format!("{SITE}/rest/user/empty"));
+            then.status(204);
+        })
+        .await;
+    reply(&server, DELETE, format!("{SITE}/rest/user/deleted"), envelope(json!([]))).await;
     let client = connect(&server).await;
 
+    client.delete("rest/user/empty").await.unwrap();
+    client.delete("rest/user/deleted").await.unwrap();
+    let err = client.delete("rest/user/refused").await.unwrap_err();
+    assert!(err.to_string().contains("api.err.ObjectReferred"), "{err}");
     let err = client.delete("rest/user/invalid").await.unwrap_err();
     assert!(err.to_string().contains("api.err.IdInvalid"), "{err}");
     let err = client.get::<Value>("busy").await.unwrap_err();

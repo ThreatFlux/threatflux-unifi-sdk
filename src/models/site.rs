@@ -272,6 +272,16 @@ pub struct SystemLogPage {
     pub total_page_count: u32,
 }
 
+impl SystemLogPage {
+    /// Whether pages follow the one that `query` asked for.
+    pub(crate) fn has_more(&self, query: &SystemLogQuery) -> bool {
+        let next = u64::from(query.page_number) + 1;
+        !self.data.is_empty()
+            && (next < u64::from(self.total_page_count)
+                || next.saturating_mul(u64::from(query.page_size)) < self.total_element_count)
+    }
+}
+
 /// Entry of the system log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemLogEntry {

@@ -78,6 +78,9 @@ async fn ambiguous_or_malformed_overrides_are_not_written() {
     for overrides in [
         json!([{ "port_idx": 1, "unit_id": 1 }, { "port_idx": 1, "unit_id": 2 }]),
         json!({ "1": { "port_idx": 1 } }),
+        json!([{ "port_idx": "1", "poe_mode": "off" }]),
+        json!([{ "port_idx": 1 }, { "port_idx": -2 }]),
+        json!([{ "poe_mode": "off" }]),
     ] {
         let server = unifi_os().await;
         serve_device(&server, overrides).await;

@@ -274,32 +274,36 @@ impl<'a> DeviceService<'a> {
 }
 
 /// Apply `changes` to the override of one port and leave all others untouched.
+///
+/// Fails before any change if an entry can't be tied to a port, because adding
+/// another entry next to it could override the same port twice.
 fn apply_port_changes(
     overrides: &mut Vec<Value>,
     port_idx: u32,
     changes: Map<String, Value>,
 ) -> Result<()> {
-    let is_port =
-        |entry: &Value| entry.get("port_idx").and_then(Value::as_u64) == Some(u64::from(port_idx));
-    match overrides.iter().filter(|entry| is_port(entry)).count() {
-        0 => {
-            let mut entry = Map::new();
-            entry.insert("port_idx".to_string(), Value::from(port_idx));
-            entry.extend(changes);
-            overrides.push(Value::Object(entry));
-        }
-        1 => {
-            if let Some(Value::Object(entry)) = overrides.iter_mut().find(|entry| is_port(entry)) {
-                entry.extend(changes);
-            }
-        }
+    let mut target = None;
+    for (position, entry) in overrides.iter().enumerate() {
+        let index = entry.get("port_idx").and_then(Value::as_u64).ok_or_else(|| {
+            UnifiError::InvalidResponse(
+                "a port override has no numeric port_idx; refusing to replace the list".to_string(),
+            )
+        })?;
         // Stacked switches repeat a port index once per unit.
-        _ => {
+        if index == u64::from(port_idx) && target.replace(position).is_some() {
             return Err(UnifiError::NotSupported(format!(
                 "port {port_idx} has several overrides on this device; \
                  change it in the controller"
             )));
         }
+    }
+    if let Some(Value::Object(entry)) = target.and_then(|position| overrides.get_mut(position)) {
+        entry.extend(changes);
+    } else {
+        let mut entry = Map::new();
+        entry.insert("port_idx".to_string(), Value::from(port_idx));
+        entry.extend(changes);
+        overrides.push(Value::Object(entry));
     }
     Ok(())
 }

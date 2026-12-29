@@ -799,17 +799,21 @@ pub(crate) fn connection_error(error: reqwest::Error) -> UnifiError {
     UnifiError::ConnectionError(message)
 }
 
-/// Join a path to `base`, which starts and ends with a slash.
+/// Join a relative path to `base`, which starts and ends with a slash.
 ///
-/// Fails if the path leaves `base`, for example through `..`, which an ID from
-/// elsewhere could contain.
+/// Fails if the result is not below `base` on the same origin, for example
+/// because of `..` in an ID from elsewhere. Credentials are only sent there.
 pub(crate) fn join_below(url: &Url, base: &str, path: &str) -> Result<Url> {
-    let joined = url.join(&format!("{base}{}", path.trim_start_matches('/')))?;
-    if joined.path().starts_with(base) {
-        Ok(joined)
-    } else {
-        Err(UnifiError::InvalidInput(format!("the path leaves its API: {path}")))
+    let outside = || UnifiError::InvalidInput(format!("not a path of this API: {path}"));
+    let relative = path.strip_prefix('/').unwrap_or(path);
+    if relative.starts_with(['/', '\\']) || Url::parse(relative).is_ok() {
+        return Err(outside());
     }
+    let joined = url.join(&format!("{base}{relative}"))?;
+    if joined.origin() != url.origin() || !joined.path().starts_with(base) {
+        return Err(outside());
+    }
+    Ok(joined)
 }
 
 pub(crate) fn retry_after(headers: &HeaderMap) -> Option<u64> {

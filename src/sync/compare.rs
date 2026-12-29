@@ -57,6 +57,52 @@ impl Desired {
     }
 }
 
+/// What the controller has for a record of the config.
+pub enum Found<T> {
+    Missing,
+    Unchanged(T),
+    Changed { current: T, update: T },
+}
+
+/// Pair the records of a config with those on the controller, one to one.
+///
+/// Names need not be unique, so records that already match are paired first.
+/// `closeness` ranks the others: a higher number is a better match, and 0 is
+/// none. The second list holds the controller's records that are left over.
+pub fn match_records<D, T>(
+    desired: &[D],
+    current: Vec<T>,
+    closeness: impl Fn(&D, &T) -> u8,
+    update: impl Fn(&D, &T) -> Result<Option<T>>,
+) -> Result<(Vec<Found<T>>, Vec<T>)> {
+    let mut candidates = Vec::new();
+    for (row, desired) in desired.iter().enumerate() {
+        for (column, current) in current.iter().enumerate() {
+            let closeness = closeness(desired, current);
+            if closeness > 0 {
+                let update = update(desired, current)?;
+                candidates.push((update.is_none(), closeness, row, column, update));
+            }
+        }
+    }
+    // The sort is stable, so equal matches keep the order of both lists.
+    candidates.sort_by_key(|(same, closeness, ..)| std::cmp::Reverse((*same, *closeness)));
+
+    let mut current: Vec<Option<T>> = current.into_iter().map(Some).collect();
+    let mut found: Vec<Found<T>> = desired.iter().map(|_| Found::Missing).collect();
+    for (_, _, row, column, update) in candidates {
+        if matches!(found[row], Found::Missing)
+            && let Some(current) = current[column].take()
+        {
+            found[row] = match update {
+                None => Found::Unchanged(current),
+                Some(update) => Found::Changed { current, update },
+            };
+        }
+    }
+    Ok((found, current.into_iter().flatten().collect()))
+}
+
 /// Whether a value means "not set". Controllers leave such fields out or send
 /// them empty.
 fn is_unset(value: &Value) -> bool {
@@ -113,6 +159,36 @@ mod tests {
 
     fn update(desired: &Value, current: &Value) -> Option<Value> {
         Desired::new(desired).unwrap().update(current).unwrap()
+    }
+
+    #[test]
+    fn records_are_paired_one_to_one() {
+        let pairs = |desired: &[(&str, u8)], current: &[(&'static str, u8)]| {
+            let (found, rest) = match_records(
+                desired,
+                current.to_vec(),
+                |desired, current| u8::from(desired.0 == current.0),
+                |desired, current| Ok((desired.1 != current.1).then_some((current.0, desired.1))),
+            )
+            .unwrap();
+            let found: Vec<String> = found
+                .into_iter()
+                .map(|found| match found {
+                    Found::Missing => "missing".to_string(),
+                    Found::Unchanged(record) => format!("same {}", record.1),
+                    Found::Changed { current, update } => format!("{} to {}", current.1, update.1),
+                })
+                .collect();
+            (found, rest)
+        };
+        // The same two records in either order are no change.
+        let (found, rest) = pairs(&[("a", 1), ("a", 2)], &[("a", 2), ("a", 1)]);
+        assert_eq!(found, ["same 1", "same 2"]);
+        assert_eq!(rest.len(), 0);
+        // A changed record takes the one that no other record matches.
+        let (found, rest) = pairs(&[("a", 3), ("a", 1), ("b", 1)], &[("a", 1), ("a", 2), ("c", 1)]);
+        assert_eq!(found, ["2 to 3", "same 1", "missing"]);
+        assert_eq!(rest, [("c", 1)]);
     }
 
     #[test]

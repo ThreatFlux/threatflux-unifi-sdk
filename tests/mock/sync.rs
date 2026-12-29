@@ -1,4 +1,5 @@
 use super::*;
+use threatflux_unifi_sdk::UnifiError;
 use threatflux_unifi_sdk::config::UnifiDeclarativeConfig;
 use threatflux_unifi_sdk::sync::{
     ResourceKind, SyncAction, SyncOptions, SyncReport, apply, apply_into, diff, export_config,
@@ -333,4 +334,162 @@ async fn vpn_settings_that_the_config_leaves_out_stay() {
     assert!(plan.changes.is_empty(), "{:?}", plan.changes);
     let plan = diff(&client, &vpn("Tablet")).await.unwrap();
     assert_eq!(actions(&plan.changes), [(ResourceKind::WireGuardPeer, SyncAction::Create)]);
+}
+
+const APPLY_AND_PRUNE: SyncOptions = SyncOptions { dry_run: false, prune: true };
+
+/// Count every write to the site's collections.
+async fn writes(server: &MockServer) -> httpmock::Mock<'_> {
+    server
+        .mock_async(|when, then| {
+            when.is_true(|request| {
+                !matches!(request.method_str(), "GET") && !request.uri_str().contains("/auth/")
+            });
+            then.status(200).json_body(envelope(json!([])));
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_rule_cannot_refer_to_what_the_sync_deletes() {
+    let server = unifi_os().await;
+    version(&server, "8.6.9").await;
+    list(&server, "networkconf", networks()).await;
+    let group = json!({ "_id": "g1", "name": "Old", "group_type": "address-group",
+                        "group_members": ["10.0.0.9"] });
+    list(&server, "firewallgroup", json!([group])).await;
+    list(&server, "firewallrule", json!([])).await;
+    let writes = writes(&server).await;
+    let client = connect(&server).await;
+    for (rule, name) in [
+        (json!({ "name": "r", "enabled": true, "src_network": "LAN" }), "LAN"),
+        (json!({ "name": "r", "enabled": true, "src_network": "lan" }), "lan"),
+        (json!({ "name": "r", "enabled": true, "src_firewallgroup": ["Old"] }), "Old"),
+    ] {
+        let config = config(json!({
+            "networks": [{ "name": "New", "subnet": "10.1.0.1/24" }],
+            "firewall": { "lan_in": [rule] }
+        }));
+        let mut report = SyncReport::default();
+        let err = apply_into(&client, &config, APPLY_AND_PRUNE, &mut report).await.unwrap_err();
+        assert!(matches!(err, UnifiError::InvalidInput(_)), "{err}");
+        assert!(err.to_string().contains(name), "{err}");
+        assert!(report.changes.is_empty());
+    }
+    writes.assert_calls_async(0).await;
+}
+
+#[tokio::test]
+async fn only_confirmed_changes_are_undone() {
+    let server = unifi_os().await;
+    let network = |id: &str, name: &str| json!({ "_id": id, "name": name, "purpose": "corporate", "ip_subnet": "10.0.0.1/24" });
+    list(&server, "networkconf", json!([network("n1", "One"), network("n2", "Two")])).await;
+    list(&server, "firewallgroup", json!([])).await;
+    let put = |id: &'static str, body: Value, answer: Value| {
+        server.mock_async(move |when, then| {
+            when.method(PUT)
+                .path(format!("{SITE}/rest/networkconf/{id}"))
+                .json_body_includes(body.to_string());
+            then.status(200).json_body(answer);
+        })
+    };
+    let refused = json!({ "meta": { "rc": "error", "msg": "api.err.InvalidPayload" }, "data": [] });
+    let first =
+        put("n1", json!({ "ip_subnet": "10.1.0.1/24" }), envelope(json!([network("n1", "One")])))
+            .await;
+    let second = put("n2", json!({}), refused).await;
+    let undo =
+        put("n1", json!({ "ip_subnet": "10.0.0.1/24" }), envelope(json!([network("n1", "One")])))
+            .await;
+    let client = connect(&server).await;
+    let config = config(json!({ "networks": [
+        { "name": "One", "subnet": "10.1.0.1/24" }, { "name": "Two", "subnet": "10.2.0.1/24" }
+    ] }));
+
+    let mut report = SyncReport::default();
+    let err = apply_into(&client, &config, APPLY, &mut report).await.unwrap_err();
+    assert!(err.to_string().contains("api.err.InvalidPayload"), "{err}");
+    assert_eq!(actions(&report.changes), [(ResourceKind::Network, SyncAction::Update)]);
+    assert_eq!(report.changes[0].name, "One");
+    assert_eq!(report.rollback.len(), 1);
+    report.rollback(&client).await.unwrap();
+    first.assert_calls_async(1).await;
+    second.assert_calls_async(1).await;
+    undo.assert_calls_async(1).await;
+}
+
+#[tokio::test]
+async fn a_refused_deletion_is_not_reported_as_done() {
+    let server = unifi_os().await;
+    list(&server, "networkconf", json!([])).await;
+    let group = json!({ "_id": "g1", "name": "Old", "group_type": "address-group",
+                        "group_members": [] });
+    list(&server, "firewallgroup", json!([group])).await;
+    version(&server, "11.1.65").await;
+    list(&server, "firewallrule", json!([])).await;
+    list(&server, "portforward", json!([])).await;
+    list(&server, "user", json!([])).await;
+    reply(&server, GET, format!("{SITE_V2}/trafficrules"), json!([])).await;
+    let delete = server
+        .mock_async(|when, then| {
+            when.method(DELETE).path(format!("{SITE}/rest/firewallgroup/g1"));
+            then.status(200).json_body(json!({
+                "meta": { "rc": "error", "msg": "api.err.ObjectReferred" }, "data": []
+            }));
+        })
+        .await;
+    let client = connect(&server).await;
+    let mut report = SyncReport::default();
+    let err =
+        apply_into(&client, &config(json!({})), APPLY_AND_PRUNE, &mut report).await.unwrap_err();
+    assert!(err.to_string().contains("api.err.ObjectReferred"), "{err}");
+    assert!(report.changes.is_empty() && report.rollback.is_empty());
+    delete.assert_calls_async(1).await;
+}
+
+#[tokio::test]
+async fn records_that_share_a_name_are_kept_apart() {
+    let srv = |id: &str, port: u16| {
+        json!({ "_id": id, "enabled": true, "key": "_sip._tcp.lan", "record_type": "SRV",
+                "value": "pbx.lan", "port": port, "priority": 10, "weight": 5, "ttl": 300 })
+    };
+    let forward = |id: &str, port: &str| {
+        json!({ "_id": id, "name": "web", "enabled": true, "dst_port": port, "fwd": "10.0.0.2",
+                "fwd_port": port, "proto": "tcp", "pfwd_interface": "wan", "src": "any" })
+    };
+    for reversed in [false, true] {
+        let server = unifi_os().await;
+        list(&server, "networkconf", json!([])).await;
+        list(&server, "firewallgroup", json!([])).await;
+        version(&server, "11.1.65").await;
+        list(&server, "firewallrule", json!([])).await;
+        list(&server, "user", json!([])).await;
+        reply(&server, GET, format!("{SITE_V2}/trafficrules"), json!([])).await;
+        let forwards = json!([forward("p1", "80"), forward("p2", "443")]);
+        list(&server, "portforward", forwards).await;
+        let records = json!([srv("d1", 5060), srv("d2", 5061)]);
+        reply(&server, GET, format!("{SITE_V2}/static-dns"), records).await;
+        let writes = writes(&server).await;
+        let client = connect(&server).await;
+
+        let mut ports = [5060, 5061];
+        let mut web = ["80", "443"];
+        if reversed {
+            ports.reverse();
+            web.reverse();
+        }
+        let config = config(json!({
+            "dns": { "records": ports.map(|port| json!({
+                "key": "_sip._tcp.lan", "record_type": "SRV", "value": "pbx.lan", "port": port,
+                "priority": 10, "weight": 5, "ttl": 300
+            })) },
+            "port_forward": web.map(|port| json!({
+                "name": "web", "enabled": true, "dst_port": port, "fwd": "10.0.0.2",
+                "fwd_port": port, "proto": "tcp"
+            }))
+        }));
+        let report = apply(&client, &config, APPLY_AND_PRUNE).await.unwrap();
+        assert!(report.changes.is_empty(), "{:?}", report.changes);
+        writes.assert_calls_async(0).await;
+    }
 }

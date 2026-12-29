@@ -4,11 +4,13 @@ mod compare;
 
 use std::collections::{HashMap, HashSet};
 
+use serde::Serialize;
 use tracing::warn;
 
 use crate::client::UnifiClient;
 use crate::config::schema::{
-    ClientsConfig, DnsConfig, FirewallRuleConfig, NetworkConfig, TrafficRuleConfig,
+    ClientGroupConfig, ClientsConfig, DnsConfig, DnsRecordConfig, FirewallGroupConfig,
+    FirewallRuleConfig, NetworkConfig, PortForwardConfig, TrafficRuleConfig,
     UnifiDeclarativeConfig, WireGuardConfig,
 };
 use crate::error::{Result, UnifiError};
@@ -24,7 +26,7 @@ use crate::services::{
 };
 use crate::types::{FirewallRuleset, NetworkPurpose};
 
-use self::compare::Desired;
+use self::compare::{Desired, Found, match_records};
 
 /// Sync action types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +87,8 @@ pub enum RollbackAction {
 }
 
 /// Sync report containing changes and rollback info.
+///
+/// After an apply, both lists hold only changes that the controller confirmed.
 #[derive(Debug, Default)]
 pub struct SyncReport {
     pub changes: Vec<SyncChange>,
@@ -93,12 +97,88 @@ pub struct SyncReport {
 
 impl SyncReport {
     /// Roll back applied changes (best-effort).
+    ///
+    /// A step that fails does not stop the others. The first error is returned.
     pub async fn rollback(&self, client: &UnifiClient) -> Result<()> {
+        let mut result = Ok(());
         for action in self.rollback.iter().rev() {
-            apply_rollback_action(client, action).await?;
+            if let Err(error) = apply_rollback_action(client, action).await {
+                warn!("Could not undo a change: {error}");
+                result = result.and(Err(error));
+            }
         }
+        result
+    }
+
+    /// Plan an update, or make it and record it once it succeeded.
+    async fn update<T: Serialize + Sync, R: Send>(
+        &mut self,
+        options: SyncOptions,
+        change: SyncChange,
+        current: &T,
+        write: impl Future<Output = Result<R>> + Send,
+    ) -> Result<()> {
+        let undo = RollbackAction::Upsert {
+            resource: change.resource,
+            payload: serde_json::to_value(current)?,
+        };
+        self.make(options, change, undo, write).await
+    }
+
+    /// Plan a deletion, or make it and record it once it succeeded.
+    async fn delete<T: Serialize + Sync>(
+        &mut self,
+        options: SyncOptions,
+        change: SyncChange,
+        current: &T,
+        write: impl Future<Output = Result<()>> + Send,
+    ) -> Result<()> {
+        self.update(options, change, current, write).await
+    }
+
+    async fn make<R: Send>(
+        &mut self,
+        options: SyncOptions,
+        change: SyncChange,
+        undo: RollbackAction,
+        write: impl Future<Output = Result<R>> + Send,
+    ) -> Result<()> {
+        if !options.dry_run {
+            write.await?;
+            self.rollback.push(undo);
+        }
+        self.changes.push(change);
         Ok(())
     }
+
+    /// Plan a new record, or create it and return its ID.
+    async fn create(
+        &mut self,
+        options: SyncOptions,
+        change: SyncChange,
+        write: impl Future<Output = Result<Option<String>>> + Send,
+    ) -> Result<Option<String>> {
+        let mut created = None;
+        if !options.dry_run {
+            created = write.await?;
+            if let Some(id) = created.clone() {
+                self.rollback.push(RollbackAction::Delete { resource: change.resource, id });
+            }
+        }
+        self.changes.push(change);
+        Ok(created)
+    }
+}
+
+fn change(resource: ResourceKind, action: SyncAction, name: &str) -> SyncChange {
+    SyncChange { resource, name: name.to_string(), action, details: None }
+}
+
+/// The ID that a write needs.
+fn record_id<'a>(id: Option<&'a String>, name: &str) -> Result<&'a str> {
+    id.map(String::as_str).ok_or_else(|| {
+        UnifiError::InvalidResponse(format!("the controller sent {name:?} without an ID"))
+    })
 }
 
 /// Compute a diff plan without applying changes.
@@ -124,7 +204,10 @@ pub async fn apply(
 
 /// Apply configuration changes, recording them in `report` as they are made.
 ///
-/// If this fails, `report` still holds what was changed and how to undo it.
+/// If this fails, `report` still holds what was changed and how to undo it. The
+/// change that failed is not in it. If that request got no reply, for example
+/// because of a timeout, the controller may have made the change all the same.
+///
 /// Every section is planned first, so a section that can't be read or is
 /// invalid fails before anything is written.
 pub async fn apply_into(
@@ -150,8 +233,9 @@ async fn apply_all(
         // Before anything is written: these rules would not take effect.
         FirewallService::new(client).require_legacy_firewall().await?;
     }
-    let networks = sync_networks(client, config, options, report).await?;
-    let firewall_groups = sync_firewall_groups(client, config, options, report).await?;
+    let (networks, old_networks) = sync_networks(client, config, options, report).await?;
+    let (firewall_groups, old_groups) =
+        sync_firewall_groups(client, config, options, report).await?;
     sync_firewall_rules(client, config, options, report, &networks, &firewall_groups).await?;
     sync_port_forwards(client, config, options, report).await?;
     sync_traffic_rules(client, config, options, report, &networks).await?;
@@ -160,6 +244,9 @@ async fn apply_all(
     sync_dns(client, config, options, report).await?;
     sync_client_groups(client, config, options, report).await?;
     sync_blocked_clients(client, config.clients.as_ref(), options, report).await?;
+    // Last, because records changed above may have referred to them.
+    prune_firewall_groups(client, old_groups, options, report).await?;
+    prune_networks(client, old_networks, options, report).await?;
     Ok(())
 }
 
@@ -186,7 +273,7 @@ fn check_reference(
         return Ok(());
     }
     Err(UnifiError::InvalidInput(format!(
-        "{owner} refers to {kind} {name:?}, which does not exist"
+        "{owner} refers to {kind} {name:?}, which does not exist or would be deleted"
     )))
 }
 
@@ -219,88 +306,76 @@ fn desired_network(config: &NetworkConfig, model: &Network) -> Result<Desired> {
     Ok(Desired::new(model)?.without(&defaults))
 }
 
+/// Names and IDs that a rule can refer to, and records to prune in the end.
+type References<T> = (HashMap<String, String>, Vec<T>);
+
+/// Leave out records that are about to be deleted.
+fn drop_references<'a>(
+    ids: &mut HashMap<String, String>,
+    pruned: impl Iterator<Item = Option<&'a String>>,
+) {
+    let pruned: HashSet<&String> = pruned.flatten().collect();
+    ids.retain(|_, id| !pruned.contains(id));
+}
+
 async fn sync_networks(
     client: &UnifiClient,
     config: &UnifiDeclarativeConfig,
     options: SyncOptions,
     report: &mut SyncReport,
-) -> Result<HashMap<String, String>> {
+) -> Result<References<Network>> {
     let service = NetworkService::new(client);
     let existing = service.list().await?;
-    let mut id_map =
+    let mut ids =
         reference_ids(existing.iter().map(|network| (&network.name, network.id.as_ref())));
-    let by_name: HashMap<String, Network> =
-        existing.into_iter().map(|n| (n.name.clone(), n)).collect();
+    let models: Vec<(&NetworkConfig, Network)> =
+        config.networks.iter().map(|network| (network, network.to_model())).collect();
+    let (found, mut rest) = match_records(
+        &models,
+        existing,
+        |(_, desired), current| u8::from(desired.name == current.name),
+        |(config, desired), current| desired_network(config, desired)?.update(current),
+    )?;
 
-    let mut seen = HashSet::new();
-
-    for desired in &config.networks {
-        let desired_model = desired.to_model();
-        if let Some(current) = by_name.get(&desired.name) {
-            seen.insert(current.name.clone());
-            if let Some(update) = desired_network(desired, &desired_model)?.update(current)? {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::Network,
-                    name: desired.name.clone(),
-                    action: SyncAction::Update,
-                    details: None,
-                });
-                if !options.dry_run
-                    && let Some(id) = current.id.clone()
-                {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::Network,
-                        payload: serde_json::to_value(current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.update(&id, &update).await?;
-                }
+    for ((_, desired), found) in models.iter().zip(found) {
+        match found {
+            Found::Unchanged(_) => {}
+            Found::Changed { current, update } => {
+                let change = change(ResourceKind::Network, SyncAction::Update, &desired.name);
+                let id = record_id(current.id.as_ref(), &desired.name)?;
+                report.update(options, change, &current, service.update(id, &update)).await?;
             }
-        } else {
-            report.changes.push(SyncChange {
-                resource: ResourceKind::Network,
-                name: desired.name.clone(),
-                action: SyncAction::Create,
-                details: None,
-            });
-            if options.dry_run {
-                // Later sections may refer to it; nothing is sent.
-                id_map.insert(desired.name.clone(), desired.name.clone());
-            } else {
-                let created = service.create(&desired_model).await?;
-                if let Some(id) = created.id {
-                    id_map.insert(desired.name.clone(), id.clone());
-                    report
-                        .rollback
-                        .push(RollbackAction::Delete { resource: ResourceKind::Network, id });
+            Found::Missing => {
+                let change = change(ResourceKind::Network, SyncAction::Create, &desired.name);
+                let create = async { Ok(service.create(desired).await?.id) };
+                let id = report.create(options, change, create).await?;
+                // A plan has no ID yet; later sections only check the name.
+                if let Some(id) = id.or_else(|| options.dry_run.then(|| desired.name.clone())) {
+                    ids.insert(desired.name.clone(), id);
                 }
             }
         }
     }
 
-    if options.prune {
-        for (name, current) in by_name {
-            if !seen.contains(&name)
-                && is_local_network(current.purpose)
-                && let Some(id) = current.id.clone()
-            {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::Network,
-                    name: name.clone(),
-                    action: SyncAction::Delete,
-                    details: None,
-                });
-                if !options.dry_run {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::Network,
-                        payload: serde_json::to_value(&current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.delete(&id).await?;
-                }
-            }
+    rest.retain(|network| options.prune && is_local_network(network.purpose));
+    drop_references(&mut ids, rest.iter().map(|network| network.id.as_ref()));
+    Ok((ids, rest))
+}
+
+async fn prune_networks(
+    client: &UnifiClient,
+    networks: Vec<Network>,
+    options: SyncOptions,
+    report: &mut SyncReport,
+) -> Result<()> {
+    let service = NetworkService::new(client);
+    for current in networks {
+        if let Some(id) = &current.id {
+            let change = change(ResourceKind::Network, SyncAction::Delete, &current.name);
+            report.delete(options, change, &current, service.delete(id)).await?;
         }
     }
-
-    Ok(id_map)
+    Ok(())
 }
 
 async fn sync_firewall_groups(
@@ -308,80 +383,59 @@ async fn sync_firewall_groups(
     config: &UnifiDeclarativeConfig,
     options: SyncOptions,
     report: &mut SyncReport,
-) -> Result<HashMap<String, String>> {
+) -> Result<References<FirewallGroup>> {
     let service = FirewallService::new(client);
     let existing = service.list_groups().await?;
-    let mut id_map = reference_ids(existing.iter().map(|group| (&group.name, group.id.as_ref())));
-    let by_name: HashMap<String, FirewallGroup> =
-        existing.into_iter().map(|g| (g.name.clone(), g)).collect();
-    let mut seen = HashSet::new();
+    let mut ids = reference_ids(existing.iter().map(|group| (&group.name, group.id.as_ref())));
+    let models: Vec<FirewallGroup> =
+        config.firewall_groups.iter().map(FirewallGroupConfig::to_model).collect();
+    let (found, mut rest) = match_records(
+        &models,
+        existing,
+        |desired, current| u8::from(desired.name == current.name),
+        |desired, current| Desired::new(desired)?.update(current),
+    )?;
 
-    for desired in &config.firewall_groups {
-        let desired_model = desired.to_model();
-        if let Some(current) = by_name.get(&desired.name) {
-            seen.insert(current.name.clone());
-            if let Some(update) = Desired::new(&desired_model)?.update(current)? {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::FirewallGroup,
-                    name: desired.name.clone(),
-                    action: SyncAction::Update,
-                    details: None,
-                });
-                if !options.dry_run
-                    && let Some(id) = current.id.clone()
-                {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::FirewallGroup,
-                        payload: serde_json::to_value(current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.update_group(&id, &update).await?;
-                }
+    for (desired, found) in models.iter().zip(found) {
+        match found {
+            Found::Unchanged(_) => {}
+            Found::Changed { current, update } => {
+                let change = change(ResourceKind::FirewallGroup, SyncAction::Update, &desired.name);
+                let id = record_id(current.id.as_ref(), &desired.name)?;
+                let write = service.update_group(id, &update);
+                report.update(options, change, &current, write).await?;
             }
-        } else {
-            report.changes.push(SyncChange {
-                resource: ResourceKind::FirewallGroup,
-                name: desired.name.clone(),
-                action: SyncAction::Create,
-                details: None,
-            });
-            if options.dry_run {
-                // Later sections may refer to it; nothing is sent.
-                id_map.insert(desired.name.clone(), desired.name.clone());
-            } else {
-                let created = service.create_group(&desired_model).await?;
-                if let Some(id) = created.id {
-                    id_map.insert(desired.name.clone(), id.clone());
-                    report
-                        .rollback
-                        .push(RollbackAction::Delete { resource: ResourceKind::FirewallGroup, id });
+            Found::Missing => {
+                let change = change(ResourceKind::FirewallGroup, SyncAction::Create, &desired.name);
+                let create = async { Ok(service.create_group(desired).await?.id) };
+                let id = report.create(options, change, create).await?;
+                // A plan has no ID yet; later sections only check the name.
+                if let Some(id) = id.or_else(|| options.dry_run.then(|| desired.name.clone())) {
+                    ids.insert(desired.name.clone(), id);
                 }
             }
         }
     }
 
-    if options.prune {
-        for (name, current) in by_name {
-            if !seen.contains(&name)
-                && let Some(id) = current.id.clone()
-            {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::FirewallGroup,
-                    name: name.clone(),
-                    action: SyncAction::Delete,
-                    details: None,
-                });
-                if !options.dry_run {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::FirewallGroup,
-                        payload: serde_json::to_value(&current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.delete_group(&id).await?;
-                }
-            }
+    rest.retain(|_| options.prune);
+    drop_references(&mut ids, rest.iter().map(|group| group.id.as_ref()));
+    Ok((ids, rest))
+}
+
+async fn prune_firewall_groups(
+    client: &UnifiClient,
+    groups: Vec<FirewallGroup>,
+    options: SyncOptions,
+    report: &mut SyncReport,
+) -> Result<()> {
+    let service = FirewallService::new(client);
+    for current in groups {
+        if let Some(id) = &current.id {
+            let change = change(ResourceKind::FirewallGroup, SyncAction::Delete, &current.name);
+            report.delete(options, change, &current, service.delete_group(id)).await?;
         }
     }
-
-    Ok(id_map)
+    Ok(())
 }
 
 /// Rulesets that a config file has a list for.
@@ -460,76 +514,52 @@ async fn sync_firewall_rules(
         Err(UnifiError::NotSupported(_)) if desired_rules.is_empty() => return Ok(()),
         Err(error) => return Err(error),
     };
-    let mut by_key: HashMap<String, FirewallRule> = HashMap::new();
     // A config can't hold rules of other rulesets, so they are left alone.
-    for rule in existing.into_iter().filter(|rule| CONFIG_RULESETS.contains(&rule.ruleset)) {
-        let key = format!("{}::{}", rule.ruleset, rule.name);
-        by_key.insert(key, rule);
+    let existing = existing
+        .into_iter()
+        .filter(|rule| CONFIG_RULESETS.contains(&rule.ruleset))
+        .collect::<Vec<_>>();
+    let mut models = Vec::new();
+    for (ruleset, rule) in desired_rules {
+        check_rule_references(rule, network_ids, group_ids)?;
+        models.push((rule, rule.to_model(ruleset, network_ids, group_ids)));
     }
+    let (found, rest) = match_records(
+        &models,
+        existing,
+        |(_, desired), current| {
+            u8::from(desired.name == current.name && desired.ruleset == current.ruleset)
+        },
+        |(config, desired), current| {
+            desired_rule(config, desired.clone(), current)?.update(current)
+        },
+    )?;
+    let change = |action, rule: &FirewallRule| SyncChange {
+        details: Some(rule.ruleset.to_string()),
+        ..change(ResourceKind::FirewallRule, action, &rule.name)
+    };
 
-    let mut seen = HashSet::new();
-
-    for (ruleset, rule_cfg) in desired_rules {
-        check_rule_references(rule_cfg, network_ids, group_ids)?;
-        let desired_model = rule_cfg.to_model(ruleset, network_ids, group_ids);
-        let key = format!("{}::{}", ruleset, rule_cfg.name);
-        if let Some(current) = by_key.get(&key) {
-            seen.insert(key.clone());
-            if let Some(update) =
-                desired_rule(rule_cfg, desired_model.clone(), current)?.update(current)?
-            {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::FirewallRule,
-                    name: rule_cfg.name.clone(),
-                    action: SyncAction::Update,
-                    details: Some(ruleset.to_string()),
-                });
-                if !options.dry_run
-                    && let Some(id) = current.id.clone()
-                {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::FirewallRule,
-                        payload: serde_json::to_value(current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.update_rule(&id, &update).await?;
-                }
+    for ((_, desired), found) in models.iter().zip(found) {
+        match found {
+            Found::Unchanged(_) => {}
+            Found::Changed { current, update } => {
+                let change = change(SyncAction::Update, desired);
+                let id = record_id(current.id.as_ref(), &desired.name)?;
+                report.update(options, change, &current, service.update_rule(id, &update)).await?;
             }
-        } else {
-            report.changes.push(SyncChange {
-                resource: ResourceKind::FirewallRule,
-                name: rule_cfg.name.clone(),
-                action: SyncAction::Create,
-                details: Some(ruleset.to_string()),
-            });
-            if !options.dry_run {
-                let created = service.create_legacy_rule(&desired_model).await?;
-                if let Some(id) = created.id {
-                    report
-                        .rollback
-                        .push(RollbackAction::Delete { resource: ResourceKind::FirewallRule, id });
-                }
+            Found::Missing => {
+                let change = change(SyncAction::Create, desired);
+                let create = async { Ok(service.create_legacy_rule(desired).await?.id) };
+                report.create(options, change, create).await?;
             }
         }
     }
 
     if options.prune {
-        for (key, current) in by_key {
-            if !seen.contains(&key)
-                && let Some(id) = current.id.clone()
-            {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::FirewallRule,
-                    name: current.name.clone(),
-                    action: SyncAction::Delete,
-                    details: Some(current.ruleset.to_string()),
-                });
-                if !options.dry_run {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::FirewallRule,
-                        payload: serde_json::to_value(&current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.delete_rule(&id).await?;
-                }
+        for current in rest {
+            if let Some(id) = &current.id {
+                let change = change(SyncAction::Delete, &current);
+                report.delete(options, change, &current, service.delete_rule(id)).await?;
             }
         }
     }
@@ -548,71 +578,40 @@ async fn sync_port_forwards(
     }
     let service = PortForwardService::new(client);
     let existing = service.list().await?;
-    let by_name: HashMap<String, PortForward> =
-        existing.into_iter().map(|pf| (pf.name.clone(), pf)).collect();
-    let mut seen = HashSet::new();
+    let models: Vec<(&PortForwardConfig, PortForward)> =
+        config.port_forward.iter().map(|forward| (forward, forward.to_model())).collect();
+    let (found, rest) = match_records(
+        &models,
+        existing,
+        |(_, desired), current| u8::from(desired.name == current.name),
+        |(config, desired), current| {
+            let unmanaged: &[&str] =
+                if config.pfwd_interface.is_none() { &["pfwd_interface"] } else { &[] };
+            Desired::new(desired)?.without(unmanaged).update(current)
+        },
+    )?;
 
-    for desired in &config.port_forward {
-        let desired_model = desired.to_model();
-        let unmanaged: &[&str] =
-            if desired.pfwd_interface.is_none() { &["pfwd_interface"] } else { &[] };
-        if let Some(current) = by_name.get(&desired.name) {
-            seen.insert(current.name.clone());
-            if let Some(update) =
-                Desired::new(&desired_model)?.without(unmanaged).update(current)?
-            {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::PortForward,
-                    name: desired.name.clone(),
-                    action: SyncAction::Update,
-                    details: None,
-                });
-                if !options.dry_run
-                    && let Some(id) = current.id.clone()
-                {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::PortForward,
-                        payload: serde_json::to_value(current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.update(&id, &update).await?;
-                }
+    for ((_, desired), found) in models.iter().zip(found) {
+        match found {
+            Found::Unchanged(_) => {}
+            Found::Changed { current, update } => {
+                let change = change(ResourceKind::PortForward, SyncAction::Update, &desired.name);
+                let id = record_id(current.id.as_ref(), &desired.name)?;
+                report.update(options, change, &current, service.update(id, &update)).await?;
             }
-        } else {
-            report.changes.push(SyncChange {
-                resource: ResourceKind::PortForward,
-                name: desired.name.clone(),
-                action: SyncAction::Create,
-                details: None,
-            });
-            if !options.dry_run {
-                let created = service.create(&desired_model).await?;
-                if let Some(id) = created.id {
-                    report
-                        .rollback
-                        .push(RollbackAction::Delete { resource: ResourceKind::PortForward, id });
-                }
+            Found::Missing => {
+                let change = change(ResourceKind::PortForward, SyncAction::Create, &desired.name);
+                let create = async { Ok(service.create(desired).await?.id) };
+                report.create(options, change, create).await?;
             }
         }
     }
 
     if options.prune {
-        for (name, current) in by_name {
-            if !seen.contains(&name)
-                && let Some(id) = current.id.clone()
-            {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::PortForward,
-                    name: name.clone(),
-                    action: SyncAction::Delete,
-                    details: None,
-                });
-                if !options.dry_run {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::PortForward,
-                        payload: serde_json::to_value(&current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.delete(&id).await?;
-                }
+        for current in rest {
+            if let Some(id) = &current.id {
+                let change = change(ResourceKind::PortForward, SyncAction::Delete, &current.name);
+                report.delete(options, change, &current, service.delete(id)).await?;
             }
         }
     }
@@ -632,12 +631,48 @@ async fn sync_traffic_rules(
     }
     let service = TrafficService::new(client);
     let existing = service.list().await?;
-    let by_desc: HashMap<String, TrafficRule> =
-        existing.into_iter().map(|rule| (rule.description.clone(), rule)).collect();
+    let models = config
+        .traffic_rules
+        .iter()
+        .map(|rule| traffic_rule_model(rule, network_ids))
+        .collect::<Result<Vec<_>>>()?;
+    let (found, mut rest) = match_records(
+        &models,
+        existing,
+        |desired, current| u8::from(desired.description == current.description),
+        |desired, current| Desired::new(desired)?.update(current),
+    )?;
 
-    let seen =
-        upsert_traffic_rules(&service, config, options, report, &by_desc, network_ids).await?;
-    prune_traffic_rules(&service, options, report, &by_desc, &seen).await?;
+    for (desired, found) in models.iter().zip(found) {
+        match found {
+            Found::Unchanged(_) => {}
+            Found::Changed { current, update } => {
+                let change =
+                    change(ResourceKind::TrafficRule, SyncAction::Update, &desired.description);
+                let id = record_id(current.id.as_ref(), &desired.description)?;
+                report.update(options, change, &current, service.update(id, &update)).await?;
+            }
+            Found::Missing => {
+                let change =
+                    change(ResourceKind::TrafficRule, SyncAction::Create, &desired.description);
+                let create = async { Ok(service.create(desired).await?.id) };
+                report.create(options, change, create).await?;
+            }
+        }
+    }
+
+    // Leave rules alone that a config can't hold.
+    rest.retain(|rule| traffic_rule_config(rule, &HashMap::new()).is_some());
+    if options.prune {
+        for current in rest {
+            if let Some(id) = &current.id {
+                let change =
+                    change(ResourceKind::TrafficRule, SyncAction::Delete, &current.description);
+                report.delete(options, change, &current, service.delete(id)).await?;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -654,90 +689,6 @@ fn traffic_rule_model(
         }
     }
     Ok(rule)
-}
-
-async fn upsert_traffic_rules(
-    service: &TrafficService<'_>,
-    config: &UnifiDeclarativeConfig,
-    options: SyncOptions,
-    report: &mut SyncReport,
-    by_desc: &HashMap<String, TrafficRule>,
-    network_ids: &HashMap<String, String>,
-) -> Result<HashSet<String>> {
-    let mut seen = HashSet::new();
-    for desired in &config.traffic_rules {
-        let desired_model = traffic_rule_model(desired, network_ids)?;
-        if let Some(current) = by_desc.get(&desired.description) {
-            seen.insert(current.description.clone());
-            if let Some(update) = Desired::new(&desired_model)?.update(current)? {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::TrafficRule,
-                    name: desired.description.clone(),
-                    action: SyncAction::Update,
-                    details: None,
-                });
-                if !options.dry_run
-                    && let Some(id) = current.id.clone()
-                {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::TrafficRule,
-                        payload: serde_json::to_value(current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.update(&id, &update).await?;
-                }
-            }
-        } else {
-            report.changes.push(SyncChange {
-                resource: ResourceKind::TrafficRule,
-                name: desired.description.clone(),
-                action: SyncAction::Create,
-                details: None,
-            });
-            if !options.dry_run {
-                let created = service.create(&desired_model).await?;
-                if let Some(id) = created.id {
-                    report
-                        .rollback
-                        .push(RollbackAction::Delete { resource: ResourceKind::TrafficRule, id });
-                }
-            }
-        }
-    }
-    Ok(seen)
-}
-
-async fn prune_traffic_rules(
-    service: &TrafficService<'_>,
-    options: SyncOptions,
-    report: &mut SyncReport,
-    by_desc: &HashMap<String, TrafficRule>,
-    seen: &HashSet<String>,
-) -> Result<()> {
-    if !options.prune {
-        return Ok(());
-    }
-    for (desc, current) in by_desc {
-        if !seen.contains(desc)
-            // Leave rules alone that a config can't hold.
-            && traffic_rule_config(current, &HashMap::new()).is_some()
-            && let Some(id) = current.id.clone()
-        {
-            report.changes.push(SyncChange {
-                resource: ResourceKind::TrafficRule,
-                name: desc.clone(),
-                action: SyncAction::Delete,
-                details: None,
-            });
-            if !options.dry_run {
-                report.rollback.push(RollbackAction::Upsert {
-                    resource: ResourceKind::TrafficRule,
-                    payload: serde_json::to_value(current).map_err(UnifiError::JsonError)?,
-                });
-                service.delete(&id).await?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Compare VPN records as the controller stores them.
@@ -768,76 +719,53 @@ async fn sync_vpn(
         return Ok(());
     }
     let existing = service.list_site_vpns().await?;
-    let by_name: HashMap<String, SiteVpn> =
-        existing.into_iter().map(|vpn| (vpn.name.clone(), vpn)).collect();
-    let mut seen = HashSet::new();
-
-    for desired in &vpn_config.site_to_site {
-        let desired_model = desired.to_model();
-        desired_model.to_record()?;
-        // A config can't choose the IKE version.
-        let mut unmanaged = vec!["ipsec_key_exchange"];
-        if desired.remote_subnets.is_empty() {
-            unmanaged.push("remote_vpn_subnets");
-        }
-        if desired.remote_ip.is_none() {
-            unmanaged.extend(["ipsec_peer_ip", "vpn_type"]);
-        }
-        if let Some(current) = by_name.get(&desired.name) {
-            seen.insert(current.name.clone());
-            if let Some(update) = updated_vpn(&desired_model, current, &unmanaged)? {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::SiteVpn,
-                    name: desired.name.clone(),
-                    action: SyncAction::Update,
-                    details: None,
-                });
-                if !options.dry_run
-                    && let Some(id) = current.id.clone()
-                {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::SiteVpn,
-                        payload: serde_json::to_value(current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.update_site_vpn(&id, &update).await?;
-                }
+    let mut models = Vec::new();
+    for vpn in &vpn_config.site_to_site {
+        let model = vpn.to_model();
+        // Reject what the controller can't store before anything is written.
+        model.to_record()?;
+        models.push((vpn, model));
+    }
+    let (found, rest) = match_records(
+        &models,
+        existing,
+        |(_, desired), current| u8::from(desired.name == current.name),
+        |(config, desired), current| {
+            // A config can't choose the IKE version.
+            let mut unmanaged = vec!["ipsec_key_exchange"];
+            if config.remote_subnets.is_empty() {
+                unmanaged.push("remote_vpn_subnets");
             }
-        } else {
-            report.changes.push(SyncChange {
-                resource: ResourceKind::SiteVpn,
-                name: desired.name.clone(),
-                action: SyncAction::Create,
-                details: None,
-            });
-            if !options.dry_run {
-                let created = service.create_site_vpn(&desired_model).await?;
-                if let Some(id) = created.id {
-                    report
-                        .rollback
-                        .push(RollbackAction::Delete { resource: ResourceKind::SiteVpn, id });
-                }
+            if config.remote_ip.is_none() {
+                unmanaged.extend(["ipsec_peer_ip", "vpn_type"]);
+            }
+            updated_vpn(desired, current, &unmanaged)
+        },
+    )?;
+
+    for ((_, desired), found) in models.iter().zip(found) {
+        match found {
+            Found::Unchanged(_) => {}
+            Found::Changed { current, update } => {
+                let change = change(ResourceKind::SiteVpn, SyncAction::Update, &desired.name);
+                let id = record_id(current.id.as_ref(), &desired.name)?;
+                report
+                    .update(options, change, &current, service.update_site_vpn(id, &update))
+                    .await?;
+            }
+            Found::Missing => {
+                let change = change(ResourceKind::SiteVpn, SyncAction::Create, &desired.name);
+                let create = async { Ok(service.create_site_vpn(desired).await?.id) };
+                report.create(options, change, create).await?;
             }
         }
     }
 
     if options.prune {
-        for (name, current) in by_name {
-            if !seen.contains(&name)
-                && let Some(id) = current.id.clone()
-            {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::SiteVpn,
-                    name: name.clone(),
-                    action: SyncAction::Delete,
-                    details: None,
-                });
-                if !options.dry_run {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::SiteVpn,
-                        payload: serde_json::to_value(&current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.delete_site_vpn(&id).await?;
-                }
+        for current in rest {
+            if let Some(id) = &current.id {
+                let change = change(ResourceKind::SiteVpn, SyncAction::Delete, &current.name);
+                report.delete(options, change, &current, service.delete_site_vpn(id)).await?;
             }
         }
     }
@@ -863,14 +791,15 @@ async fn sync_wireguard_server(
     options: SyncOptions,
     report: &mut SyncReport,
 ) -> Result<Option<String>> {
-    let existing_servers = service.list_wireguard_servers().await?;
-    let by_name: HashMap<String, WireGuardServer> =
-        existing_servers.into_iter().map(|server| (server.name.clone(), server)).collect();
+    let desired = wireguard.to_server();
+    desired.to_record()?;
+    let existing = service.list_wireguard_servers().await?;
 
-    let desired_server = wireguard.to_server();
-    desired_server.to_record()?;
-    let server_name = desired_server.name.clone();
-    let current = by_name.get(&server_name);
+    let Some(current) = existing.iter().find(|server| server.name == desired.name) else {
+        let change = change(ResourceKind::WireGuardServer, SyncAction::Create, &desired.name);
+        let create = async { Ok(service.create_wireguard_server(&desired).await?.id) };
+        return report.create(options, change, create).await;
+    };
 
     // Leave what the config doesn't set as it is on the controller.
     let mut unmanaged = Vec::new();
@@ -886,46 +815,13 @@ async fn sync_wireguard_server(
     if wireguard.port.is_none() {
         unmanaged.push("local_port");
     }
-
-    if let Some(current) = current {
-        if let Some(update) = updated_vpn(&desired_server, current, &unmanaged)? {
-            report.changes.push(SyncChange {
-                resource: ResourceKind::WireGuardServer,
-                name: server_name.clone(),
-                action: SyncAction::Update,
-                details: None,
-            });
-            if !options.dry_run
-                && let Some(id) = current.id.clone()
-            {
-                report.rollback.push(RollbackAction::Upsert {
-                    resource: ResourceKind::WireGuardServer,
-                    payload: serde_json::to_value(current).map_err(UnifiError::JsonError)?,
-                });
-                service.update_wireguard_server(&id, &update).await?;
-            }
-        }
-        return Ok(current.id.clone());
+    let id = record_id(current.id.as_ref(), &desired.name)?;
+    if let Some(update) = updated_vpn(&desired, current, &unmanaged)? {
+        let change = change(ResourceKind::WireGuardServer, SyncAction::Update, &desired.name);
+        let write = service.update_wireguard_server(id, &update);
+        report.update(options, change, current, write).await?;
     }
-
-    report.changes.push(SyncChange {
-        resource: ResourceKind::WireGuardServer,
-        name: server_name.clone(),
-        action: SyncAction::Create,
-        details: None,
-    });
-    if options.dry_run {
-        return Ok(None);
-    }
-
-    let created = service.create_wireguard_server(&desired_server).await?;
-    if let Some(id) = created.id.as_ref() {
-        report.rollback.push(RollbackAction::Delete {
-            resource: ResourceKind::WireGuardServer,
-            id: id.clone(),
-        });
-    }
-    Ok(created.id)
+    Ok(Some(id.to_string()))
 }
 
 async fn sync_wireguard_peers(
@@ -937,77 +833,52 @@ async fn sync_wireguard_peers(
 ) -> Result<()> {
     // Peers of other servers are not this config's to change. A server that
     // the plan only creates has none.
-    let existing_peers = match &server_id {
+    let existing = match &server_id {
         Some(server_id) => service.list_wireguard_peers_for_server(server_id).await?,
         None => Vec::new(),
     };
-    let peers_by_name: HashMap<String, WireGuardPeer> =
-        existing_peers.into_iter().map(|peer| (peer.name.clone(), peer)).collect();
-    let mut seen = HashSet::new();
-
-    for mut desired_peer in wireguard.peers() {
-        if let Some(server_id) = server_id.as_ref() {
-            desired_peer.server_id = Some(server_id.clone());
+    let mut models = wireguard.peers();
+    for peer in &mut models {
+        if server_id.is_some() {
+            peer.server_id.clone_from(&server_id);
         }
         // Reject what the controller can't store before anything is written.
-        desired_peer.to_record()?;
-        let unmanaged: &[&str] =
-            if desired_peer.allowed_ips.is_empty() { &["allowed_ips"] } else { &[] };
-        if let Some(current) = peers_by_name.get(&desired_peer.name) {
-            seen.insert(current.name.clone());
-            if let Some(update) = updated_vpn(&desired_peer, current, unmanaged)? {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::WireGuardPeer,
-                    name: desired_peer.name.clone(),
-                    action: SyncAction::Update,
-                    details: None,
-                });
-                if !options.dry_run
-                    && let Some(id) = current.id.clone()
-                {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::WireGuardPeer,
-                        payload: serde_json::to_value(current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.update_wireguard_peer(&id, &update).await?;
-                }
+        peer.to_record()?;
+    }
+    let (found, rest) = match_records(
+        &models,
+        existing,
+        |desired, current| u8::from(desired.name == current.name),
+        |desired, current| {
+            let unmanaged: &[&str] =
+                if desired.allowed_ips.is_empty() { &["allowed_ips"] } else { &[] };
+            updated_vpn(desired, current, unmanaged)
+        },
+    )?;
+
+    for (desired, found) in models.iter().zip(found) {
+        match found {
+            Found::Unchanged(_) => {}
+            Found::Changed { current, update } => {
+                let change = change(ResourceKind::WireGuardPeer, SyncAction::Update, &desired.name);
+                let id = record_id(current.id.as_ref(), &desired.name)?;
+                report
+                    .update(options, change, &current, service.update_wireguard_peer(id, &update))
+                    .await?;
             }
-        } else {
-            report.changes.push(SyncChange {
-                resource: ResourceKind::WireGuardPeer,
-                name: desired_peer.name.clone(),
-                action: SyncAction::Create,
-                details: None,
-            });
-            if !options.dry_run {
-                let created = service.create_wireguard_peer(&desired_peer).await?;
-                if let Some(id) = created.id {
-                    report
-                        .rollback
-                        .push(RollbackAction::Delete { resource: ResourceKind::WireGuardPeer, id });
-                }
+            Found::Missing => {
+                let change = change(ResourceKind::WireGuardPeer, SyncAction::Create, &desired.name);
+                let create = async { Ok(service.create_wireguard_peer(desired).await?.id) };
+                report.create(options, change, create).await?;
             }
         }
     }
 
     if options.prune {
-        for (name, current) in peers_by_name {
-            if !seen.contains(&name)
-                && let Some(id) = current.id.clone()
-            {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::WireGuardPeer,
-                    name: name.clone(),
-                    action: SyncAction::Delete,
-                    details: None,
-                });
-                if !options.dry_run {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::WireGuardPeer,
-                        payload: serde_json::to_value(&current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.delete_wireguard_peer(&id).await?;
-                }
+        for current in rest {
+            if let Some(id) = &current.id {
+                let change = change(ResourceKind::WireGuardPeer, SyncAction::Delete, &current.name);
+                report.delete(options, change, &current, service.delete_wireguard_peer(id)).await?;
             }
         }
     }
@@ -1027,73 +898,71 @@ async fn sync_dhcp_reservations(
     }
     let service = DhcpService::new(client);
     let existing = service.list_reservations().await?;
-    let by_mac: HashMap<String, DhcpReservation> =
-        existing.into_iter().map(|res| (res.mac_address.to_lowercase(), res)).collect();
-    let mut seen = HashSet::new();
-
+    let mut models = Vec::new();
     for desired in &config.dhcp_reservations {
         if let Some(network) = &desired.network {
             let owner = format!("DHCP reservation {}", desired.mac);
             check_reference(&owner, "network", network, network_ids)?;
         }
         let network_id = desired.network.as_ref().and_then(|name| network_ids.get(name).cloned());
-        let desired_model = desired.to_model(network_id);
-        let mac = desired.mac.to_lowercase();
-        if let Some(current) = by_mac.get(&mac) {
-            seen.insert(mac);
-            if let Some(update) = Desired::new(&desired_model)?.without(&["mac"]).update(current)? {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::DhcpReservation,
-                    name: desired.mac.clone(),
-                    action: SyncAction::Update,
-                    details: None,
-                });
-                if !options.dry_run {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::DhcpReservation,
-                        payload: serde_json::to_value(current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.create_reservation(&update).await?;
-                }
+        models.push(desired.to_model(network_id));
+    }
+    let (found, rest) = match_records(
+        &models,
+        existing,
+        |desired, current| u8::from(desired.mac_address.eq_ignore_ascii_case(&current.mac_address)),
+        |desired, current| Desired::new(desired)?.without(&["mac"]).update(current),
+    )?;
+
+    for (desired, found) in models.iter().zip(found) {
+        let mac = &desired.mac_address;
+        match found {
+            Found::Unchanged(_) => {}
+            Found::Changed { current, update } => {
+                let change = change(ResourceKind::DhcpReservation, SyncAction::Update, mac);
+                let write = service.create_reservation(&update);
+                report.update(options, change, &current, write).await?;
             }
-        } else {
-            report.changes.push(SyncChange {
-                resource: ResourceKind::DhcpReservation,
-                name: desired.mac.clone(),
-                action: SyncAction::Create,
-                details: None,
-            });
-            if !options.dry_run {
-                let created = service.create_reservation(&desired_model).await?;
-                report.rollback.push(RollbackAction::Delete {
-                    resource: ResourceKind::DhcpReservation,
-                    id: created.mac_address,
-                });
+            Found::Missing => {
+                let change = change(ResourceKind::DhcpReservation, SyncAction::Create, mac);
+                let create =
+                    async { Ok(Some(service.create_reservation(desired).await?.mac_address)) };
+                report.create(options, change, create).await?;
             }
         }
     }
 
     if options.prune {
-        for (mac, current) in by_mac {
-            if !seen.contains(&mac) {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::DhcpReservation,
-                    name: mac.clone(),
-                    action: SyncAction::Delete,
-                    details: None,
-                });
-                if !options.dry_run {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::DhcpReservation,
-                        payload: serde_json::to_value(&current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.delete_reservation(&mac).await?;
-                }
-            }
+        for current in rest {
+            let mac = current.mac_address.to_lowercase();
+            let change = change(ResourceKind::DhcpReservation, SyncAction::Delete, &mac);
+            report.delete(options, change, &current, service.delete_reservation(&mac)).await?;
         }
     }
 
     Ok(())
+}
+
+/// How well a record on the controller fits one of the config. A name can have
+/// several records of one type.
+fn dns_match(desired: &DnsRecord, current: &DnsRecord) -> u8 {
+    // Controllers send 0 for what a record type doesn't have.
+    let details = |record: &DnsRecord| {
+        (
+            record.port.unwrap_or_default(),
+            record.priority.unwrap_or_default(),
+            record.weight.unwrap_or_default(),
+        )
+    };
+    if desired.key != current.key || desired.record_type != current.record_type {
+        0
+    } else if desired.value != current.value {
+        1
+    } else if details(desired) != details(current) {
+        2
+    } else {
+        3
+    }
 }
 
 async fn sync_dns(
@@ -1108,86 +977,33 @@ async fn sync_dns(
 
     let service = DnsService::new(client);
     let existing = service.list().await?;
-    let mut seen = HashSet::new();
+    let models: Vec<DnsRecord> = dns.records.iter().map(DnsRecordConfig::to_model).collect();
+    let (found, rest) = match_records(&models, existing, dns_match, |desired, current| {
+        // Config records have no switch, so a disabled record stays so.
+        Desired::new(desired)?.without(&["enabled"]).update(current)
+    })?;
 
-    for desired in &dns.records {
-        let desired_model = desired.to_model();
-        // A name can have several records of one type.
-        let same_name = |record: &&DnsRecord| {
-            record.key == desired_model.key && record.record_type == desired_model.record_type
-        };
-        let current = existing
-            .iter()
-            .filter(same_name)
-            .find(|record| record.value == desired_model.value)
-            .or_else(|| {
-                existing.iter().filter(same_name).find(|record| {
-                    !seen.contains(&record.id)
-                        && !dns.records.iter().any(|other| {
-                            other.key == record.key
-                                && other.record_type == record.record_type
-                                && other.value == record.value
-                        })
-                })
-            });
-        if let Some(current) = current {
-            seen.insert(current.id.clone());
-            // Config records have no switch, so a disabled record stays so.
-            if let Some(update) =
-                Desired::new(&desired_model)?.without(&["enabled"]).update(current)?
-            {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::DnsRecord,
-                    name: desired.key.clone(),
-                    action: SyncAction::Update,
-                    details: None,
-                });
-                if !options.dry_run
-                    && let Some(id) = current.id.clone()
-                {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::DnsRecord,
-                        payload: serde_json::to_value(current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.update(&id, &update).await?;
-                }
+    for (desired, found) in models.iter().zip(found) {
+        match found {
+            Found::Unchanged(_) => {}
+            Found::Changed { current, update } => {
+                let change = change(ResourceKind::DnsRecord, SyncAction::Update, &desired.key);
+                let id = record_id(current.id.as_ref(), &desired.key)?;
+                report.update(options, change, &current, service.update(id, &update)).await?;
             }
-        } else {
-            report.changes.push(SyncChange {
-                resource: ResourceKind::DnsRecord,
-                name: desired.key.clone(),
-                action: SyncAction::Create,
-                details: None,
-            });
-            if !options.dry_run {
-                let created = service.create(&desired_model).await?;
-                if let Some(id) = created.id {
-                    report
-                        .rollback
-                        .push(RollbackAction::Delete { resource: ResourceKind::DnsRecord, id });
-                }
+            Found::Missing => {
+                let change = change(ResourceKind::DnsRecord, SyncAction::Create, &desired.key);
+                let create = async { Ok(service.create(desired).await?.id) };
+                report.create(options, change, create).await?;
             }
         }
     }
 
     if options.prune {
-        for current in &existing {
-            if !seen.contains(&current.id)
-                && let Some(id) = current.id.clone()
-            {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::DnsRecord,
-                    name: current.key.clone(),
-                    action: SyncAction::Delete,
-                    details: None,
-                });
-                if !options.dry_run {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::DnsRecord,
-                        payload: serde_json::to_value(current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.delete(&id).await?;
-                }
+        for current in rest {
+            if let Some(id) = &current.id {
+                let change = change(ResourceKind::DnsRecord, SyncAction::Delete, &current.key);
+                report.delete(options, change, &current, service.delete(id)).await?;
             }
         }
     }
@@ -1222,67 +1038,35 @@ async fn sync_client_groups(
 
     let service = ClientService::new(client);
     let existing = service.list_groups().await?;
-    let by_name: HashMap<String, ClientGroup> =
-        existing.into_iter().map(|group| (group.name.clone(), group)).collect();
-    let mut seen = HashSet::new();
+    let models: Vec<ClientGroup> = clients.groups.iter().map(ClientGroupConfig::to_model).collect();
+    let (found, rest) = match_records(
+        &models,
+        existing,
+        |desired, current| u8::from(desired.name == current.name),
+        |desired, current| Desired::new(desired)?.update(current),
+    )?;
 
-    for desired in &clients.groups {
-        let desired_model = desired.to_model();
-        if let Some(current) = by_name.get(&desired.name) {
-            seen.insert(current.name.clone());
-            if let Some(update) = Desired::new(&desired_model)?.update(current)? {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::ClientGroup,
-                    name: desired.name.clone(),
-                    action: SyncAction::Update,
-                    details: None,
-                });
-                if !options.dry_run
-                    && let Some(id) = current.id.clone()
-                {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::ClientGroup,
-                        payload: serde_json::to_value(current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.update_group(&id, &update).await?;
-                }
+    for (desired, found) in models.iter().zip(found) {
+        match found {
+            Found::Unchanged(_) => {}
+            Found::Changed { current, update } => {
+                let change = change(ResourceKind::ClientGroup, SyncAction::Update, &desired.name);
+                let id = record_id(current.id.as_ref(), &desired.name)?;
+                report.update(options, change, &current, service.update_group(id, &update)).await?;
             }
-        } else {
-            report.changes.push(SyncChange {
-                resource: ResourceKind::ClientGroup,
-                name: desired.name.clone(),
-                action: SyncAction::Create,
-                details: None,
-            });
-            if !options.dry_run {
-                let created = service.create_group(&desired_model).await?;
-                if let Some(id) = created.id {
-                    report
-                        .rollback
-                        .push(RollbackAction::Delete { resource: ResourceKind::ClientGroup, id });
-                }
+            Found::Missing => {
+                let change = change(ResourceKind::ClientGroup, SyncAction::Create, &desired.name);
+                let create = async { Ok(service.create_group(desired).await?.id) };
+                report.create(options, change, create).await?;
             }
         }
     }
 
     if options.prune {
-        for (name, current) in by_name {
-            if !seen.contains(&name)
-                && let Some(id) = current.id.clone()
-            {
-                report.changes.push(SyncChange {
-                    resource: ResourceKind::ClientGroup,
-                    name: name.clone(),
-                    action: SyncAction::Delete,
-                    details: None,
-                });
-                if !options.dry_run {
-                    report.rollback.push(RollbackAction::Upsert {
-                        resource: ResourceKind::ClientGroup,
-                        payload: serde_json::to_value(&current).map_err(UnifiError::JsonError)?,
-                    });
-                    service.delete_group(&id).await?;
-                }
+        for current in rest {
+            if let Some(id) = &current.id {
+                let change = change(ResourceKind::ClientGroup, SyncAction::Delete, &current.name);
+                report.delete(options, change, &current, service.delete_group(id)).await?;
             }
         }
     }
@@ -1311,34 +1095,16 @@ async fn sync_blocked_clients(
         .collect();
 
     for mac in desired.difference(&existing) {
-        report.changes.push(SyncChange {
-            resource: ResourceKind::BlockedClient,
-            name: mac.clone(),
-            action: SyncAction::Block,
-            details: None,
-        });
-        if !options.dry_run {
-            report
-                .rollback
-                .push(RollbackAction::SetClientBlocked { mac: mac.clone(), blocked: false });
-            service.block(mac).await?;
-        }
+        let change = change(ResourceKind::BlockedClient, SyncAction::Block, mac);
+        let undo = RollbackAction::SetClientBlocked { mac: mac.clone(), blocked: false };
+        report.make(options, change, undo, service.block(mac)).await?;
     }
 
     if options.prune {
         for mac in existing.difference(&desired) {
-            report.changes.push(SyncChange {
-                resource: ResourceKind::BlockedClient,
-                name: mac.clone(),
-                action: SyncAction::Unblock,
-                details: None,
-            });
-            if !options.dry_run {
-                report
-                    .rollback
-                    .push(RollbackAction::SetClientBlocked { mac: mac.clone(), blocked: true });
-                service.unblock(mac).await?;
-            }
+            let change = change(ResourceKind::BlockedClient, SyncAction::Unblock, mac);
+            let undo = RollbackAction::SetClientBlocked { mac: mac.clone(), blocked: true };
+            report.make(options, change, undo, service.unblock(mac)).await?;
         }
     }
 

@@ -58,6 +58,38 @@ async fn events_and_alarms_fall_back_to_the_system_log() {
 }
 
 #[tokio::test]
+async fn every_alarm_of_the_system_log_is_returned_once() {
+    let server = unifi_os().await;
+    let entries = |ids: std::ops::Range<u32>| -> Value {
+        ids.map(|id| json!({ "id": format!("e{id}"), "severity": "HIGH" })).collect()
+    };
+    // The second page repeats an entry of the first, as after a new alarm.
+    for (page, data) in [(0, entries(0..100)), (1, entries(99..101))] {
+        server
+            .mock_async(move |when, then| {
+                when.method(POST)
+                    .path(format!("{SITE_V2}/system-log/all"))
+                    .json_body_includes(json!({ "pageNumber": page, "pageSize": 100 }).to_string());
+                then.status(200).json_body(json!({
+                    "data": data, "page_number": page,
+                    "total_element_count": 101, "total_page_count": 2
+                }));
+            })
+            .await;
+    }
+    let client = connect(&server).await;
+    let site = SiteService::new(&client);
+
+    let ids = |entries: Vec<Value>| -> Vec<String> {
+        entries.iter().map(|entry| entry["id"].as_str().unwrap().to_string()).collect()
+    };
+    let expected = |count: u32| (0..count).map(|id| format!("e{id}")).collect::<Vec<_>>();
+    assert_eq!(ids(site.get_alarms().await.unwrap()), expected(101));
+    assert_eq!(ids(site.get_events(Some(30)).await.unwrap()), expected(30));
+    assert_eq!(ids(site.get_events(Some(500)).await.unwrap()), expected(101));
+}
+
+#[tokio::test]
 async fn backups_are_downloaded_unchanged() {
     let server = unifi_os().await;
     let bytes = [0x1f, 0x8b, 0x00, 0xff, 0xfe];
