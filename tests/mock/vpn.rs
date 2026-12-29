@@ -126,9 +126,87 @@ async fn peers_use_the_v2_api() {
     assert!(matches!(err, UnifiError::NotSupported(_)), "{err}");
     let err = vpn.generate_wireguard_peer_config("p1").await.unwrap_err();
     assert!(err.to_string().contains("private key"), "{err}");
-    let config = vpn.wireguard_client_config("p1", "vpn.example.com", Some("mine")).await.unwrap();
+    let wg = vpn.get_wireguard_server("wg").await.unwrap();
+    let phone = vpn.get_wireguard_peer("p1").await.unwrap();
+    let config =
+        VpnService::wireguard_client_config(&wg, &phone, "vpn.example.com", Some("mine")).unwrap();
     assert!(config.contains("Endpoint = vpn.example.com:51820"), "{config}");
 
     vpn.delete_wireguard_peer("p1").await.unwrap();
     delete.assert_async().await;
+}
+
+#[tokio::test]
+async fn updates_only_reach_records_of_the_same_kind() {
+    let server = unifi_os().await;
+    reply(&server, GET, format!("{SITE}/rest/networkconf"), envelope(networks())).await;
+    let update = server
+        .mock_async(|when, then| {
+            when.method(PUT).path_includes("/rest/networkconf/");
+            then.status(200).json_body(envelope(json!([networks()[3]])));
+        })
+        .await;
+    let client = connect(&server).await;
+    let vpn = VpnService::new(&client);
+
+    let tunnel = SiteVpn::new("Branch", "203.0.113.2");
+    let wireguard = WireGuardServer::new("VPN", "10.8.0.1/24");
+    for id in ["lan", "l2tp", "gone"] {
+        let err = vpn.update_site_vpn(id, &tunnel).await.unwrap_err();
+        assert!(matches!(err, UnifiError::NotFound(_)), "{id}: {err}");
+        let err = vpn.update_wireguard_server(id, &wireguard).await.unwrap_err();
+        assert!(matches!(err, UnifiError::NotFound(_)), "{id}: {err}");
+    }
+    assert_eq!(update.calls_async().await, 0);
+}
+
+#[tokio::test]
+async fn an_update_sends_the_id_it_was_given() {
+    let server = unifi_os().await;
+    reply(&server, GET, format!("{SITE}/rest/networkconf"), envelope(networks())).await;
+    let update = server
+        .mock_async(|when, then| {
+            when.method(PUT)
+                .path(format!("{SITE}/rest/networkconf/s2s"))
+                .json_body_includes(r#"{"_id":"s2s","ipsec_key_exchange":"ikev2"}"#);
+            then.status(200).json_body(envelope(json!([networks()[3]])));
+        })
+        .await;
+    let client = connect(&server).await;
+    let mut tunnel = SiteVpn::new("Office", "203.0.113.1");
+    for id in [None, Some("lan".to_string())] {
+        tunnel.id = id;
+        VpnService::new(&client).update_site_vpn("s2s", &tunnel).await.unwrap();
+    }
+    update.assert_calls_async(2).await;
+}
+
+#[tokio::test]
+async fn a_peer_switch_is_used_where_the_record_has_one() {
+    let server = unifi_os().await;
+    let mut switchable = peer();
+    switchable["enabled"] = json!(false);
+    reply(&server, GET, format!("{SITE_V2}/wireguard/users"), json!([switchable])).await;
+    // The reply leaves out which server the peer belongs to.
+    let update = server
+        .mock_async(|when, then| {
+            when.method(PUT).path(format!("{SITE_V2}/wireguard/wg/users/batch")).json_body(
+                json!([{
+                    "_id": "p1", "networkId": "wg", "name": "Phone", "interface_ip": "10.9.0.2",
+                    "public_key": "peer-public", "allowed_ips": [], "enabled": true
+                }]),
+            );
+            then.status(200).json_body(json!([{
+                "_id": "p1", "name": "Phone", "public_key": "peer-public", "enabled": true
+            }]));
+        })
+        .await;
+    let client = connect(&server).await;
+    let vpn = VpnService::new(&client);
+
+    assert!(!vpn.get_wireguard_peer("p1").await.unwrap().enabled);
+    let updated = vpn.set_wireguard_peer_enabled("p1", true).await.unwrap();
+    assert!(updated.enabled);
+    assert_eq!(updated.server_id.as_deref(), Some("wg"));
+    update.assert_async().await;
 }
