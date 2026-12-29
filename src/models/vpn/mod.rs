@@ -63,12 +63,15 @@ impl Record {
         }
     }
 
-    fn list(&mut self, field: &str) -> Vec<String> {
+    /// Take a list of texts. Fails on anything else, because a list that is
+    /// written back shorter would lose routes.
+    fn list(&mut self, field: &str) -> Result<Vec<String>> {
         match self.0.remove(field) {
-            Some(Value::Array(items)) => {
-                items.iter().filter_map(Value::as_str).map(str::to_string).collect()
-            }
-            _ => Vec::new(),
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::String(text)) if text.is_empty() => Ok(Vec::new()),
+            Some(items) => serde_json::from_value(items).map_err(|error| {
+                UnifiError::InvalidResponse(format!("{field} of a VPN record: {error}"))
+            }),
         }
     }
 

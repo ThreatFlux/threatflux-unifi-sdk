@@ -11,7 +11,7 @@ mod references;
 mod rollback;
 mod vpn;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use tracing::warn;
@@ -30,7 +30,7 @@ use self::firewall::{
 };
 use self::networks::sync_networks;
 use self::records::Record;
-use self::rollback::{undo, undo_payload};
+use self::rollback::{collect_references, undo, undo_payload};
 use self::vpn::sync_vpn;
 
 /// Sync action types.
@@ -175,7 +175,7 @@ async fn apply_all(
         // Before anything is written: these rules would not take effect.
         FirewallService::new(client).require_legacy_firewall().await?;
     }
-    let run = &mut Run { client, config, options, report };
+    let run = &mut Run { client, config, options, report, in_use: HashSet::new() };
     let (networks, old_networks) = sync_networks(run).await?;
     let (firewall_groups, old_groups) = sync_firewall_groups(run).await?;
     sync_firewall_rules(run, &networks, &firewall_groups).await?;
@@ -187,8 +187,8 @@ async fn apply_all(
     sync_client_groups(run).await?;
     sync_blocked_clients(run).await?;
     // Last, because records changed above may have referred to them.
-    run.prune(old_groups).await?;
-    run.prune(old_networks).await
+    run.prune_unused(old_groups).await?;
+    run.prune_unused(old_networks).await
 }
 
 /// One pass over all sections, which plans the changes or makes them.
@@ -197,9 +197,30 @@ struct Run<'a> {
     config: &'a UnifiDeclarativeConfig,
     options: SyncOptions,
     report: &'a mut SyncReport,
+    /// IDs that records refer to which a prune leaves alone.
+    in_use: HashSet<String>,
 }
 
 impl Run<'_> {
+    /// Keep only the records that a prune may delete, and note what the others
+    /// refer to.
+    fn spare<T: Record>(
+        &mut self,
+        records: &mut Vec<T>,
+        may_delete: impl Fn(&T) -> bool,
+    ) -> Result<()> {
+        for record in records.extract_if(.., |record| !may_delete(record)) {
+            collect_references(record.to_stored()?, &mut self.in_use);
+        }
+        Ok(())
+    }
+
+    /// Prune records that others can refer to, except those still in use.
+    async fn prune_unused<T: Record>(&mut self, mut records: Vec<T>) -> Result<()> {
+        records.retain(|record| record.id().is_none_or(|id| !self.in_use.contains(&id)));
+        self.prune(records).await
+    }
+
     /// Plan the updates and new records of a section, or make them. Returns the
     /// ID and name of each new record. One that is only planned has no ID.
     async fn write<C: Sync, T: Record>(

@@ -120,21 +120,27 @@ fn is_unset(value: &Value) -> bool {
 fn covers(desired: &Value, current: &Value) -> bool {
     match (desired, current) {
         _ if is_unset(desired) => is_unset(current),
-        (Value::Object(desired), Value::Object(current)) => desired
-            .iter()
-            .all(|(field, value)| covers(value, current.get(field).unwrap_or(&Value::Null))),
+        (Value::Object(desired), Value::Object(current)) => {
+            desired.iter().all(|(field, value)| covers_field(field, value, current.get(field)))
+        }
         (Value::Array(desired), Value::Array(current)) => {
             desired.len() == current.len()
                 && desired.iter().zip(current).all(|(desired, current)| covers(desired, current))
         }
         (Value::Number(number), Value::String(text))
         | (Value::String(text), Value::Number(number)) => number.to_string() == *text,
-        (Value::String(desired), Value::String(current)) => {
-            desired == current
-                || normal_mac(desired).is_some_and(|mac| normal_mac(current) == Some(mac))
-        }
         _ => desired == current,
     }
+}
+
+/// Like [`covers`], for a field that may hold a MAC address in another
+/// spelling.
+fn covers_field(field: &str, desired: &Value, current: Option<&Value>) -> bool {
+    let current = current.unwrap_or(&Value::Null);
+    let mac = |value: &Value| value.as_str().and_then(normal_mac);
+    covers(desired, current)
+        || (field.contains("mac")
+            && mac(desired).is_some_and(|desired| mac(current) == Some(desired)))
 }
 
 /// Write what `desired` asks for into `current`, and leave what already matches
@@ -147,6 +153,7 @@ fn overlay(current: &mut Value, desired: Value) {
         (Value::Object(current), Value::Object(desired)) => {
             for (field, value) in desired {
                 match current.get_mut(&field) {
+                    Some(existing) if covers_field(&field, &value, Some(existing)) => {}
                     Some(existing) => overlay(existing, value),
                     None if value.is_null() => {}
                     None => {

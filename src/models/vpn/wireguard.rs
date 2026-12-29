@@ -301,7 +301,7 @@ impl WireGuardPeer {
     }
 
     /// The peer's IPv4 and IPv6 address in the tunnel.
-    fn tunnel_addresses(&self) -> Result<[Option<IpAddr>; 2]> {
+    pub(crate) fn tunnel_addresses(&self) -> Result<[Option<IpAddr>; 2]> {
         // Callers may give a new peer's tunnel addresses as allowed networks.
         let infer =
             self.id.is_none() && self.interface_ip.is_none() && self.interface_ipv6.is_none();
@@ -413,7 +413,7 @@ impl VpnRecord for WireGuardPeer {
             interface_ip: record.text("interface_ip"),
             interface_ipv6: record.text("interface_ipv6"),
             preshared_key: record.text("preshared_key"),
-            allowed_ips: record.list("allowed_ips"),
+            allowed_ips: record.list("allowed_ips")?,
             persistent_keepalive: None,
             server_id: record.text("networkId"),
             site_id: record.text("site_id"),
@@ -525,6 +525,20 @@ mod tests {
         for address in ["fd00::2/64", "10.9.0.2"] {
             let err = peer(None, Some(address)).unwrap_err();
             assert!(matches!(err, UnifiError::InvalidInput(_)), "{address}: {err}");
+        }
+    }
+
+    #[test]
+    fn unreadable_networks_are_an_error() {
+        let peer = |networks: Value| {
+            let record = json!({ "name": "Phone", "public_key": "k", "allowed_ips": networks });
+            WireGuardPeer::from_record(record)
+        };
+        for networks in [json!(null), json!(""), json!([])] {
+            assert_eq!(peer(networks).unwrap().allowed_ips, Vec::<String>::new());
+        }
+        for networks in [json!("10.0.0.0/8"), json!(["10.0.0.0/8", 1])] {
+            assert!(matches!(peer(networks).unwrap_err(), UnifiError::InvalidResponse(_)));
         }
     }
 

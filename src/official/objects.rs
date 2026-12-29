@@ -340,19 +340,20 @@ impl MatchItem {
 /// Describe an address, subnet or range. The kinds of list differ in the name
 /// they have for a range.
 fn ip_match(address: &str, range: &str) -> Result<Value> {
-    let is_ip = |text: &str| text.parse::<IpAddr>().is_ok();
-    if is_ip(address) {
+    let ip = |text: &str| text.parse::<IpAddr>().ok();
+    if ip(address).is_some() {
         return Ok(json!({ "type": "IP_ADDRESS", "value": address }));
     }
     if let Some((network, prefix)) = address.split_once('/')
-        && is_ip(network)
-        && prefix.parse::<u8>().is_ok()
+        && let Some(network) = ip(network)
+        && prefix.parse::<u8>().is_ok_and(|bits| bits <= if network.is_ipv4() { 32 } else { 128 })
     {
         return Ok(json!({ "type": "SUBNET", "value": address }));
     }
     if let Some((start, stop)) = address.split_once('-')
-        && is_ip(start)
-        && is_ip(stop)
+        && let (Some(first), Some(last)) = (ip(start), ip(stop))
+        && first.is_ipv4() == last.is_ipv4()
+        && first <= last
     {
         return Ok(json!({ "type": range, "start": start, "stop": stop }));
     }
@@ -509,5 +510,28 @@ impl DhcpConfiguration {
     #[must_use]
     pub fn relay(server_addresses: &[&str]) -> Self {
         Self::of("RELAY", [("dhcpServerIpAddresses", server_addresses.into())])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MatchItem;
+
+    #[test]
+    fn addresses_are_checked() {
+        for address in ["10.0.0.1", "10.0.0.0/32", "fd00::/128", "10.0.0.1-10.0.0.1", "::1-::2"] {
+            assert!(MatchItem::ip(address).is_ok(), "{address}");
+        }
+        for address in [
+            "10.0.0.0/33",
+            "fd00::/129",
+            "10.0.0.0/",
+            "10.0.0.9-10.0.0.1",
+            "10.0.0.1-fd00::1",
+            "10.0.0.1-",
+            "host",
+        ] {
+            assert!(MatchItem::ip(address).is_err(), "{address}");
+        }
     }
 }

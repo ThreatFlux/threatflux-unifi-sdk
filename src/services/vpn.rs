@@ -305,7 +305,12 @@ impl<'a> VpnService<'a> {
             .ok_or_else(|| missing("the peer's private key"))?;
         let public_key =
             server.public_key.as_deref().ok_or_else(|| missing("the server's public key"))?;
-        let addresses = tunnel_addresses(peer);
+        let addresses: Vec<String> = peer
+            .tunnel_addresses()?
+            .into_iter()
+            .flatten()
+            .map(|address| format!("{address}/{}", if address.is_ipv4() { 32 } else { 128 }))
+            .collect();
         if addresses.is_empty() {
             return Err(missing("the peer's tunnel address"));
         }
@@ -347,21 +352,6 @@ fn peer_server(peer: &WireGuardPeer) -> Result<&str> {
     })
 }
 
-/// The addresses of a peer in the tunnel, each with a prefix length.
-fn tunnel_addresses(peer: &WireGuardPeer) -> Vec<String> {
-    [(&peer.interface_ip, 32), (&peer.interface_ipv6, 128)]
-        .into_iter()
-        .filter_map(|(address, prefix)| {
-            let address = address.as_ref()?;
-            Some(if address.contains('/') {
-                address.clone()
-            } else {
-                format!("{address}/{prefix}")
-            })
-        })
-        .collect()
-}
-
 fn first_record<T: VpnRecord>(records: Vec<Value>) -> Result<T> {
     let record = records
         .into_iter()
@@ -401,6 +391,13 @@ mod tests {
                 .unwrap();
         assert!(split.contains("AllowedIPs = 192.168.1.0/24\n"), "{split}");
         assert!(!split.contains("PersistentKeepalive"), "{split}");
+        // A new peer's address may only be in its allowed networks.
+        let new = WireGuardPeer::new("Phone", "peer-public")
+            .with_allowed_ips(vec!["10.9.0.2/32".to_string(), "fd00::2/128".to_string()]);
+        let config =
+            VpnService::wireguard_client_config(&server, &new, "vpn.example.com", Some("private"))
+                .unwrap();
+        assert!(config.contains("Address = 10.9.0.2/32, fd00::2/128\n"), "{config}");
         assert!(
             VpnService::wireguard_client_config(&server, &peer, "a\nPostUp = x", Some("private"))
                 .is_err()

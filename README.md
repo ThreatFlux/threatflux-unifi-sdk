@@ -352,8 +352,8 @@ security or footprint boundary.
 Public methods return `threatflux_unifi_sdk::Result<T>` with
 `UnifiError`. Common variants distinguish authentication, expired sessions,
 rate limits, not-found responses, connection failures, invalid responses, and
-controller API errors. The raw GET helpers return response bodies for custom
-handling and only special-case 401; callers must interpret other HTTP statuses.
+controller API errors. The raw GET helpers return the body of a successful
+response and an error for any other, like the typed methods.
 
 `UnifiClient` also exposes typed low-level `get`, `get_with_query`,
 `post`, `put`, `delete`, and `command` methods for endpoints not yet

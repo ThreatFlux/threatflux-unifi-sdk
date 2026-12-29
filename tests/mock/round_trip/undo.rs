@@ -6,7 +6,9 @@ async fn an_undo_refers_to_the_records_that_it_created_again() {
         "networkconf": [{ "_id": "gone-n", "name": "N", "purpose": "corporate" }],
         "firewallgroup": [{ "_id": "gone-g", "name": "G", "group_type": "address-group",
                             "group_members": ["192.0.2.1"] }],
-        "firewallrule": [rule(json!({ "_id": "gone-r", "src_firewallgroup_ids": ["gone-g"],
+        // The rule's name is no reference.
+        "firewallrule": [rule(json!({ "_id": "gone-r", "name": "gone-g",
+            "src_firewallgroup_ids": ["gone-g"],
             "dst_networkconf_id": "gone-n", "dst_networkconf_type": "NETv4" }))]
     }))
     .await;
@@ -22,8 +24,9 @@ async fn an_undo_refers_to_the_records_that_it_created_again() {
         paths,
         ["POST rest/networkconf", "POST rest/firewallgroup", "POST rest/firewallrule"]
     );
-    assert_eq!(writes[2].1["src_firewallgroup_ids"], json!(["new-id"]));
-    assert_eq!(writes[2].1["dst_networkconf_id"], "new-id");
+    assert_eq!(writes[2].1["name"], "gone-g");
+    assert_eq!(writes[2].1["src_firewallgroup_ids"], json!(["new-2"]));
+    assert_eq!(writes[2].1["dst_networkconf_id"], "new-1");
 }
 
 #[tokio::test]

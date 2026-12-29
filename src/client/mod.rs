@@ -9,8 +9,8 @@ use std::sync::Arc;
 use reqwest::{Client, Method, Response, StatusCode, header::HeaderValue};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use tokio::sync::RwLock;
-use tracing::{debug, instrument, warn};
+use tokio::sync::{Mutex, RwLock};
+use tracing::{debug, instrument};
 use url::Url;
 
 use crate::error::{Result, UnifiError};
@@ -19,7 +19,7 @@ pub use config::UnifiConfig;
 use http::parse_reply;
 pub(crate) use http::{
     api_key_header, connection_error, http_client, join_below, parse_body, path_segment,
-    status_error, take_field, with_query,
+    require_https, status_error, take_field, with_query,
 };
 use session::SessionState;
 
@@ -72,6 +72,8 @@ pub struct UnifiClient {
     auth: Auth,
     /// Session state.
     session: Arc<RwLock<SessionState>>,
+    /// Held during a sign-in.
+    sign_in_lock: Mutex<()>,
     /// Detected controller type.
     controller_type: RwLock<Option<ControllerType>>,
 }
@@ -108,6 +110,7 @@ impl UnifiClient {
     /// API keys are created in the controller under Integrations. The key is
     /// checked against the official API before this returns. The username and
     /// password in `config` are not used; see [`UnifiConfig::for_api_key`].
+    /// The host must use HTTPS, unless it is this computer.
     #[instrument(skip(config, api_key), fields(host = %config.host, site = %config.site))]
     pub async fn connect_with_api_key(config: UnifiConfig, api_key: &str) -> Result<Self> {
         let unifi = Self::build(config, Auth::ApiKey(api_key_header(api_key)?))?;
@@ -122,6 +125,9 @@ impl UnifiClient {
 
     fn build(config: UnifiConfig, auth: Auth) -> Result<Self> {
         let base_url = Self::parse_base_url(&config.host)?;
+        if matches!(auth, Auth::ApiKey(_)) {
+            require_https(&base_url)?;
+        }
         let client = http_client(config.verify_ssl, config.timeout_secs)?;
         Ok(Self {
             client,
@@ -129,6 +135,7 @@ impl UnifiClient {
             base_url,
             auth,
             session: Arc::new(RwLock::new(SessionState::default())),
+            sign_in_lock: Mutex::new(()),
             controller_type: RwLock::new(None),
         })
     }
@@ -211,7 +218,9 @@ impl UnifiClient {
             request = request.body(body);
         }
         let response = request.send().await.map_err(connection_error)?;
-        self.extract_session_data(&response).await;
+        if !self.uses_api_key() {
+            self.session.write().await.store(response.headers());
+        }
         Ok(response)
     }
 
@@ -356,15 +365,6 @@ impl UnifiClient {
     ) -> Result<T> {
         let path = format!("cmd/{manager}");
         self.post(&path, body).await
-    }
-
-    /// Ensure we're authenticated, re-authenticate if needed.
-    async fn ensure_authenticated(&self) -> Result<()> {
-        if !self.is_authenticated().await {
-            warn!("Session not authenticated, attempting re-login");
-            self.login().await?;
-        }
-        Ok(())
     }
 
     /// Turn an unsuccessful status into an error.

@@ -33,7 +33,7 @@ use url::Url;
 
 use crate::client::{
     api_key_header, connection_error, http_client, join_below, parse_body, path_segment,
-    status_error, take_field, with_query,
+    require_https, status_error, take_field, with_query,
 };
 use crate::error::{Result, UnifiError};
 
@@ -59,12 +59,14 @@ impl SiteManagerClient {
 
     /// Create a client for another address, such as a proxy or a test server.
     ///
-    /// If the address has a path, all requests go below it.
+    /// If the address has a path, all requests go below it. It must use HTTPS,
+    /// unless it is on this computer.
     pub fn with_base_url(api_key: &str, base_url: &str) -> Result<Self> {
         let base_url = Url::parse(base_url)?;
         if base_url.cannot_be_a_base() {
             return Err(url::ParseError::RelativeUrlWithCannotBeABaseBase.into());
         }
+        require_https(&base_url)?;
         Ok(Self {
             client: http_client(true, TIMEOUT_SECS)?,
             base_url,

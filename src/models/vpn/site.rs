@@ -219,7 +219,7 @@ impl VpnRecord for SiteVpn {
             enabled: record.flag("enabled").unwrap_or(true),
             vpn_type,
             remote_host,
-            remote_subnets: record.list("remote_vpn_subnets"),
+            remote_subnets: record.list("remote_vpn_subnets")?,
             local_subnets: Vec::new(),
             psk,
             ike_version: ike_version(&record.0).unwrap_or_else(default_ike_version),

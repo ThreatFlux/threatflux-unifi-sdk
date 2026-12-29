@@ -39,6 +39,13 @@ async fn lists_are_read_to_the_end() {
     // An empty page is not "no policies" when the API says that there are four.
     let err = site.firewall_policies().list_all(None).await.unwrap_err();
     assert!(matches!(err, UnifiError::InvalidResponse(_)), "{err}");
+    // Nor can a list have more items than the API says.
+    let rules = json!({ "offset": 0, "limit": 200, "count": 1, "totalCount": 0, "data": [{
+        "id": "l", "name": "l", "type": "PORTS", "items": []
+    }] });
+    reply(&server, GET, format!("{ON_SITE}/traffic-matching-lists"), rules).await;
+    let err = site.traffic_matching_lists().list_all(None).await.unwrap_err();
+    assert!(err.to_string().contains("1 items instead of 0"), "{err}");
 }
 
 #[tokio::test]

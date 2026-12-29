@@ -1,5 +1,6 @@
 use super::*;
-use threatflux_unifi_sdk::services::DnsService;
+use threatflux_unifi_sdk::services::{DhcpService, DnsService};
+use threatflux_unifi_sdk::site_manager::SiteManagerClient;
 use threatflux_unifi_sdk::{ApiScope, ControllerType, Method, UnifiError};
 
 /// Unsigned JWT whose payload is `{"userId":"u1","csrfToken":"csrf-login"}`.
@@ -62,7 +63,7 @@ async fn detects_controllers_whatever_the_login_probe_answers() {
         (401, 200, ControllerType::UnifiOs),
         (401, 404, ControllerType::Classic),
         (401, 302, ControllerType::Classic),
-        (503, 200, ControllerType::UnifiOs),
+        (400, 200, ControllerType::UnifiOs),
     ];
     for (login, root, expected) in cases {
         let server = MockServer::start_async().await;
@@ -217,10 +218,11 @@ async fn every_method_reports_errors_the_same_way() {
 
 #[tokio::test]
 async fn an_overloaded_controller_gets_no_password() {
-    for code in [429, 502] {
+    // (login probe, root page)
+    for (probe, root) in [(429, 200), (502, 200), (401, 429), (401, 502)] {
         let server = MockServer::start_async().await;
-        status(&server, "/api/auth/login", code).await;
-        status(&server, "/", code).await;
+        status(&server, "/api/auth/login", probe).await;
+        status(&server, "/", root).await;
         let login = server
             .mock_async(|when, then| {
                 when.method(POST);
@@ -229,7 +231,7 @@ async fn an_overloaded_controller_gets_no_password() {
             .await;
         let config = UnifiConfig::new(server.base_url(), "user", "pass");
         let err = UnifiClient::connect(config).await.unwrap_err();
-        match code {
+        match probe.max(root) {
             429 => assert!(matches!(err, UnifiError::RateLimited { .. }), "{err}"),
             _ => assert!(err.to_string().contains("502"), "{err}"),
         }
@@ -330,4 +332,59 @@ async fn raw_text_needs_a_successful_status() {
     assert!(client.get_raw("broken").await.is_err());
     let text = client.get_raw_with_query("text", &[("a", "1".to_string())]).await.unwrap();
     assert_eq!(text, "plain");
+}
+
+#[tokio::test]
+async fn an_api_key_needs_https_except_on_this_computer() {
+    for host in ["http://192.0.2.1", "http://controller.example"] {
+        let config = UnifiConfig::for_api_key(host);
+        let err = UnifiClient::connect_with_api_key(config, "key").await.unwrap_err();
+        assert!(matches!(err, UnifiError::ConfigError(_)), "{err}");
+        let err = SiteManagerClient::with_base_url("key", host).unwrap_err();
+        assert!(matches!(err, UnifiError::ConfigError(_)), "{err}");
+    }
+    for address in ["http://localhost:1/", "http://[::1]:1/", "https://proxy.example/unifi/"] {
+        SiteManagerClient::with_base_url("key", address).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn requests_at_the_same_time_share_one_sign_in() {
+    let server = MockServer::start_async().await;
+    status(&server, "/api/auth/login", 405).await;
+    let login = server
+        .mock_async(|when, then| {
+            when.method(POST).path("/api/auth/login");
+            then.status(200).header("set-cookie", "TOKEN=t1; Path=/").json_body(json!({}));
+        })
+        .await;
+    let get = server
+        .mock_async(|when, then| {
+            when.method(GET).path(format!("{SITE}/self")).header("cookie", "TOKEN=t1");
+            then.status(200).json_body(envelope(json!([])));
+        })
+        .await;
+    let config = UnifiConfig::new(server.base_url(), "user", "pass");
+    let client = UnifiClient::new_disconnected(config).unwrap();
+    let request = || client.get::<Value>("self");
+    let (one, two, three) = tokio::join!(request(), request(), request());
+    one.and(two).and(three).unwrap();
+    login.assert_calls_async(1).await;
+    get.assert_calls_async(3).await;
+}
+
+#[tokio::test]
+async fn a_reservation_with_an_unreadable_address_is_an_error() {
+    for (address, readable) in [(json!(null), true), (json!(""), true), (json!(167_772_165), false)]
+    {
+        let server = unifi_os().await;
+        let user = json!({ "_id": "u1", "mac": "aa:aa:aa:aa:aa:aa", "use_fixedip": true,
+                           "fixed_ip": address });
+        reply(&server, GET, format!("{SITE}/rest/user"), envelope(json!([user]))).await;
+        let client = connect(&server).await;
+        match DhcpService::new(&client).list_reservations().await {
+            Ok(reservations) => assert!(readable && reservations.is_empty(), "{address}"),
+            Err(error) => assert!(!readable, "{error}"),
+        }
+    }
 }

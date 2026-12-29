@@ -1,6 +1,6 @@
 //! Undoing the changes of a sync.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
@@ -88,19 +88,48 @@ fn record_id(payload: &Value) -> Option<&str> {
     payload.get("_id").and_then(Value::as_str)
 }
 
-fn replace_ids(value: &mut Value, new_ids: &HashMap<String, String>) {
+/// Whether a field holds the ID of a record, as in `_id`, `network_id`,
+/// `src_firewallgroup_ids` or `networkId`.
+fn is_reference(field: &str) -> bool {
+    ["_id", "_ids", "Id", "Ids"].iter().any(|end| field.ends_with(end))
+}
+
+/// Visit the IDs in a record. Other texts, such as names, are left alone.
+fn for_each_id(value: &mut Value, visit: &mut impl FnMut(&mut String)) {
     match value {
-        Value::String(text) => {
-            if let Some(id) = new_ids.get(text) {
-                text.clone_from(id);
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(|item| replace_ids(item, new_ids)),
+        Value::Array(items) => items.iter_mut().for_each(|item| for_each_id(item, visit)),
         Value::Object(fields) => {
-            fields.values_mut().for_each(|value| replace_ids(value, new_ids));
+            for (field, value) in fields {
+                match value {
+                    Value::String(id) if is_reference(field) => visit(id),
+                    Value::Array(items) if is_reference(field) => {
+                        for item in items {
+                            if let Value::String(id) = item {
+                                visit(id);
+                            }
+                        }
+                    }
+                    value => for_each_id(value, visit),
+                }
+            }
         }
         _ => {}
     }
+}
+
+fn replace_ids(record: &mut Value, new_ids: &HashMap<String, String>) {
+    for_each_id(record, &mut |id| {
+        if let Some(new_id) = new_ids.get(id) {
+            id.clone_from(new_id);
+        }
+    });
+}
+
+/// Add the IDs that a record refers to.
+pub(super) fn collect_references(mut record: Value, ids: &mut HashSet<String>) {
+    for_each_id(&mut record, &mut |id| {
+        ids.insert(std::mem::take(id));
+    });
 }
 
 /// The write that undoes a change.

@@ -28,7 +28,12 @@ impl<'a> DhcpService<'a> {
         let clients: Vec<Value> = self.client.get("rest/user").await?;
         clients
             .into_iter()
-            .filter(|client| client["use_fixedip"] == true && has_text(client, "fixed_ip"))
+            .filter(|client| {
+                // One without an address reserves nothing. Any other value than
+                // a text is an error below.
+                let address = &client["fixed_ip"];
+                client["use_fixedip"] == true && !address.is_null() && address != ""
+            })
             .map(|client| serde_json::from_value(client).map_err(UnifiError::from))
             .collect()
     }

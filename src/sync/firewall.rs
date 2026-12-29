@@ -110,15 +110,8 @@ pub(super) async fn sync_firewall_rules(
         Err(error) => return Err(error),
     };
     // A config can't hold rules of other rulesets, so they are left alone.
-    existing.retain(|rule| CONFIG_RULESETS.contains(&rule.ruleset));
-    let mut models = Vec::new();
-    for (ruleset, rule) in desired_rules {
-        let owner = format!("firewall rule {:?}", rule.name);
-        let networks = networks.ids_of(&owner, rule.src_network.iter().chain(&rule.dst_network))?;
-        let rule_groups = rule.src_firewallgroup.iter().chain(&rule.dst_firewallgroup);
-        let groups = groups.ids_of(&owner, rule_groups)?;
-        models.push((rule, rule.to_model(ruleset, &networks, &groups)?));
-    }
+    run.spare(&mut existing, |rule| CONFIG_RULESETS.contains(&rule.ruleset))?;
+    let models = rule_models(desired_rules, networks, groups)?;
     let (found, mut rest) = match_records(
         &models,
         existing,
@@ -132,8 +125,24 @@ pub(super) async fn sync_firewall_rules(
     )?;
     run.write(&models, found).await?;
 
-    rest.retain(|rule| describes_rule(rule) && deletable(rule));
+    run.spare(&mut rest, |rule| describes_rule(rule) && deletable(rule))?;
     run.prune(rest).await
+}
+
+fn rule_models<'a>(
+    rules: Vec<(FirewallRuleset, &'a FirewallRuleConfig)>,
+    networks: &References,
+    groups: &References,
+) -> Result<Vec<(&'a FirewallRuleConfig, FirewallRule)>> {
+    let mut models = Vec::new();
+    for (ruleset, rule) in rules {
+        let owner = format!("firewall rule {:?}", rule.name);
+        let networks = networks.ids_of(&owner, rule.src_network.iter().chain(&rule.dst_network))?;
+        let rule_groups = rule.src_firewallgroup.iter().chain(&rule.dst_firewallgroup);
+        let groups = groups.ids_of(&owner, rule_groups)?;
+        models.push((rule, rule.to_model(ruleset, &networks, &groups)?));
+    }
+    Ok(models)
 }
 
 pub(super) async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
@@ -160,7 +169,7 @@ pub(super) async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
     )?;
     run.write(&models, found).await?;
 
-    rest.retain(|forward| describes_port_forward(forward) && deletable(forward));
+    run.spare(&mut rest, |forward| describes_port_forward(forward) && deletable(forward))?;
     run.prune(rest).await
 }
 
@@ -182,15 +191,7 @@ pub(super) async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References)
             let same = desired.description == current.description;
             closeness(same, describes_traffic_rule(current))
         },
-        |(config, desired), current| {
-            // Without a schedule, a rule applies at all times.
-            let unmanaged: &[&str] = if config.schedule.is_none() && current.schedule.is_none() {
-                &["schedule"]
-            } else {
-                &[]
-            };
-            Desired::new(desired)?.without(unmanaged).update(current)
-        },
+        |(config, desired), current| traffic_rule_update(config, desired, current),
     )?;
     for found in &mut found {
         if let Found::Changed { current, update } = found
@@ -203,8 +204,21 @@ pub(super) async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References)
     run.write(&models, found).await?;
 
     // Leave rules alone that a config can't hold.
-    rest.retain(|rule| describes_traffic_rule(rule) && deletable(rule));
+    run.spare(&mut rest, |rule| describes_traffic_rule(rule) && deletable(rule))?;
     run.prune(rest).await
+}
+
+fn traffic_rule_update(
+    config: &TrafficRuleConfig,
+    desired: &TrafficRule,
+    current: &TrafficRule,
+) -> Result<Option<TrafficRule>> {
+    // Without a schedule, a rule applies at all times.
+    let unmanaged: &[&str] =
+        if config.schedule.is_none() && current.schedule.is_none() { &["schedule"] } else { &[] };
+    // A config can't hold ranges, so they would match more than it says.
+    let cleared: &[&str] = if desired.matching_target == "IP" { &["ip_ranges"] } else { &[] };
+    Desired::new(desired)?.without(unmanaged).clearing(cleared).update(current)
 }
 
 fn traffic_rule_model(config: &TrafficRuleConfig, networks: &References) -> Result<TrafficRule> {

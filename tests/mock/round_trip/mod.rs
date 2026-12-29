@@ -1,6 +1,7 @@
 //! Applying configs, exported ones above all, to a site that records writes.
 
 use super::*;
+use httpmock::HttpMockResponse;
 use std::sync::{Arc, Mutex};
 use threatflux_unifi_sdk::UnifiError;
 use threatflux_unifi_sdk::config::{UnifiDeclarativeConfig, parse_yaml};
@@ -102,24 +103,30 @@ async fn record_writes(server: &MockServer, log: Arc<Mutex<Vec<String>>>) {
         .mock_async(move |when, then| {
             when.is_true(move |request| {
                 let (method, uri) = (request.method_str(), request.uri_str());
-                if method == "GET" || uri.contains("/auth/") || gone(method, uri) {
-                    return false;
-                }
-                let path = uri.split("/default/").nth(1).unwrap_or_default();
-                let write = format!("{method} {path} {}", request.body_string());
-                let mut log = log.lock().unwrap();
-                // The mock server may ask more than once for a request.
-                if log.last() != Some(&write) {
-                    log.push(write);
-                }
-                true
+                method != "GET" && !uri.contains("/auth/") && !gone(method, uri)
             });
-            // Has what every kind of record needs.
-            then.status(200).json_body(envelope(json!([{
-                "_id": "new-id", "name": "n", "ruleset": "LAN_IN", "action": "drop",
-                "group_type": "address-group", "dst_port": "1", "fwd": "h", "fwd_port": "1",
-                "mac": MAC, "fixed_ip": "10.0.0.4"
-            }])));
+            // Logged here, because a request may be matched more than once.
+            then.respond_with(move |request| {
+                let path = request.uri_str().split("/default/").nth(1).unwrap_or_default();
+                let write = format!("{} {path} {}", request.method_str(), request.body_string());
+                let count = {
+                    let mut log = log.lock().unwrap();
+                    log.push(write);
+                    log.len()
+                };
+                // Has what every kind of record needs.
+                let record = json!({
+                    "_id": format!("new-{count}"), "name": "n", "ruleset": "LAN_IN",
+                    "action": "drop", "group_type": "address-group", "dst_port": "1", "fwd": "h",
+                    "fwd_port": "1", "mac": MAC, "fixed_ip": "10.0.0.4", "key": "k", "value": "v",
+                    "record_type": "A"
+                });
+                HttpMockResponse::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(envelope(json!([record])).to_string())
+                    .build()
+            });
         })
         .await;
 }

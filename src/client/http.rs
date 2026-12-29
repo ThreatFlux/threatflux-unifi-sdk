@@ -9,7 +9,7 @@ use reqwest::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use url::Url;
+use url::{Host, Url};
 
 use crate::error::{Result, UnifiError};
 
@@ -66,6 +66,24 @@ pub fn connection_error(error: reqwest::Error) -> UnifiError {
         source = cause.source();
     }
     UnifiError::ConnectionError(message)
+}
+
+/// Refuse to send an API key where others can read it. Plain HTTP is only fine
+/// on this computer.
+pub fn require_https(url: &Url) -> Result<()> {
+    let is_local = match url.host() {
+        Some(Host::Domain(name)) => name == "localhost",
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    };
+    if url.scheme() == "https" || is_local {
+        return Ok(());
+    }
+    Err(UnifiError::ConfigError(format!(
+        "{} doesn't use HTTPS, so the API key would be readable on the way",
+        url.origin().ascii_serialization()
+    )))
 }
 
 /// Join a relative path, which can have a query, to `base` below the path of

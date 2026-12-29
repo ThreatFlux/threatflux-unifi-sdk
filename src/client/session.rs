@@ -8,7 +8,7 @@ use reqwest::{
     header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, SET_COOKIE},
 };
 use serde_json::Value;
-use tracing::{debug, instrument};
+use tracing::{debug, instrument, warn};
 use url::Url;
 
 use super::http::{connection_error, retry_after, status_error};
@@ -50,6 +50,37 @@ impl SessionState {
         }
         self.cookies.insert(name.to_string(), value.to_string());
     }
+
+    /// Store the CSRF token and cookies that a response sets.
+    pub(super) fn store(&mut self, response: &HeaderMap) {
+        let header =
+            |name| response.get(name).and_then(|value| value.to_str().ok()).map(str::to_string);
+        for cookie in response.get_all(SET_COOKIE) {
+            if let Ok(cookie) = cookie.to_str() {
+                self.store_cookie(cookie);
+            }
+        }
+        // A token in a header is newer than the one inside a cookie.
+        if let Some(token) = header("x-updated-csrf-token").or_else(|| header("x-csrf-token")) {
+            self.csrf_token = Some(token);
+        }
+    }
+
+    /// Add the CSRF token and cookies to a request.
+    fn add_to(&self, headers: &mut HeaderMap) {
+        if let Some(token) = &self.csrf_token
+            && let Ok(value) = HeaderValue::from_str(token)
+        {
+            headers.insert("x-csrf-token", value);
+        }
+        if !self.cookies.is_empty() {
+            let cookies: Vec<String> =
+                self.cookies.iter().map(|(name, value)| format!("{name}={value}")).collect();
+            if let Ok(value) = HeaderValue::from_str(&cookies.join("; ")) {
+                headers.insert(COOKIE, value);
+            }
+        }
+    }
 }
 
 /// Read the `csrfToken` claim of a UniFi OS session token (a JWT).
@@ -58,6 +89,12 @@ fn csrf_claim(token: &str) -> Option<String> {
     let claims = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
     let claims: Value = serde_json::from_slice(&claims).ok()?;
     claims.get("csrfToken")?.as_str().map(str::to_string)
+}
+
+/// Whether a status says that the controller can't answer now. It tells
+/// nothing about the controller's type, so no password may be sent.
+fn is_unavailable(status: StatusCode) -> bool {
+    status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
 }
 
 /// Reply to a login request.
@@ -97,13 +134,29 @@ impl UnifiClient {
     /// With an API key there is no session, so this checks the key instead.
     #[instrument(skip(self))]
     pub async fn login(&self) -> Result<()> {
+        let _guard = self.sign_in_lock.lock().await;
         self.authenticate(None).await
     }
 
     /// Authenticate with the password and a two-factor code.
     #[instrument(skip(self, code))]
     pub async fn login_with_two_factor(&self, code: &str) -> Result<()> {
+        let _guard = self.sign_in_lock.lock().await;
         self.authenticate(Some(code)).await
+    }
+
+    /// Sign in if there is no session. Requests that find none at the same
+    /// time share one sign-in.
+    pub(super) async fn ensure_authenticated(&self) -> Result<()> {
+        if self.is_authenticated().await {
+            return Ok(());
+        }
+        let _guard = self.sign_in_lock.lock().await;
+        if self.is_authenticated().await {
+            return Ok(());
+        }
+        warn!("Session not authenticated, attempting re-login");
+        self.authenticate(None).await
     }
 
     async fn authenticate(&self, two_factor: Option<&str>) -> Result<()> {
@@ -115,10 +168,12 @@ impl UnifiClient {
             let url = self.scoped_url(ApiScope::Official, "info").await?;
             // Without the version, this could be any page that the host serves.
             let _: ApplicationInfo = self.call(Method::GET, url, None).await?;
+            self.session.write().await.authenticated = true;
         } else {
-            self.sign_in(controller_type, two_factor).await?;
+            let session = self.sign_in(controller_type, two_factor).await?;
+            // Requests that still use the old session keep it until here.
+            *self.session.write().await = session;
         }
-        self.session.write().await.authenticated = true;
         debug!("Login successful, controller type: {:?}", controller_type);
         Ok(())
     }
@@ -128,47 +183,55 @@ impl UnifiClient {
         &self,
         controller_type: ControllerType,
         two_factor: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<SessionState> {
         let login_url = self.base_url.join(match controller_type {
             ControllerType::UnifiOs => "/api/auth/login",
             ControllerType::Classic => "/api/login",
         })?;
         // Tokens of an earlier session must not be sent with the new login.
-        *self.session.write().await = SessionState::default();
-
+        let mut session = SessionState::default();
         let mut payload = serde_json::json!({
             "username": self.config.username,
             "password": self.config.password,
         });
-        let mut reply = self.post_login(&login_url, &payload).await?;
+        let mut reply = self.post_login(&login_url, &payload, &mut session).await?;
 
         if reply.needs_two_factor() {
             let code = two_factor.ok_or(UnifiError::TwoFactorRequired)?;
             // The challenge carries a cookie that ties the code to this login.
             if let Some(cookie) = reply.body.get("token").and_then(Value::as_str) {
-                self.session.write().await.store_cookie(cookie);
+                session.store_cookie(cookie);
             }
             payload["ubic_2fa_token"] = Value::from(code);
-            reply = self.post_login(&login_url, &payload).await?;
+            reply = self.post_login(&login_url, &payload, &mut session).await?;
             if reply.needs_two_factor() {
                 return Err(UnifiError::AuthenticationFailed(
                     "the two-factor code was not accepted".to_string(),
                 ));
             }
         }
-        reply.check()
+        reply.check()?;
+        session.authenticated = true;
+        Ok(session)
     }
 
-    async fn post_login(&self, url: &Url, payload: &Value) -> Result<LoginReply> {
+    async fn post_login(
+        &self,
+        url: &Url,
+        payload: &Value,
+        session: &mut SessionState,
+    ) -> Result<LoginReply> {
+        let mut headers = HeaderMap::new();
+        session.add_to(&mut headers);
         let response = self
             .client
             .post(url.clone())
-            .headers(self.build_headers().await)
+            .headers(headers)
             .json(payload)
             .send()
             .await
             .map_err(connection_error)?;
-        self.extract_session_data(&response).await;
+        session.store(response.headers());
         let status = response.status();
         let retry_after_secs = retry_after(response.headers());
         let text = response.text().await.unwrap_or_default();
@@ -206,6 +269,9 @@ impl UnifiClient {
         if login.status() == StatusCode::NOT_FOUND {
             return Ok(ControllerType::Classic);
         }
+        if is_unavailable(login.status()) {
+            return status_error(login).await;
+        }
         // Some releases answer the first probe with another status, such as
         // 401. UniFi OS serves its own page at the root; the classic
         // controller redirects to /manage.
@@ -213,8 +279,7 @@ impl UnifiClient {
         let status = root.status();
         if status == StatusCode::OK {
             Ok(ControllerType::UnifiOs)
-        } else if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
-            // This says nothing about the type, so don't send a password.
+        } else if is_unavailable(status) {
             status_error(root).await
         } else {
             Ok(ControllerType::Classic)
@@ -246,26 +311,6 @@ impl UnifiClient {
         Ok(response)
     }
 
-    /// Store the CSRF token and cookies that a response sets.
-    pub(super) async fn extract_session_data(&self, response: &Response) {
-        if matches!(self.auth, Auth::ApiKey(_)) {
-            return;
-        }
-        let header = |name| {
-            response.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_string)
-        };
-        let mut session = self.session.write().await;
-        for cookie in response.headers().get_all(SET_COOKIE) {
-            if let Ok(cookie) = cookie.to_str() {
-                session.store_cookie(cookie);
-            }
-        }
-        // A token in a header is newer than the one inside a cookie.
-        if let Some(token) = header("x-updated-csrf-token").or_else(|| header("x-csrf-token")) {
-            session.csrf_token = Some(token);
-        }
-    }
-
     /// Build request headers including CSRF token and cookies.
     pub(super) async fn build_headers(&self) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -275,29 +320,7 @@ impl UnifiClient {
             return headers;
         }
 
-        let session = self.session.read().await;
-
-        // Add CSRF token header
-        if let Some(ref token) = session.csrf_token
-            && let Ok(value) = HeaderValue::from_str(token)
-        {
-            headers.insert("x-csrf-token", value);
-        }
-
-        // Build Cookie header from stored cookies
-        if !session.cookies.is_empty() {
-            let cookie_str: String = session
-                .cookies
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-
-            if let Ok(value) = HeaderValue::from_str(&cookie_str) {
-                headers.insert(COOKIE, value);
-            }
-        }
-
+        self.session.read().await.add_to(&mut headers);
         headers
     }
 }

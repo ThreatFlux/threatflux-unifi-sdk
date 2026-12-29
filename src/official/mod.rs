@@ -277,12 +277,13 @@ impl<'a, T: DeserializeOwned> List<'a, T> {
             let page = self.list(&query).await?;
             let end = page.data.is_empty();
             items.extend(page.data);
-            if items.len() as u64 >= page.total_count {
+            let count = items.len() as u64;
+            if count == page.total_count {
                 return Ok(items);
             }
-            if end {
+            if end || count > page.total_count {
                 return Err(UnifiError::InvalidResponse(format!(
-                    "the list ended after {} of {} items",
+                    "the list has {} items instead of {}",
                     items.len(),
                     page.total_count
                 )));

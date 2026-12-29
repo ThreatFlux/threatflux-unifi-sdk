@@ -24,7 +24,8 @@ environment discovery that the library does not implement.
 | `timeout_secs` | `30` | Configures the reqwest request timeout |
 
 `UnifiConfig::for_api_key(host)` is for `UnifiClient::connect_with_api_key`. It
-leaves the username and password empty and sets `verify_ssl` to `true`. Create
+leaves the username and password empty and sets `verify_ssl` to `true`. The host
+must use HTTPS, unless it is this computer. Create
 the key on the controller's Integrations page. A key does not expire, so keep it
 like a password; the client never prints it.
 

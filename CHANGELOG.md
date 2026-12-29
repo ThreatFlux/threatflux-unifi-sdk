@@ -29,7 +29,8 @@ This file records changes that need more context than a commit subject.
   `unifi-cli export` prints it on standard error.
 - `dhcp.dns` in a config file takes up to four servers.
 - `UnifiClient::connect_with_api_key` signs in with an `X-API-KEY` header
-  instead of a session. Username and password sign-in is unchanged.
+  instead of a session. It needs HTTPS, except on this computer. Username and
+  password sign-in is unchanged.
 - `UnifiClient::connect_with_two_factor` signs in to accounts that need a
   two-factor code. `connect` returns `UnifiError::TwoFactorRequired` for them.
 - `UnifiClient::request` and `get_bytes` reach any endpoint of the private,
@@ -137,8 +138,13 @@ This file records changes that need more context than a commit subject.
 - MAC addresses with dashes or capitals match in config files.
 - DNS settings are written only if they differ, and are planned, reported and
   rolled back.
-- A rollback refers to records that it creates again by their new ID, and empties
-  fields that an update added.
+- A rollback refers to records that it creates again by their new ID, empties
+  fields that an update added, and gives a known client whose reservation it
+  removes its name and network back.
+- `sync --prune` keeps networks and firewall groups that a rule which it leaves
+  alone refers to.
+- Requests that find the session expired at the same time share one sign-in, and
+  a new sign-in no longer clears the session while others use it.
 - `diff --prune` lists deletions, and an empty `UNIFI_API_KEY` counts as unset.
 - `update_site_vpn` and `update_wireguard_server` no longer overwrite another
   network whose ID they are given.

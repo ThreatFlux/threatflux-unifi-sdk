@@ -164,3 +164,48 @@ async fn records_that_the_controller_protects_are_not_pruned() {
     let paths: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
     assert_eq!(paths, ["PUT rest/user/u1", "DELETE rest/networkconf/iot"]);
 }
+
+#[tokio::test]
+async fn a_prune_spares_what_a_rule_that_it_leaves_alone_refers_to() {
+    let network = |id: &str| json!({ "_id": id, "name": id, "purpose": "corporate" });
+    let group = |id: &str| json!({ "_id": id, "name": id, "group_type": "address-group", "group_members": [] });
+    // A config can't describe this rule, and the other is of no config list.
+    let icmp = rule(json!({ "icmp_typename": "echo-request", "src_networkconf_id": "n1",
+                            "src_networkconf_type": "NETv4" }));
+    let ipv6 = rule(json!({ "_id": "r6", "ruleset": "WANv6_IN", "src_firewallgroup_ids": ["g1"] }));
+    let site = Site::new(json!({
+        "networkconf": [network("n1"), network("n2")],
+        "firewallgroup": [group("g1"), group("g2")],
+        "firewallrule": [icmp, ipv6]
+    }))
+    .await;
+    let client = connect(&site.server).await;
+    apply(&client, &load(json!({})).unwrap(), PRUNE).await.unwrap();
+    let paths: Vec<String> = site.writes().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(paths, ["DELETE rest/firewallgroup/g2", "DELETE rest/networkconf/n2"]);
+}
+
+#[tokio::test]
+async fn an_address_rule_keeps_no_ranges_and_a_txt_record_is_compared_as_text() {
+    let traffic = json!({ "_id": "t1", "description": "t", "action": "BLOCK", "enabled": true,
+        "matching_target": "IP", "target_devices": [{ "type": "ALL_CLIENTS" }],
+        "ip_addresses": [{ "ip_or_subnet": "192.0.2.1" }],
+        "ip_ranges": [{ "ip_start": "198.51.100.1", "ip_stop": "198.51.100.9" }] });
+    let txt = json!({ "_id": "d1", "key": "a.lan", "record_type": "TXT",
+                      "value": "AA-BB-CC-DD-EE-FF", "enabled": true });
+    let site = Site::new(json!({ "trafficrules": [traffic], "static-dns": [txt] })).await;
+    let client = connect(&site.server).await;
+    let config = load(json!({
+        "traffic_rules": [{ "description": "t", "enabled": true, "action": "block",
+            "target_devices": "all_clients",
+            "matching_target": { "ip_address": { "addresses": ["192.0.2.1"] } } }],
+        "dns": { "records": [{ "key": "a.lan", "record_type": "TXT", "value": MAC }] }
+    }))
+    .unwrap();
+    apply(&client, &config, APPLY).await.unwrap();
+    let writes = site.writes();
+    assert_eq!(writes[0].0, "PUT trafficrules/t1");
+    assert_eq!(writes[0].1["ip_ranges"], json!([]));
+    assert_eq!(writes[1].0, "PUT static-dns/d1");
+    assert_eq!(writes[1].1["value"], MAC);
+}
