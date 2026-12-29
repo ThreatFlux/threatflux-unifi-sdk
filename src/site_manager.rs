@@ -23,6 +23,8 @@
 //! # }
 //! ```
 
+use std::collections::HashSet;
+
 use reqwest::{Client, Method, StatusCode, header::HeaderValue};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
@@ -31,7 +33,7 @@ use url::Url;
 
 use crate::client::{
     api_key_header, connection_error, http_client, join_below, parse_body, path_segment,
-    status_error, with_query,
+    status_error, take_field, with_query,
 };
 use crate::error::{Result, UnifiError};
 
@@ -56,10 +58,16 @@ impl SiteManagerClient {
     }
 
     /// Create a client for another address, such as a proxy or a test server.
+    ///
+    /// If the address has a path, all requests go below it.
     pub fn with_base_url(api_key: &str, base_url: &str) -> Result<Self> {
+        let base_url = Url::parse(base_url)?;
+        if base_url.cannot_be_a_base() {
+            return Err(url::ParseError::RelativeUrlWithCannotBeABaseBase.into());
+        }
         Ok(Self {
             client: http_client(true, TIMEOUT_SECS)?,
-            base_url: Url::parse(base_url)?,
+            base_url,
             api_key: api_key_header(api_key)?,
         })
     }
@@ -74,9 +82,20 @@ impl SiteManagerClient {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<T> {
-        let url = with_query(join_below(&self.base_url, "/", path)?, query);
-        let mut request =
-            self.client.request(method, url).header("x-api-key", self.api_key.clone());
+        self.send(method, join_below(&self.base_url, "/", path)?, query, body).await
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: Url,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<T> {
+        let mut request = self
+            .client
+            .request(method, with_query(url, query))
+            .header("x-api-key", self.api_key.clone());
         if let Some(body) = body {
             request = request.json(body);
         }
@@ -106,10 +125,22 @@ impl SiteManagerClient {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<T> {
-        let console = path_segment(console_id)?;
-        let base = format!("/v1/connector/consoles/{console}/");
-        let url = join_below(&self.base_url, &base, path)?;
-        self.request(method, url.path(), query, body).await
+        self.console_request_below("", console_id, method, path, query, body).await
+    }
+
+    /// Pass a request on to a console. `path` can't leave `scope`, a path on the
+    /// console that is empty or ends with a slash.
+    pub(crate) async fn console_request_below<T: DeserializeOwned>(
+        &self,
+        scope: &str,
+        console_id: &str,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<T> {
+        let base = format!("/v1/connector/consoles/{}/{scope}", path_segment(console_id)?);
+        self.send(method, join_below(&self.base_url, &base, path)?, query, body).await
     }
 
     /// Get the `data` of a reply.
@@ -125,22 +156,19 @@ impl SiteManagerClient {
         query: &[(&str, String)],
     ) -> Result<Vec<T>> {
         let mut items = Vec::new();
-        let mut token: Option<String> = None;
+        let mut seen = HashSet::new();
+        let mut page_query = query.to_vec();
         loop {
-            let mut query = query.to_vec();
-            if let Some(token) = &token {
-                query.push(("nextToken", token.clone()));
-            }
-            let reply: Envelope<Vec<T>> = self.request(Method::GET, path, &query, None).await?;
+            let reply: Envelope<Vec<T>> =
+                self.request(Method::GET, path, &page_query, None).await?;
             items.extend(reply.data);
-            match reply.next_token.filter(|next| !next.is_empty()) {
-                None => return Ok(items),
-                Some(next) if token.as_ref() == Some(&next) => {
-                    return Err(UnifiError::InvalidResponse(
-                        "the list repeats the same page".to_string(),
-                    ));
-                }
-                next => token = next,
+            let Some(token) = reply.next_token.filter(|token| !token.is_empty()) else {
+                return Ok(items);
+            };
+            page_query.truncate(query.len());
+            page_query.push(("nextToken", token.clone()));
+            if !seen.insert(token) {
+                return Err(UnifiError::InvalidResponse("the list repeats a page".to_string()));
             }
         }
     }
@@ -193,13 +221,12 @@ impl SiteManagerClient {
     ) -> Result<Vec<IspMetrics>> {
         let path = format!("v1/isp-metrics/{}/query", interval.as_str());
         let body = json!({ "sites": sites });
-        let mut reply: Envelope<Value> =
-            self.request(Method::POST, &path, &[], Some(&body)).await?;
+        let reply: Envelope<Value> = self.request(Method::POST, &path, &[], Some(&body)).await?;
         if reply.data["status"] == "partialSuccess" {
             let message = reply.data["message"].as_str().unwrap_or("some sites have no metrics");
             return Err(UnifiError::api_error("partialSuccess", message));
         }
-        Ok(serde_json::from_value(reply.data["metrics"].take())?)
+        take_field(reply.data, "metrics")
     }
 
     /// List SD-WAN configurations.

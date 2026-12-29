@@ -1,9 +1,9 @@
 use super::*;
-use threatflux_unifi_sdk::UnifiError;
 use threatflux_unifi_sdk::official::NetworkApi;
 use threatflux_unifi_sdk::site_manager::{
     MetricInterval, MetricQuery, MetricRange, SiteManagerClient,
 };
+use threatflux_unifi_sdk::{Method, UnifiError};
 
 fn client(server: &MockServer) -> SiteManagerClient {
     SiteManagerClient::with_base_url("cloud-key", &server.base_url()).unwrap()
@@ -139,8 +139,8 @@ async fn the_network_api_works_through_the_cloud() {
     let err = api.site("s1").unwrap().networks().list_all(None).await.unwrap_err();
     assert!(matches!(err, UnifiError::RateLimited { retry_after_secs: Some(20) }), "{err}");
     // A path can't reach another console.
-    let get = threatflux_unifi_sdk::Method::GET;
-    let err = cloud.console_request::<Value>("h1", get, "../h2/x", &[], None).await.unwrap_err();
+    let err =
+        cloud.console_request::<Value>("h1", Method::GET, "../h2/x", &[], None).await.unwrap_err();
     assert!(matches!(err, UnifiError::InvalidInput(_)), "{err}");
 }
 
@@ -169,11 +169,112 @@ async fn the_api_key_is_not_sent_to_another_origin() {
         format!("/\\{host}/v1/hosts"),
         format!("\\\\{host}/v1/hosts"),
     ] {
-        let get = threatflux_unifi_sdk::Method::GET;
-        let err = cloud.request::<Value>(get, &path, &[], None).await.unwrap_err();
+        let err = cloud.request::<Value>(Method::GET, &path, &[], None).await.unwrap_err();
         assert!(matches!(err, UnifiError::InvalidInput(_)), "{path}: {err}");
     }
     for mock in anything {
         mock.assert_calls_async(0).await;
+    }
+}
+
+#[tokio::test]
+async fn local_and_cloud_take_the_same_paths() {
+    let local = unifi_os().await;
+    let cloud = MockServer::start_async().await;
+    let api_path = "/proxy/network/integration/v1";
+    let info = json!({ "applicationVersion": "11.1.65" });
+    let cloud_path = format!("/v1/connector/consoles/h1:123{api_path}");
+    reply(&local, GET, format!("{api_path}/info"), info.clone()).await;
+    reply(&cloud, GET, format!("{cloud_path}/info"), info).await;
+    let sites = [(&local, api_path), (&cloud, cloud_path.as_str())].map(|(server, path)| {
+        server.mock_async(move |when, then| {
+            when.method(GET)
+                .path(format!("{path}/sites"))
+                .query_param("limit", "5")
+                .query_param("offset", "1");
+            then.status(200).json_body(json!([]));
+        })
+    });
+    for mock in sites {
+        mock.await;
+    }
+    let config = UnifiConfig::for_api_key(local.base_url());
+    let controller = UnifiClient::connect_with_api_key(config, "key-1").await.unwrap();
+    let account = client(&cloud);
+
+    let apis = [NetworkApi::new(&controller), NetworkApi::through_cloud(&account, "h1:123")];
+    for api in apis {
+        for path in ["info", "/info", "sites/../info"] {
+            let info: Value = api.request(Method::GET, path, &[], None).await.unwrap();
+            assert_eq!(info["applicationVersion"], "11.1.65", "{path}");
+        }
+        let offset = [("offset", "1".to_string())];
+        let _: Value = api.request(Method::GET, "sites?limit=5", &offset, None).await.unwrap();
+        for path in [
+            "../../api/s/default/stat/health",
+            "../v1/info",
+            "..",
+            "../../../../h1:123/proxy/network/integration/v1/info",
+            "a/%2e%2e/%2E%2E/x",
+            "//info",
+            "http:info",
+        ] {
+            let err = api.request::<Value>(Method::GET, path, &[], None).await.unwrap_err();
+            assert!(matches!(err, UnifiError::InvalidInput(_)), "{path}: {err}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_base_path_is_kept() {
+    let server = MockServer::start_async().await;
+    reply(&server, GET, "/ui/v1/sites".into(), data(json!([]))).await;
+    reply(&server, GET, "/ui/v1/connector/consoles/h1/x".into(), json!(1)).await;
+    for base in ["/ui", "/ui/"] {
+        let cloud = SiteManagerClient::with_base_url("k", &server.url(base)).unwrap();
+        assert!(cloud.sites().await.unwrap().is_empty());
+        let reply: Value = cloud.console_request("h1", Method::GET, "x", &[], None).await.unwrap();
+        assert_eq!(reply, 1);
+    }
+    let err = SiteManagerClient::with_base_url("k", "localhost:8080").unwrap_err();
+    assert!(matches!(err, UnifiError::InvalidUrl(_)), "{err}");
+}
+
+#[tokio::test]
+async fn a_list_that_goes_in_circles_is_an_error() {
+    let server = MockServer::start_async().await;
+    for (token, next) in [("a", "b"), ("b", "a")] {
+        server
+            .mock_async(|when, then| {
+                when.method(GET).path("/v1/sites").query_param("nextToken", token);
+                then.status(200).json_body(json!({ "data": [], "nextToken": next }));
+            })
+            .await;
+    }
+    let first = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/v1/sites").query_param_missing("nextToken");
+            then.status(200).json_body(json!({ "data": [], "nextToken": "a" }));
+        })
+        .await;
+    let read = client(&server);
+    let read = tokio::time::timeout(std::time::Duration::from_secs(10), read.sites());
+    let err = read.await.expect("the list ends").unwrap_err();
+    assert!(matches!(err, UnifiError::InvalidResponse(_)), "{err}");
+    first.assert_calls_async(1).await;
+}
+
+#[tokio::test]
+async fn metrics_of_an_unexpected_shape_are_an_error() {
+    let server = MockServer::start_async().await;
+    for body in [json!([]), json!("x"), json!({})] {
+        let mock =
+            reply(&server, POST, "/v1/isp-metrics/1h/query".into(), data(body.clone())).await;
+        let err = client(&server)
+            .query_isp_metrics(MetricInterval::OneHour, &[])
+            .await
+            .expect_err("no metrics");
+        assert!(matches!(err, UnifiError::InvalidResponse(_)), "{body}: {err}");
+        mock.delete_async().await;
     }
 }

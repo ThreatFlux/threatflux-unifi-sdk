@@ -117,8 +117,8 @@ impl<'a> NetworkApi<'a> {
                 client.request(method, ApiScope::Official, path, query, body).await
             }
             Transport::Cloud { client, console_id } => {
-                let path = format!("proxy/network/integration/v1/{path}");
-                client.console_request(console_id, method, &path, query, body).await
+                let scope = "proxy/network/integration/v1/";
+                client.console_request_below(scope, console_id, method, path, query, body).await
             }
         }
     }
@@ -141,14 +141,21 @@ impl<'a> NetworkApi<'a> {
 
     /// Use a site by the name that the private API has for it, such as
     /// `default`, or by its display name.
+    ///
+    /// Fails if several sites have that display name.
     pub async fn site_by_name(&self, name: &str) -> Result<SiteApi<'a>> {
         let sites = self.sites().list_all(None).await?;
-        let site = sites
-            .iter()
-            .find(|site| site.internal_reference == name)
-            .or_else(|| sites.iter().find(|site| site.name == name))
-            .ok_or_else(|| UnifiError::NotFound(format!("Site {name} not found")))?;
-        self.site(&site.id)
+        if let Some(site) = sites.iter().find(|site| site.internal_reference == name) {
+            return self.site(&site.id);
+        }
+        let mut named = sites.iter().filter(|site| site.name == name);
+        match (named.next(), named.next()) {
+            (Some(site), None) => self.site(&site.id),
+            (None, _) => Err(UnifiError::NotFound(format!("Site {name} not found"))),
+            _ => Err(UnifiError::InvalidInput(format!(
+                "several sites are named {name}; use the site's ID instead"
+            ))),
+        }
     }
 
     /// Devices that wait for adoption, on any site.
@@ -231,16 +238,26 @@ pub struct Page<T> {
 pub struct List<'a, T> {
     api: NetworkApi<'a>,
     path: String,
+    filters: bool,
     items: PhantomData<fn() -> T>,
 }
 
 impl<'a, T: DeserializeOwned> List<'a, T> {
     const fn new(api: NetworkApi<'a>, path: String) -> Self {
-        Self { api, path, items: PhantomData }
+        Self { api, path, filters: true, items: PhantomData }
+    }
+
+    /// Refuse filters, for a list that the API has none for.
+    const fn without_filters(mut self) -> Self {
+        self.filters = false;
+        self
     }
 
     /// Read one page.
     pub async fn list(&self, query: &ListQuery) -> Result<Page<T>> {
+        if query.filter.is_some() && !self.filters {
+            return Err(UnifiError::InvalidInput("the API can't filter this list".to_string()));
+        }
         self.api.request(Method::GET, &self.path, &query.parameters(), None).await
     }
 

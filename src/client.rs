@@ -907,6 +907,14 @@ fn parse_reply(body: &str) -> Result<Value> {
     }
 }
 
+/// Take one field out of a reply. Fails if the reply does not have it.
+pub(crate) fn take_field<T: DeserializeOwned>(mut reply: Value, field: &str) -> Result<T> {
+    let value = reply.get_mut(field).map(Value::take).ok_or_else(|| {
+        UnifiError::InvalidResponse(format!("the reply does not have the field {field}"))
+    })?;
+    serde_json::from_value(value).map_err(|e| invalid_reply(&e))
+}
+
 /// Parse a successful reply, removing the private API's envelope.
 pub(crate) fn parse_body<T: DeserializeOwned>(body: &str) -> Result<T> {
     let mut value = parse_reply(body)?;
