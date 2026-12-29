@@ -267,3 +267,54 @@ async fn a_direction_that_the_config_does_not_limit_has_no_limit() {
     assert_eq!(writes[0].1["bandwidth_limit"], limit);
     assert_eq!(write(site(limit), config, APPLY).await, []);
 }
+
+#[tokio::test]
+async fn an_update_leaves_no_condition_that_would_change_its_meaning() {
+    let old = rule(json!({ "protocol": "tcp", "protocol_match_excepted": true }));
+    let config = json!({ "firewall": { "lan_in": [{ "name": "r", "action": "accept",
+        "protocol": "udp", "enabled": true }] } });
+    let writes = write(json!({ "firewallrule": [old] }), config, APPLY).await;
+    assert_eq!(writes[0].1["protocol"], "udp");
+    assert_eq!(writes[0].1["protocol_match_excepted"], false);
+
+    let weekly = json!({ "mode": "CUSTOM", "date_start": "2026-01-01", "date_end": "2026-01-02",
+        "repeat_on_days": ["mon"], "time_range_start": "08:00", "time_range_end": "09:00" });
+    let config = json!({ "traffic_rules": [{ "description": "t", "enabled": true,
+        "action": "block", "target_devices": "all_clients", "matching_target": "all_traffic",
+        "schedule": { "days": ["mon"], "start_time": "08:00", "end_time": "09:00" } }] });
+    let site = json!({ "trafficrules": [traffic_rule(json!({ "schedule": weekly }))] });
+    let schedule = write(site, config, APPLY).await[0].1["schedule"].clone();
+    assert_eq!(schedule["mode"], "EVERY_WEEK");
+    assert!(schedule["date_start"].as_str().unwrap_or_default().is_empty(), "{schedule}");
+}
+
+#[tokio::test]
+async fn a_new_source_of_a_port_forward_is_in_force() {
+    let forward = |fields: Value| {
+        let forward = json!({ "_id": "f1", "name": "web", "enabled": true, "dst_port": "80",
+            "fwd": "10.0.0.2", "fwd_port": "80", "proto": "tcp", "pfwd_interface": "wan" });
+        json!({ "portforward": [with(forward, &fields)] })
+    };
+    let config = |source: Value| {
+        json!({ "port_forward": [{ "name": "web", "enabled": true, "dst_port": "80",
+            "fwd": "10.0.0.2", "fwd_port": "80", "proto": "tcp", "src": source }] })
+    };
+    let limited = json!({ "limited": { "src_ip": "192.0.2.1" } });
+    let open = json!({ "src": "any", "src_limiting_enabled": false, "src_limiting_type": "ip" });
+    let writes = write(forward(open), config(limited.clone()), APPLY).await;
+    assert_eq!(writes[0].1["src"], "192.0.2.1");
+    assert_eq!(writes[0].1["src_limiting_enabled"], true);
+
+    let by_group = json!({ "src": "any", "src_limiting_enabled": true,
+                           "src_limiting_type": "firewall_group" });
+    let writes = write(forward(by_group), config(limited.clone()), APPLY).await;
+    assert_eq!(writes[0].1["src_limiting_type"], "ip");
+
+    let closed = json!({ "src": "192.0.2.1", "src_limiting_enabled": true });
+    let writes = write(forward(closed), config(json!("any")), APPLY).await;
+    assert_eq!(writes[0].1["src_limiting_enabled"], false);
+
+    // Controllers without the switches are not sent any.
+    let writes = write(forward(json!({ "src": "any" })), config(limited), APPLY).await;
+    assert_eq!(writes[0].1.get("src_limiting_enabled"), None);
+}

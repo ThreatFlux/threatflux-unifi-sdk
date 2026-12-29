@@ -3,7 +3,7 @@
 use crate::config::{FirewallRuleConfig, TrafficRuleConfig};
 use crate::error::{Result, UnifiError};
 use crate::models::traffic::TrafficSchedule;
-use crate::models::{FirewallGroup, FirewallRule, TrafficRule};
+use crate::models::{FirewallGroup, FirewallRule, PortForward, TrafficRule};
 use crate::services::firewall::current_rule_index;
 use crate::services::{FirewallService, PortForwardService, TrafficService};
 use crate::types::{FirewallRuleset, OpenEnum};
@@ -80,6 +80,11 @@ fn desired_rule(
     }
     if config.rule_index.is_none() {
         unmanaged.push("rule_index");
+    }
+    // It turns the match around, so it can't stay with another protocol.
+    let excepted = "protocol_match_excepted";
+    if model.protocol != current.protocol && current.extra.contains_key(excepted) {
+        model.extra.insert(excepted.to_string(), false.into());
     }
     Ok(Desired::new(&model)?.without(&unmanaged).clearing(&[
         "src_address",
@@ -164,13 +169,30 @@ pub(super) async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
         |(config, desired), current| {
             let unmanaged: &[&str] =
                 if config.pfwd_interface.is_none() { &["pfwd_interface"] } else { &[] };
-            Desired::new(desired)?.without(unmanaged).update(current)
+            let desired = with_source_limit(desired.clone(), current);
+            Desired::new(&desired)?.without(unmanaged).update(current)
         },
     )?;
     run.write(&models, found).await?;
 
     run.spare(&mut rest, |forward| describes_port_forward(forward) && deletable(forward))?;
     run.prune(rest).await
+}
+
+/// Set the switches that newer controllers have beside the source, so that they
+/// agree with a new one.
+fn with_source_limit(mut desired: PortForward, current: &PortForward) -> PortForward {
+    let Some(source) = desired.src.as_ref().filter(|_| desired.src != current.src) else {
+        return desired;
+    };
+    let limited = source != "any";
+    if current.extra.contains_key("src_limiting_enabled") {
+        desired.extra.insert("src_limiting_enabled".to_string(), limited.into());
+    }
+    if limited && current.extra.contains_key("src_limiting_type") {
+        desired.extra.insert("src_limiting_type".to_string(), "ip".into());
+    }
+    desired
 }
 
 pub(super) async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References) -> Result<()> {
@@ -226,10 +248,15 @@ fn traffic_rule_update(
             limit.enabled = false;
         }
     }
+    // Dates belong to the schedule that had them.
+    let mode = |rule: &TrafficRule| rule.schedule.as_ref().map(|schedule| schedule.mode.clone());
+    let dates: &[&str] =
+        if mode(&desired) == mode(current) { &[] } else { &["date_start", "date_end"] };
     // A direction that the config doesn't limit has no limit.
     Desired::new(&desired)?
         .without(unmanaged)
         .clearing(cleared)
+        .clearing_in("schedule", dates)
         .clearing_in("bandwidth_limit", &["download_limit_kbps", "upload_limit_kbps"])
         .update(current)
 }
