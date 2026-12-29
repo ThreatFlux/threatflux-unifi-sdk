@@ -13,7 +13,6 @@ mod vpn;
 
 use std::collections::{HashMap, HashSet};
 
-use serde::Serialize;
 use tracing::warn;
 
 use crate::client::UnifiClient;
@@ -245,7 +244,7 @@ impl Run<'_> {
 
     /// Plan the deletion of records that the config doesn't have, or delete
     /// them. Does nothing without the prune option, and never touches a record
-    /// that the controller protects.
+    /// that is not [`deletable`].
     async fn prune<T: Record>(&mut self, records: Vec<T>) -> Result<()> {
         if !self.options.prune {
             return Ok(());
@@ -332,8 +331,11 @@ fn list_if_wanted<T>(records: Result<Vec<T>>, wanted: bool) -> Result<Vec<T>> {
 }
 
 /// Whether a prune may delete a record. The controller marks those that it
-/// needs itself.
-fn deletable<T: Serialize>(record: &T) -> bool {
+/// needs itself, and an undo could not bring back one that can't be created.
+fn deletable<T: Record>(record: &T) -> bool {
+    if record.check_new().is_err() {
+        return false;
+    }
     let record = serde_json::to_value(record).unwrap_or_default();
     record["attr_no_delete"] != true && record["extra"]["attr_no_delete"] != true
 }

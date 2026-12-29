@@ -143,8 +143,9 @@ them, and they are never pruned:
 - traffic rules with ports, several targets or other schedules
 - records of a type or action that the SDK does not know
 
-WAN and VPN client networks, and records that the controller marks as not
-deletable, are never pruned either.
+WAN and VPN client networks, records that the controller marks as not deletable,
+and OpenVPN site-to-site VPNs, which an undo could not create again, are never
+pruned either.
 
 `sync::diff` performs controller reads and computes changes without writes. To
 plan a prune too, use `sync::apply` with `dry_run` and `prune`.

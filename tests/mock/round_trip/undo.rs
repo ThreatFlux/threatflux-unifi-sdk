@@ -144,3 +144,24 @@ async fn an_undo_of_a_reservation_gives_a_known_client_its_name_back() {
     let undo = json!({ "mac": MAC, "use_fixedip": false, "name": "Old", "network_id": "" });
     assert_eq!(site.writes(), [("PUT rest/user/u1".to_string(), undo)]);
 }
+
+#[tokio::test]
+async fn a_prune_deletes_only_vpns_that_an_undo_can_create_again() {
+    let vpn = |id: &str, kind: &str| {
+        json!({ "_id": id, "name": id, "enabled": true, "purpose": "site-vpn", "vpn_type": kind,
+                "ipsec_peer_ip": "203.0.113.1", "x_ipsec_pre_shared_key": "psk" })
+    };
+    let vpns = json!([vpn("gone-ipsec", "ipsec-vpn"), vpn("gone-open", "openvpn-vpn")]);
+    let site = Site::new(json!({ "networkconf": vpns })).await;
+    let client = connect(&site.server).await;
+    let report = apply(&client, &load(json!({ "vpn": {} })).unwrap(), PRUNE).await.unwrap();
+    let paths = |writes: Vec<(String, Value)>| -> Vec<String> {
+        writes.into_iter().map(|(path, _)| path).collect()
+    };
+    assert_eq!(paths(site.writes()), ["DELETE rest/networkconf/gone-ipsec"]);
+
+    report.rollback(&client).await.unwrap();
+    let writes = site.writes();
+    assert_eq!(writes[0].1["x_ipsec_pre_shared_key"], "psk");
+    assert_eq!(paths(writes), ["POST rest/networkconf"]);
+}

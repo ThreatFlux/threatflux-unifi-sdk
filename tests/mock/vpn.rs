@@ -111,6 +111,32 @@ async fn a_peer_is_created_on_its_server() {
 }
 
 #[tokio::test]
+async fn a_peer_created_without_a_reply_keeps_its_client_settings() {
+    let server = unifi_os().await;
+    reply(&server, GET, format!("{SITE_V2}/wireguard/wg/users"), json!([peer()])).await;
+    let create = server
+        .mock_async(|when, then| {
+            when.method(POST).path(format!("{SITE_V2}/wireguard/wg/users/batch"));
+            then.status(204);
+        })
+        .await;
+    let client = connect(&server).await;
+    let mut phone = WireGuardPeer::new("Phone", "peer-public");
+    phone.server_id = Some("wg".to_string());
+    phone.persistent_keepalive = Some(15);
+    let mut created = VpnService::new(&client).create_wireguard_peer(&phone).await.unwrap();
+    create.assert_async().await;
+    assert_eq!(created.id.as_deref(), Some("p1"));
+
+    created.private_key = Some("mine".to_string());
+    let mut wg = WireGuardServer::new("VPN", "10.9.0.1/24");
+    wg.public_key = Some("server-public".to_string());
+    let config =
+        VpnService::wireguard_client_config(&wg, &created, "vpn.example.com", None).unwrap();
+    assert!(config.contains("PersistentKeepalive = 15"), "{config}");
+}
+
+#[tokio::test]
 async fn peers_use_the_v2_api() {
     let server = unifi_os().await;
     reply(&server, GET, format!("{SITE}/rest/networkconf"), envelope(networks())).await;

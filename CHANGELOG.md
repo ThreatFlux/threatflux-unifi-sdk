@@ -170,7 +170,7 @@ This file records changes that need more context than a commit subject.
 - `sync --prune` no longer deletes WAN and VPN records as networks that the file
   leaves out, or firewall rules that a config file can't express. A file with a
   `vpn` section, even an empty one, still lets it delete site-to-site VPNs that
-  the section doesn't list.
+  the section doesn't list, except OpenVPN ones, which can't be created again.
 - `SyncReport` holds only changes that the controller confirmed. Rolling back
   goes on after a step that fails, and creates a record again only if it is gone.
 - `sync` pairs records that share a name, such as SRV records or port forwards,
