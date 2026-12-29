@@ -55,3 +55,41 @@ async fn sync_names_the_changes_made_before_an_error() {
     std::fs::remove_file(&config).unwrap();
     assert!(!ok && output.contains("before the error: Create Network: New"), "{output}");
 }
+
+#[tokio::test]
+async fn diff_with_prune_lists_deletions() {
+    let server = unifi_os().await;
+    let networks = json!([{ "_id": "n1", "name": "Old", "purpose": "corporate" }]);
+    reply(&server, GET, format!("{SITE}/rest/networkconf"), envelope(networks)).await;
+    for collection in ["firewallgroup", "firewallrule", "portforward", "user"] {
+        reply(&server, GET, format!("{SITE}/rest/{collection}"), envelope(json!([]))).await;
+    }
+    reply(&server, GET, format!("{SITE}/stat/sysinfo"), envelope(json!([{ "version": "8.6.9" }])))
+        .await;
+    reply(&server, GET, format!("{SITE_V2}/trafficrules"), json!([])).await;
+    let config = std::env::temp_dir().join(format!("unifi-cli-diff-{}.json", std::process::id()));
+    let content =
+        json!({ "unifi": { "host": server.base_url(), "username": "u", "password": "p" } });
+    std::fs::write(&config, content.to_string()).unwrap();
+    let path = config.to_str().unwrap();
+    let pruned = run(&server, &["diff", "--prune", "--config", path]).await;
+    let kept = run(&server, &["diff", "--config", path]).await;
+    std::fs::remove_file(&config).unwrap();
+    assert_eq!(pruned, (true, "Delete Network: Old\n".to_string()));
+    assert_eq!(kept, (true, String::new()));
+}
+
+#[tokio::test]
+async fn an_empty_api_key_counts_as_unset() {
+    let server = unifi_os().await;
+    let forwards = envelope(json!([]));
+    reply(&server, GET, format!("{SITE}/rest/portforward"), forwards).await;
+    let login = ["--username", "u", "--password", "p"];
+    let list = ["port-forward", "list"];
+    let args = [&["--api-key", ""], &login[..], &list[..]].concat();
+    assert_eq!(run(&server, &args).await, (true, "[]\n".to_string()));
+
+    let args = [&["--api-key", "k", "--two-factor-code", "123456"], &list[..]].concat();
+    let (ok, output) = run(&server, &args).await;
+    assert!(!ok && output.contains("API key"), "{output}");
+}

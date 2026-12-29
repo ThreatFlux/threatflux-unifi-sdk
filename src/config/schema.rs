@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::{Result, UnifiError};
 use crate::models::{
     ClientGroup, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, Network, PortForward,
     SiteVpn, TrafficRule, WireGuardPeer, WireGuardServer,
@@ -81,6 +82,35 @@ where
     Ok(Vec::<Day>::deserialize(deserializer)?.into_iter().map(|day| day.0).collect())
 }
 
+/// Like [`known`], for a field that may be left out.
+fn known_if_set<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + OpenEnum + std::fmt::Display,
+{
+    known(deserializer).map(Some)
+}
+
+/// A MAC address in the form that controllers store: lowercase, with colons.
+///
+/// Accepts six pairs of digits separated by `:` or `-`, and returns `None` for
+/// anything else.
+pub(crate) fn normal_mac(mac: &str) -> Option<String> {
+    let separator = if mac.contains('-') { '-' } else { ':' };
+    let pairs: Vec<&str> = mac.split(separator).collect();
+    let valid = pairs.len() == 6
+        && pairs
+            .iter()
+            .all(|pair| pair.len() == 2 && pair.bytes().all(|digit| digit.is_ascii_hexdigit()));
+    valid.then(|| pairs.join(":").to_ascii_lowercase())
+}
+
+/// Read a MAC address of a config, or fail if it is none.
+pub(crate) fn checked_mac(mac: &str) -> Result<String> {
+    normal_mac(mac)
+        .ok_or_else(|| UnifiError::InvalidInput(format!("{mac:?} is not a valid MAC address")))
+}
+
 /// Connection configuration for the UniFi controller.
 ///
 /// # Security
@@ -89,6 +119,7 @@ where
 /// Production configuration should set it to `true` and use a trusted
 /// controller certificate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnifiConnectionConfig {
     /// Controller URL, hostname, or IP address.
     pub host: String,
@@ -126,13 +157,14 @@ impl UnifiConnectionConfig {
     }
 
     /// Connect with the API key, or else with the username and password.
-    pub async fn connect(&self) -> crate::error::Result<crate::client::UnifiClient> {
+    pub async fn connect(&self) -> Result<crate::client::UnifiClient> {
         let config = self.to_client_config();
-        match &self.api_key {
+        // An empty key comes from a variable that is set to nothing.
+        match self.api_key.as_deref().filter(|key| !key.is_empty()) {
             Some(api_key) => {
                 crate::client::UnifiClient::connect_with_api_key(config, api_key).await
             }
-            None if self.username.is_empty() => Err(crate::error::UnifiError::InvalidInput(
+            None if self.username.is_empty() => Err(UnifiError::InvalidInput(
                 "the config needs an api_key, or a username and password".to_string(),
             )),
             None => crate::client::UnifiClient::connect(config).await,
@@ -142,6 +174,7 @@ impl UnifiConnectionConfig {
 
 /// Top-level declarative configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnifiDeclarativeConfig {
     pub unifi: UnifiConnectionConfig,
 
@@ -181,8 +214,9 @@ pub struct NetworkConfig {
     #[serde(default, deserialize_with = "known")]
     pub purpose: NetworkPurpose,
 
-    #[serde(default)]
-    pub vlan_enabled: bool,
+    /// Whether the network is tagged. By default it is if `vlan` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan_enabled: Option<bool>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vlan: Option<u16>,
@@ -205,19 +239,23 @@ pub struct NetworkConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub networkgroup: Option<String>,
 
+    /// Other fields of the controller's network record, by the controller's
+    /// name. They take precedence over the fields above.
     #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
 impl NetworkConfig {
     /// Convert to SDK network model.
-    #[must_use]
-    pub fn to_model(&self) -> Network {
+    ///
+    /// Fails on more DNS servers than a network can have, and on an extra field
+    /// whose value has the wrong type.
+    pub fn to_model(&self) -> Result<Network> {
         let mut network =
             Network::new_corporate(self.name.clone(), self.subnet.clone().unwrap_or_default());
         network.name.clone_from(&self.name);
         network.purpose = self.purpose;
-        network.vlan_enabled = if self.vlan_enabled { true } else { self.vlan.is_some() };
+        network.vlan_enabled = self.vlan_enabled.unwrap_or_else(|| self.vlan.is_some());
         network.vlan = self.vlan;
         network.subnet.clone_from(&self.subnet);
         network.gateway.clone_from(&self.gateway);
@@ -232,23 +270,41 @@ impl NetworkConfig {
             network.dhcp_start.clone_from(&dhcp.start);
             network.dhcp_stop.clone_from(&dhcp.stop);
             network.dhcp_lease = dhcp.lease;
-            if let Some(dns) = &dhcp.dns {
-                network.dhcp_dns_enabled = !dns.is_empty();
-                network.dhcp_dns_1 = dns.first().cloned();
-                network.dhcp_dns_2 = dns.get(1).cloned();
+        }
+
+        // Merged as a record, because an extra field may be one that the model
+        // has a field for.
+        let mut record = serde_json::to_value(network)?;
+        if let Some(dns) = self.dhcp.as_ref().and_then(|dhcp| dhcp.dns.as_ref()) {
+            if dns.len() > DHCP_DNS_FIELDS.len() {
+                return Err(self.invalid(&format!(
+                    "DHCP takes at most {} DNS servers",
+                    DHCP_DNS_FIELDS.len()
+                )));
+            }
+            record["dhcpd_dns_enabled"] = (!dns.is_empty()).into();
+            for (field, server) in DHCP_DNS_FIELDS.iter().zip(dns) {
+                record[field] = server.as_str().into();
             }
         }
-
-        for (key, value) in &self.extra {
-            network.extra.insert(key.clone(), value.clone());
+        for (field, value) in &self.extra {
+            record[field] = value.clone();
         }
+        serde_json::from_value(record).map_err(|error| self.invalid(&error.to_string()))
+    }
 
-        network
+    fn invalid(&self, reason: &str) -> UnifiError {
+        UnifiError::InvalidInput(format!("network {:?}: {reason}", self.name))
     }
 }
 
+/// Fields of a network record for the DNS servers that DHCP hands out.
+pub(crate) const DHCP_DNS_FIELDS: [&str; 4] =
+    ["dhcpd_dns_1", "dhcpd_dns_2", "dhcpd_dns_3", "dhcpd_dns_4"];
+
 /// DHCP settings for a network.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DhcpConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -258,12 +314,14 @@ pub struct DhcpConfig {
     pub stop: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<u32>,
+    /// Up to four DNS servers. An empty list means the gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<Vec<String>>,
 }
 
 /// Firewall group config.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FirewallGroupConfig {
     pub name: String,
     #[serde(rename = "type", deserialize_with = "known")]
@@ -276,19 +334,15 @@ impl FirewallGroupConfig {
     /// Convert to SDK firewall group model.
     #[must_use]
     pub fn to_model(&self) -> FirewallGroup {
-        FirewallGroup {
-            id: None,
-            name: self.name.clone(),
-            group_type: self.group_type,
-            group_members: self.members.clone(),
-            site_id: None,
-            extra: HashMap::new(),
-        }
+        let mut group = FirewallGroup::address_group(self.name.clone(), self.members.clone());
+        group.group_type = self.group_type;
+        group
     }
 }
 
 /// Firewall rules by ruleset.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct FirewallConfig {
     #[serde(default)]
     pub wan_in: Vec<FirewallRuleConfig>,
@@ -332,6 +386,7 @@ impl FirewallConfig {
 
 /// Firewall rule configuration (name-based references).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FirewallRuleConfig {
     pub name: String,
     #[serde(default)]
@@ -377,6 +432,7 @@ pub struct FirewallRuleConfig {
 
 /// Port forwarding configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PortForwardConfig {
     pub name: String,
     #[serde(default = "default_true")]
@@ -395,13 +451,16 @@ pub struct PortForwardConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum PortForwardSourceConfig {
     #[serde(rename = "any")]
     Any,
+    /// Only `src_ip`, which must be set.
     #[serde(rename = "limited")]
     Limited {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         src_ip: Option<String>,
+        /// Refused, because no controller field is known for it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         src_firewallgroup: Option<String>,
     },
@@ -409,6 +468,7 @@ pub enum PortForwardSourceConfig {
 
 /// Traffic rule configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrafficRuleConfig {
     pub description: String,
     #[serde(default)]
@@ -435,7 +495,7 @@ pub enum TrafficActionConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum MatchingTargetConfig {
     #[default]
     AllTraffic,
@@ -457,7 +517,7 @@ pub enum MatchingTargetConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum TargetDevicesConfig {
     #[default]
     AllClients,
@@ -470,6 +530,7 @@ pub enum TargetDevicesConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScheduleConfig {
     #[serde(deserialize_with = "known_days")]
     pub days: Vec<DayOfWeek>,
@@ -478,6 +539,7 @@ pub struct ScheduleConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BandwidthLimitConfig {
     pub download_kbps: Option<u32>,
     pub upload_kbps: Option<u32>,
@@ -485,6 +547,7 @@ pub struct BandwidthLimitConfig {
 
 /// VPN configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VpnConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard: Option<WireGuardConfig>,
@@ -493,6 +556,7 @@ pub struct VpnConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireGuardConfig {
     pub name: Option<String>,
     #[serde(default)]
@@ -509,6 +573,7 @@ pub struct WireGuardConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireGuardClientConfig {
     pub name: String,
     pub public_key: String,
@@ -523,12 +588,14 @@ pub struct WireGuardClientConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SiteToSiteConfig {
     pub name: String,
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default, deserialize_with = "known")]
-    pub vpn_type: SiteVpnType,
+    /// By default, `ipsec-vpn` with a `remote_ip` and `auto` without one.
+    #[serde(default, deserialize_with = "known_if_set", skip_serializing_if = "Option::is_none")]
+    pub vpn_type: Option<SiteVpnType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -541,6 +608,7 @@ pub struct SiteToSiteConfig {
 
 /// DHCP reservation config with name-based network reference.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DhcpReservationConfig {
     pub mac: String,
     pub ip: String,
@@ -552,6 +620,7 @@ pub struct DhcpReservationConfig {
 
 /// DNS configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DnsConfig {
     #[serde(default)]
     pub records: Vec<DnsRecordConfig>,
@@ -562,6 +631,7 @@ pub struct DnsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DnsRecordConfig {
     pub key: String,
     pub value: String,
@@ -581,6 +651,7 @@ pub struct DnsRecordConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DnsFilteringConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -590,6 +661,7 @@ pub struct DnsFilteringConfig {
 
 /// Client policies (blocked list, groups).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientsConfig {
     #[serde(default)]
     pub blocked: Vec<BlockedClientConfig>,
@@ -598,6 +670,7 @@ pub struct ClientsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlockedClientConfig {
     pub mac: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -605,6 +678,7 @@ pub struct BlockedClientConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientGroupConfig {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -616,13 +690,10 @@ pub struct ClientGroupConfig {
 impl ClientGroupConfig {
     #[must_use]
     pub fn to_model(&self) -> ClientGroup {
-        ClientGroup {
-            id: None,
-            name: self.name.clone(),
-            qos_rate_max_down: self.qos_rate_max_down,
-            qos_rate_max_up: self.qos_rate_max_up,
-            extra: HashMap::new(),
-        }
+        let mut group = ClientGroup::new(self.name.clone());
+        group.qos_rate_max_down = self.qos_rate_max_down;
+        group.qos_rate_max_up = self.qos_rate_max_up;
+        group
     }
 }
 
@@ -631,8 +702,11 @@ fn default_true() -> bool {
 }
 
 impl PortForwardConfig {
-    #[must_use]
-    pub fn to_model(&self) -> PortForward {
+    /// Convert to SDK port forward model.
+    ///
+    /// Fails if the source is limited to nothing or to a firewall group, because
+    /// the forward would be open to everyone.
+    pub fn to_model(&self) -> Result<PortForward> {
         let mut model = PortForward::new(
             self.name.clone(),
             self.dst_port.clone(),
@@ -647,57 +721,66 @@ impl PortForwardConfig {
             model.interface.clone_from(interface);
         }
 
-        if let Some(src) = &self.src {
-            match src {
-                PortForwardSourceConfig::Any => {
-                    model.src = Some("any".to_string());
-                }
-                PortForwardSourceConfig::Limited { src_ip, src_firewallgroup } => {
-                    if let Some(ip) = src_ip {
-                        model.src = Some(ip.clone());
-                    } else if let Some(group) = src_firewallgroup {
-                        model.src = Some(group.clone());
-                    }
+        let invalid = |reason| {
+            Err(UnifiError::InvalidInput(format!("port forward {:?}: {reason}", self.name)))
+        };
+        match &self.src {
+            None => {}
+            Some(PortForwardSourceConfig::Any) => model.src = Some("any".to_string()),
+            Some(PortForwardSourceConfig::Limited { src_firewallgroup: Some(_), .. }) => {
+                return invalid(
+                    "a firewall group can't be set as the source through this API; use src_ip",
+                );
+            }
+            Some(PortForwardSourceConfig::Limited { src_ip, .. }) => {
+                match src_ip.as_deref().map(str::trim) {
+                    None | Some("") => return invalid("a limited source needs src_ip"),
+                    Some(ip) => model.src = Some(ip.to_string()),
                 }
             }
         }
 
-        model
+        Ok(model)
     }
 }
 
 impl TrafficRuleConfig {
-    #[must_use]
-    pub fn to_model(&self) -> TrafficRule {
+    /// Convert to SDK traffic rule model.
+    ///
+    /// A target network is kept as it is written, as a name or an ID. Fails on
+    /// a limit without a rate and on an invalid MAC address.
+    pub fn to_model(&self) -> Result<TrafficRule> {
+        let description = self.description.clone();
         let mut rule = match self.action {
-            TrafficActionConfig::Block => TrafficRule::block(self.description.clone()),
-            TrafficActionConfig::Allow => TrafficRule::allow(self.description.clone()),
+            TrafficActionConfig::Block => TrafficRule::block(description),
+            TrafficActionConfig::Allow => TrafficRule::allow(description),
             TrafficActionConfig::Limit => {
-                let limit = self
+                let (down, up) = self
                     .bandwidth_limit
-                    .clone()
-                    .unwrap_or(BandwidthLimitConfig { download_kbps: None, upload_kbps: None });
-                TrafficRule::rate_limit(
-                    self.description.clone(),
-                    limit.download_kbps.unwrap_or(0),
-                    limit.upload_kbps.unwrap_or(0),
-                )
+                    .as_ref()
+                    .map_or((None, None), |limit| (limit.download_kbps, limit.upload_kbps));
+                if down.is_none() && up.is_none() {
+                    return Err(UnifiError::InvalidInput(format!(
+                        "traffic rule {:?}: a limit needs download_kbps or upload_kbps",
+                        self.description
+                    )));
+                }
+                let mut rule = TrafficRule::rate_limit(description, 0, 0);
+                if let Some(limit) = &mut rule.bandwidth_limit {
+                    limit.download_kbps = down;
+                    limit.upload_kbps = up;
+                }
+                rule
             }
         };
 
         rule.enabled = self.enabled;
 
-        match &self.target_devices {
-            TargetDevicesConfig::AllClients => {
-                rule = rule.for_all_clients();
-            }
-            TargetDevicesConfig::Network { network } => {
-                rule = rule.for_network(network.clone());
-            }
-            TargetDevicesConfig::Client { mac } => {
-                rule = rule.for_client(mac.clone());
-            }
-        }
+        rule = match &self.target_devices {
+            TargetDevicesConfig::AllClients => rule.for_all_clients(),
+            TargetDevicesConfig::Network { network } => rule.for_network(network.clone()),
+            TargetDevicesConfig::Client { mac } => rule.for_client(checked_mac(mac)?),
+        };
 
         rule = match &self.matching_target {
             MatchingTargetConfig::AllTraffic => rule,
@@ -715,7 +798,7 @@ impl TrafficRuleConfig {
                 rule.with_schedule(schedule.days.clone(), &schedule.start_time, &schedule.end_time);
         }
 
-        rule
+        Ok(rule)
     }
 }
 
@@ -758,9 +841,9 @@ impl SiteToSiteConfig {
         vpn.enabled = self.enabled;
         // A tunnel to a given address is an IPsec one; `auto` links two sites
         // of the same controller.
-        if self.remote_ip.is_none() || self.vpn_type != SiteVpnType::Auto {
-            vpn.vpn_type = self.vpn_type;
-        }
+        let default_type =
+            if self.remote_ip.is_some() { SiteVpnType::Manual } else { SiteVpnType::Auto };
+        vpn.vpn_type = self.vpn_type.unwrap_or(default_type);
         vpn.remote_subnets.clone_from(&self.remote_subnets);
         vpn.local_subnets.clone_from(&self.local_subnets);
         vpn.psk.clone_from(&self.psk);
@@ -769,16 +852,16 @@ impl SiteToSiteConfig {
 }
 
 impl DhcpReservationConfig {
-    #[must_use]
-    pub fn to_model(&self, network_id: Option<String>) -> DhcpReservation {
-        let mut reservation = DhcpReservation::new(self.mac.clone(), self.ip.clone());
+    /// Convert to SDK reservation model. Fails on an invalid MAC address.
+    pub fn to_model(&self, network_id: Option<String>) -> Result<DhcpReservation> {
+        let mut reservation = DhcpReservation::new(checked_mac(&self.mac)?, self.ip.clone());
         if let Some(name) = &self.name {
             reservation = reservation.with_name(name.clone());
         }
         if let Some(network_id) = network_id {
             reservation = reservation.with_network(network_id);
         }
-        reservation
+        Ok(reservation)
     }
 }
 
@@ -796,13 +879,25 @@ impl DnsRecordConfig {
 }
 
 impl FirewallRuleConfig {
-    #[must_use]
+    /// Convert to SDK firewall rule model.
+    ///
+    /// The maps hold the ID for each network and group name. Fails on a name
+    /// that they don't have, because the rule would apply to everything without
+    /// it, and on an invalid MAC address.
     pub fn to_model(
         &self,
         ruleset: FirewallRuleset,
         network_ids: &HashMap<String, String>,
         group_ids: &HashMap<String, String>,
-    ) -> FirewallRule {
+    ) -> Result<FirewallRule> {
+        let id = |ids: &HashMap<String, String>, name: &String| {
+            ids.get(name).cloned().ok_or_else(|| {
+                UnifiError::InvalidInput(format!(
+                    "firewall rule {:?} refers to {name:?}, which is unknown",
+                    self.name
+                ))
+            })
+        };
         let mut rule = FirewallRule::new(self.name.clone(), ruleset, self.action);
         rule.enabled = self.enabled;
         if let Some(index) = self.rule_index {
@@ -815,30 +910,27 @@ impl FirewallRuleConfig {
         rule.state_invalid = self.state_invalid;
         rule.state_related = self.state_related;
         rule.src_address.clone_from(&self.src_address);
-        rule.src_mac_address.clone_from(&self.src_mac_address);
+        rule.src_mac_address = match self.src_mac_address.as_deref() {
+            Some(mac) if !mac.is_empty() => Some(checked_mac(mac)?),
+            unset => unset.map(str::to_string),
+        };
         rule.src_port.clone_from(&self.src_port);
         rule.dst_address.clone_from(&self.dst_address);
         rule.dst_port.clone_from(&self.dst_port);
 
-        if let Some(src_network) = &self.src_network
-            && let Some(id) = network_ids.get(src_network)
-        {
-            rule.src_networkconf_id = Some(id.clone());
-            rule.src_networkconf_type = Some("NETv4".to_string());
+        if let Some(network) = &self.src_network {
+            rule = rule.with_src_network(id(network_ids, network)?);
+        }
+        if let Some(network) = &self.dst_network {
+            rule = rule.with_dst_network(id(network_ids, network)?);
+        }
+        for group in &self.src_firewallgroup {
+            rule = rule.with_src_group(id(group_ids, group)?);
+        }
+        for group in &self.dst_firewallgroup {
+            rule = rule.with_dst_group(id(group_ids, group)?);
         }
 
-        if let Some(dst_network) = &self.dst_network
-            && let Some(id) = network_ids.get(dst_network)
-        {
-            rule.dst_networkconf_id = Some(id.clone());
-            rule.dst_networkconf_type = Some("NETv4".to_string());
-        }
-
-        rule.src_firewallgroup_ids =
-            self.src_firewallgroup.iter().filter_map(|name| group_ids.get(name).cloned()).collect();
-        rule.dst_firewallgroup_ids =
-            self.dst_firewallgroup.iter().filter_map(|name| group_ids.get(name).cloned()).collect();
-
-        rule
+        Ok(rule)
     }
 }

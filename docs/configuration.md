@@ -121,7 +121,12 @@ without reconciliation.
 
 `load_config(path)` chooses JSON for a `.json` extension and YAML otherwise.
 It resolves `${NAME}` in every string value after parsing. An unset variable
-is preserved literally.
+is preserved literally, and so is a `${` without a closing brace.
+
+An unknown key fails the load, so that a misspelled condition does not widen a
+rule and a misspelled section does not count as empty. Only entries of
+`networks` take other keys. They are fields of the controller's network record
+and are sent as they are.
 
 The declarative `unifi.verify_ssl` field also defaults to false when omitted.
 Set it explicitly:
@@ -151,7 +156,7 @@ not automatically consumed by `UnifiConfig`.
 | CLI variable | Flag | Default |
 | ------------ | ---- | ------- |
 | `UNIFI_HOST` | `--host` | Required for connection-based commands |
-| `UNIFI_API_KEY` | `--api-key` | Used instead of the username and password |
+| `UNIFI_API_KEY` | `--api-key` | Used instead of the username and password; unset if empty |
 | `UNIFI_USERNAME` | `--username` | Required without an API key |
 | `UNIFI_PASSWORD` | `--password` | Required without an API key |
 | `UNIFI_SITE` | `--site` | `default` |
@@ -174,9 +179,23 @@ flags, which can be exposed through process listings and shell history. Set
   that satisfy the desired operations.
 - Test controller upgrades and SDK upgrades against a non-production site.
 
-A sync changes only settings that the file contains. It stops before it writes
-anything if a section can't be read, a rule names an unknown network or group, or
-the file has legacy firewall rules and the site uses the zone-based firewall.
+A sync changes only settings that the file contains, with these rules:
+
+- A rule or reservation names a network or firewall group. If more than one
+  record has that name, use the ID, as an export does.
+- `networks` changes only LAN and WAN networks, never a VPN with the same name.
+- A network is tagged if `vlan` is set, unless `vlan_enabled` is `false`.
+- `dhcp.dns` takes up to four servers and replaces the whole list.
+- MAC addresses may use `:` or `-`.
+- A port forward's `limited` source needs `src_ip`. `src_firewallgroup` is
+  refused, because no field of the controller is known for it.
+- `action: limit` needs `download_kbps`, `upload_kbps` or both.
+- `site_to_site` entries without `vpn_type` keep the type they have. A new one is
+  `ipsec-vpn` with a `remote_ip` and `auto` without one.
+
+A sync stops before it writes anything if a section can't be read, a rule names
+an unknown network or group, or the file has legacy firewall rules and the site
+uses the zone-based firewall.
 
 Rollback data is accumulated as changes are applied, but rollback is
 best-effort and non-transactional. A controller or network failure can leave a

@@ -1,6 +1,5 @@
 //! Config parser with environment substitution.
 
-use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
@@ -59,33 +58,23 @@ fn resolve_env(value: JsonValue) -> JsonValue {
     }
 }
 
+/// Replace each `${NAME}` whose variable is set. Everything else stays as it is.
 fn substitute_env(input: &str) -> String {
     let mut output = String::new();
-    let mut chars = input.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '$' && chars.peek() == Some(&'{') {
-            chars.next();
-            let mut var = String::new();
-            for next in chars.by_ref() {
-                if next == '}' {
-                    break;
-                }
-                var.push(next);
-            }
-            if var.is_empty() {
-                output.push_str("${}");
-            } else if let Ok(value) = std::env::var(&var) {
-                output.push_str(&value);
-            } else {
-                let _ = write!(output, "${{{var}}}");
-            }
-        } else {
-            output.push(ch);
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        let Some(length) = rest[start..].find('}') else {
+            break;
+        };
+        let end = start + length;
+        output.push_str(&rest[..start]);
+        match std::env::var(&rest[start + 2..end]) {
+            Ok(value) => output.push_str(&value),
+            Err(_) => output.push_str(&rest[start..=end]),
         }
+        rest = &rest[end + 1..];
     }
-
-    output
+    output + rest
 }
 
 #[cfg(test)]
@@ -154,6 +143,44 @@ networks:
     fn yaml_config_rejects_duplicate_keys_and_malformed_input() {
         assert!(parse_yaml("unifi: {host: one, host: two, username: u, password: p}").is_err());
         assert!(parse_yaml("unifi: [").is_err());
+    }
+
+    #[test]
+    fn text_that_is_no_variable_stays_as_it_is() {
+        for text in ["", "ps${k", "${", "a${}b", "$PATH}", "é${é", "${TF_ROLLUP_UNSET}${"] {
+            assert_eq!(substitute_env(text), text);
+        }
+        if let Ok(path) = std::env::var("PATH") {
+            assert_eq!(substitute_env("a${PATH}b${"), format!("a{path}b${{"));
+        }
+    }
+
+    /// A misspelled condition or section must not be read as one left out.
+    #[test]
+    fn unknown_keys_are_refused() {
+        let load = |sections: &str| {
+            parse_yaml(&format!("unifi: {{host: h, username: u, password: p}}\n{sections}"))
+        };
+        for (sections, key) in [
+            ("firewall: {lan_in: [{name: r, action: accept, src_netwrok: LAN}]}", "src_netwrok"),
+            ("firewall: {lan_inn: []}", "lan_inn"),
+            ("portforward: []", "portforward"),
+            ("networks: [{name: LAN, dhcp: {enabled: true, dsn: []}}]", "dsn"),
+            (
+                "port_forward: [{name: a, dst_port: '1', fwd: b, fwd_port: '1', \
+                 src: {limited: {ip: 1.2.3.4}}}]",
+                "ip",
+            ),
+            ("traffic_rules: [{description: d, target_devices: {client: {mca: a}}}]", "mca"),
+            ("dns: {upstraem: []}", "upstraem"),
+        ] {
+            let error = load(sections).unwrap_err().to_string();
+            assert!(error.contains(&format!("`{key}`")), "{sections}: {error}");
+        }
+        assert!(parse_json(r#"{"unifi": {"host": "h", "apikey": "k"}}"#).is_err());
+        // Networks take any field of the controller's record.
+        let config = load("networks: [{name: LAN, x_other: 1}]").unwrap();
+        assert_eq!(config.networks[0].extra["x_other"], 1);
     }
 
     #[test]

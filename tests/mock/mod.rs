@@ -8,6 +8,7 @@ mod devices;
 mod dns;
 mod firewall;
 mod official;
+mod round_trip;
 mod site;
 mod site_manager;
 mod sync;

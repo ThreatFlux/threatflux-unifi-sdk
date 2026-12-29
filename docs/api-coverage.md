@@ -119,23 +119,44 @@ values. The sync engine supports these resource kinds:
 - Site-to-site VPNs
 - DHCP reservations
 - DNS records
+- DNS settings (upstream servers and filtering)
 - Client groups and blocked clients
 
 Only settings that the file contains are compared, and an update keeps the
-others. Switches such as `igmp_snooping` are off if the file leaves them out. WAN and VPN networks, and firewall and traffic rules that a file can't
-describe, are left out of an export and are never pruned.
+others. Switches such as `igmp_snooping` are off if the file leaves them out.
 
-`sync::diff` performs controller reads and computes changes without writes.
+An export holds LAN and WAN networks in `networks`, and WireGuard and
+site-to-site VPNs in `vpn`. It can contain secrets, such as pre-shared keys and
+the password of an internet connection. Applied to the same site, an unchanged
+export writes nothing.
+
+These are left out of an export, with a warning, because a file can't describe
+them, and they are never pruned:
+
+- firewall rules with an ICMP type, an IPsec match, an excepted protocol or a
+  gateway address in place of a network, and rules of the IPv6 rulesets
+- port forwards whose source is a firewall group
+- traffic rules with ports, several targets or other schedules
+- records of a type or action that the SDK does not know
+
+WAN and VPN client networks, and records that the controller marks as not
+deletable, are never pruned either.
+
+`sync::diff` performs controller reads and computes changes without writes. To
+plan a prune too, use `sync::apply` with `dry_run` and `prune`.
 `sync::apply` can create, update, block/unblock, and optionally prune
 resources. A `SyncReport` records inverse actions and exposes `rollback`,
 but apply and rollback are not transactions: either can partially complete.
+A deleted record that a rollback restores gets a new ID. Rules that the rollback
+restores refer to it, but other records that held the old ID do not.
 `sync::apply_into` keeps the report when a change fails. Both plan every section
 before they write, so a missing name or an unreadable section changes nothing.
 Always inspect a diff and test against a non-production site.
 
 `sync::export_config` exports the resource groups implemented by the sync
-engine. It is not a byte-for-byte backup of every controller setting; use
-`BackupService` for the controller backup endpoints.
+engine, and `sync::export_with_warnings` also returns what it left out. It is
+not a byte-for-byte backup of every controller setting; use `BackupService` for
+the controller backup endpoints.
 
 ## What the tests establish
 
