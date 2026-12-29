@@ -272,6 +272,9 @@ impl Run<'_> {
 
     /// Plan the updates and new records of a section, or make them. Returns the
     /// ID and name of each new record. One that is only planned has no ID.
+    ///
+    /// Notes what the records refer to, because they may keep a reference that
+    /// the config doesn't mention.
     async fn write<C: Sync, T: Record>(
         &mut self,
         models: &[(C, T)],
@@ -279,6 +282,12 @@ impl Run<'_> {
     ) -> Result<Vec<(Option<String>, String)>> {
         let mut created = Vec::new();
         for ((_, desired), found) in models.iter().zip(found) {
+            let kept = match &found {
+                Found::Unchanged(current) => current,
+                Found::Changed { update, .. } => update,
+                Found::Missing => desired,
+            };
+            collect_references(kept.to_stored()?, &mut self.in_use);
             match found {
                 Found::Unchanged(_) => {}
                 Found::Changed { current, update } => self.update(&current, &update).await?,

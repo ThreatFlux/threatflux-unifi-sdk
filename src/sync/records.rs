@@ -237,7 +237,10 @@ impl Record for DhcpReservation {
     async fn before_create(&self, client: &UnifiClient) -> Result<Option<Value>> {
         let known = ClientService::new(client).find::<Value>(&self.mac_address).await?;
         Ok(known.map(|known| {
-            let mut fields = json!({ "mac": self.name(), "use_fixedip": false });
+            // It may have got a reservation since the list was read.
+            let reserved = known["use_fixedip"] == true
+                && known["fixed_ip"].as_str().is_some_and(|ip| !ip.is_empty());
+            let mut fields = json!({ "mac": self.name(), "use_fixedip": reserved });
             for (field, changes) in
                 [("name", self.name.is_some()), ("network_id", self.network_id.is_some())]
             {

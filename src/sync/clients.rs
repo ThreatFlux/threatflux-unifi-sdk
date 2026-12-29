@@ -2,12 +2,16 @@
 
 use std::collections::HashSet;
 
+use serde_json::Value;
+
 use crate::config::convert::{checked_mac, normal_mac};
-use crate::error::Result;
+use crate::error::{Result, UnifiError};
+use crate::models::DhcpReservation;
 use crate::services::{ClientService, DhcpService};
 
-use super::compare::{Desired, match_records};
+use super::compare::{Desired, Found, match_records};
 use super::references::References;
+use super::rollback::collect_references;
 use super::{ResourceKind, RollbackAction, Run, SyncAction, change};
 
 pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &References) -> Result<()> {
@@ -17,11 +21,20 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &Referen
     }
     let existing = DhcpService::new(run.client).list_reservations().await?;
     let mut models = Vec::new();
+    let mut macs = HashSet::new();
     for desired in reservations {
         let owner = format!("DHCP reservation {}", desired.mac);
         let network = desired.network.as_ref();
         let network_id = network.map(|network| networks.id_of(&owner, network)).transpose()?;
-        models.push((desired, desired.to_model(network_id)?));
+        let model = desired.to_model(network_id)?;
+        // The second would replace the first, which an undo can't tell apart.
+        if !macs.insert(model.mac_address.clone()) {
+            return Err(UnifiError::InvalidInput(format!(
+                "more than one DHCP reservation has the MAC address {}",
+                model.mac_address
+            )));
+        }
+        models.push((desired, model));
     }
     let (found, rest) = match_records(
         &models,
@@ -31,8 +44,23 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &Referen
         },
         |(_, desired), current| Desired::new(desired)?.without(&["mac"]).update(current),
     )?;
+    for ((_, desired), found) in models.iter().zip(&found) {
+        if matches!(found, Found::Missing) {
+            spare_network_of(run, desired).await?;
+        }
+    }
     run.write(&models, found).await?;
     run.prune(rest).await
+}
+
+/// Keep the network that a new reservation takes over from its client's
+/// record, because the config names none.
+async fn spare_network_of(run: &mut Run<'_>, desired: &DhcpReservation) -> Result<()> {
+    if run.options.prune && desired.network_id.is_none() {
+        let client = ClientService::new(run.client).find::<Value>(&desired.mac_address).await?;
+        collect_references(client.unwrap_or_default(), &mut run.in_use);
+    }
+    Ok(())
 }
 
 pub(super) async fn sync_client_groups(run: &mut Run<'_>) -> Result<()> {

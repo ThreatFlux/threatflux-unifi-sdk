@@ -429,3 +429,43 @@ async fn a_protected_peer_or_one_of_another_server_is_not_pruned() {
     assert_eq!(writes[0].0, "POST wireguard/wg/users/batch_delete");
     assert_eq!(writes[0].1, json!(["old"]));
 }
+
+#[tokio::test]
+async fn a_prune_spares_the_network_that_a_reservation_keeps() {
+    let network = |id: &str| json!({ "_id": id, "name": id, "purpose": "corporate" });
+    let new = "aa:bb:cc:00:00:01";
+    let client = |fields: Value| with(json!({ "_id": "u1", "network_id": "used" }), &fields);
+    let reserved = client(json!({ "mac": MAC, "use_fixedip": true, "fixed_ip": "10.0.0.4" }));
+    let known = client(json!({ "mac": new }));
+    // Unchanged, with another address, and new for a client that is known.
+    for (mac, ip, write) in [
+        (MAC, "10.0.0.4", None),
+        (MAC, "10.0.0.5", Some("PUT rest/user/u1")),
+        (new, "10.0.0.4", Some("PUT rest/user/u1")),
+    ] {
+        let user = if mac == MAC { json!([reserved]) } else { json!([]) };
+        let site =
+            Site::new(json!({ "networkconf": [network("used"), network("unused")], "user": user }))
+                .await;
+        reply(&site.server, GET, format!("{SITE}/stat/user/{new}"), envelope(json!([known]))).await;
+        let config = load(json!({ "dhcp_reservations": [{ "mac": mac, "ip": ip }] })).unwrap();
+        apply(&connect(&site.server).await, &config, PRUNE).await.unwrap();
+        let paths: Vec<String> = site.writes().into_iter().map(|(path, _)| path).collect();
+        let expected: Vec<_> =
+            write.into_iter().chain(["DELETE rest/networkconf/unused"]).collect();
+        assert_eq!(paths, expected, "{mac} {ip}");
+    }
+}
+
+#[tokio::test]
+async fn two_reservations_for_one_client_are_refused() {
+    let site = json!({ "user": [{ "_id": "u1", "mac": MAC, "use_fixedip": true,
+                                  "fixed_ip": "10.0.0.4" }] });
+    for other in [MAC, "AA:BB:CC:DD:EE:FF", "aa-bb-cc-dd-ee-ff", "AA-bb-CC-dd-EE-ff"] {
+        let sections = json!({ "dhcp_reservations": [
+            { "mac": MAC, "ip": "10.0.0.4" }, { "mac": other, "ip": "10.0.0.5" }
+        ] });
+        let error = refuse(site.clone(), sections).await;
+        assert!(error.contains(MAC), "{other}: {error}");
+    }
+}

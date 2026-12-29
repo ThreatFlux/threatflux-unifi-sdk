@@ -411,3 +411,19 @@ async fn a_new_reservation_with_an_unreadable_reply_is_undone_by_its_address() {
     let undo = json!({ "use_fixedip": false });
     assert_eq!(site.writes(), [("PUT rest/user/u1".to_string(), undo)]);
 }
+
+#[tokio::test]
+async fn an_undo_keeps_a_reservation_that_was_made_in_the_meantime() {
+    let mac = "aa:bb:cc:00:00:01";
+    let site = Site::new(json!({})).await;
+    let known = json!({ "_id": "u1", "mac": mac, "use_fixedip": true, "fixed_ip": "10.0.0.9" });
+    reply(&site.server, GET, format!("{SITE}/stat/user/{mac}"), envelope(json!([known]))).await;
+    let client = connect(&site.server).await;
+    let config = load(json!({ "dhcp_reservations": [{ "mac": mac, "ip": "10.0.0.4" }] })).unwrap();
+    let report = apply(&client, &config, APPLY).await.unwrap();
+    report.rollback(&client).await.unwrap();
+    let writes = site.writes();
+    let addresses: Vec<_> = writes.iter().map(|(_, body)| &body["fixed_ip"]).collect();
+    assert_eq!(addresses, ["10.0.0.4", "10.0.0.9"]);
+    assert_eq!(writes[1].1["use_fixedip"], true);
+}
