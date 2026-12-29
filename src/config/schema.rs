@@ -282,6 +282,7 @@ impl FirewallGroupConfig {
             group_type: self.group_type,
             group_members: self.members.clone(),
             site_id: None,
+            extra: HashMap::new(),
         }
     }
 }
@@ -620,6 +621,7 @@ impl ClientGroupConfig {
             name: self.name.clone(),
             qos_rate_max_down: self.qos_rate_max_down,
             qos_rate_max_up: self.qos_rate_max_up,
+            extra: HashMap::new(),
         }
     }
 }

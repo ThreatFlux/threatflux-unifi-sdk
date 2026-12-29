@@ -281,6 +281,11 @@ pub struct TargetDevice {
     /// Network ID (for NETWORK type).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_id: Option<String>,
+
+    /// Controller fields that have no field here. They are written back
+    /// unchanged.
+    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 /// Bandwidth limit configuration.
@@ -308,6 +313,11 @@ pub struct BandwidthLimit {
         skip_serializing_if = "Option::is_none"
     )]
     pub upload_kbps: Option<u32>,
+
+    /// Controller fields that have no field here. They are written back
+    /// unchanged.
+    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 impl TrafficRule {
@@ -353,6 +363,7 @@ impl TrafficRule {
             enabled: true,
             download_kbps: Some(download_kbps),
             upload_kbps: Some(upload_kbps),
+            extra: HashMap::new(),
         });
         rule
     }
@@ -370,6 +381,7 @@ impl TrafficRule {
             target_type: "ALL_CLIENTS".to_string(),
             client_mac: None,
             network_id: None,
+            extra: HashMap::new(),
         });
         self
     }
@@ -381,6 +393,7 @@ impl TrafficRule {
             target_type: "CLIENT".to_string(),
             client_mac: Some(mac.into()),
             network_id: None,
+            extra: HashMap::new(),
         });
         self
     }
@@ -392,6 +405,7 @@ impl TrafficRule {
             target_type: "NETWORK".to_string(),
             client_mac: None,
             network_id: Some(network_id.into()),
+            extra: HashMap::new(),
         });
         self
     }
@@ -520,6 +534,7 @@ mod tests {
             target_type: "CLIENT".to_string(),
             client_mac: Some("aa:bb:cc:dd:ee:ff".to_string()),
             network_id: None,
+            extra: HashMap::new(),
         };
 
         assert_eq!(target.target_type, "CLIENT");
@@ -527,8 +542,12 @@ mod tests {
 
     #[test]
     fn test_bandwidth_limit() {
-        let limit =
-            BandwidthLimit { enabled: true, download_kbps: Some(50000), upload_kbps: Some(10000) };
+        let limit = BandwidthLimit {
+            enabled: true,
+            download_kbps: Some(50000),
+            upload_kbps: Some(10000),
+            extra: HashMap::new(),
+        };
 
         assert_eq!(limit.download_kbps, Some(50000));
         assert_eq!(limit.upload_kbps, Some(10000));

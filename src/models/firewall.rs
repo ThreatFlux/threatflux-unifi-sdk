@@ -291,6 +291,11 @@ pub struct FirewallGroup {
     /// Site ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub site_id: Option<String>,
+
+    /// Controller fields that have no field here. They are written back
+    /// unchanged.
+    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 impl FirewallGroup {
@@ -303,6 +308,7 @@ impl FirewallGroup {
             group_type: FirewallGroupType::AddressGroup,
             group_members: members,
             site_id: None,
+            extra: HashMap::new(),
         }
     }
 
@@ -315,6 +321,7 @@ impl FirewallGroup {
             group_type: FirewallGroupType::Ipv6AddressGroup,
             group_members: members,
             site_id: None,
+            extra: HashMap::new(),
         }
     }
 
@@ -327,6 +334,7 @@ impl FirewallGroup {
             group_type: FirewallGroupType::PortGroup,
             group_members: ports,
             site_id: None,
+            extra: HashMap::new(),
         }
     }
 
@@ -402,5 +410,15 @@ mod tests {
         let json = serde_json::to_string(&rule).unwrap();
         assert!(json.contains("\"name\":\"Test\""));
         assert!(json.contains("\"action\":\"accept\""));
+    }
+
+    #[test]
+    fn a_group_keeps_unknown_fields() {
+        let record = serde_json::json!({
+            "_id": "g1", "name": "Web", "group_type": "port-group", "group_members": ["80"],
+            "site_id": "s1", "external_id": "kept"
+        });
+        let group: FirewallGroup = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(serde_json::to_value(group).unwrap(), record);
     }
 }

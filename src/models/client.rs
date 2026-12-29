@@ -1,5 +1,7 @@
 //! Client (connected device) models.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 /// A client/device connected to the network.
@@ -146,13 +148,24 @@ pub struct ClientGroup {
     /// Maximum upload rate in Kbps (-1 for unlimited).
     #[serde(rename = "qos_rate_max_up", skip_serializing_if = "Option::is_none")]
     pub qos_rate_max_up: Option<i32>,
+
+    /// Controller fields that have no field here. They are written back
+    /// unchanged.
+    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 impl ClientGroup {
     /// Create a new client group.
     #[must_use]
     pub fn new(name: impl Into<String>) -> Self {
-        Self { id: None, name: name.into(), qos_rate_max_down: None, qos_rate_max_up: None }
+        Self {
+            id: None,
+            name: name.into(),
+            qos_rate_max_down: None,
+            qos_rate_max_up: None,
+            extra: HashMap::new(),
+        }
     }
 
     /// Set QoS limits.
@@ -282,5 +295,15 @@ mod tests {
         assert!(client.is_wireless());
         client.is_wired = true;
         assert!(!client.is_wireless());
+    }
+
+    #[test]
+    fn a_group_keeps_unknown_fields() {
+        let record = serde_json::json!({
+            "_id": "g1", "name": "Slow", "qos_rate_max_down": 1000, "qos_rate_max_up": -1,
+            "attr_no_delete": true
+        });
+        let group: ClientGroup = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(serde_json::to_value(group).unwrap(), record);
     }
 }
