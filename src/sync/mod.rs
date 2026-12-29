@@ -194,8 +194,9 @@ pub async fn apply(
 /// Apply configuration changes, recording them in `report` as they are made.
 ///
 /// If this fails, `report` still holds what was changed and how to undo it. The
-/// change that failed is not in it, unless its reply couldn't be read: then
-/// `report` has how to undo it. If the request got no reply, for example because
+/// change that failed is not in it, except after an
+/// [`UnreadableReply`](UnifiError::UnreadableReply): then the last entry of
+/// `rollback` undoes it. If the request got no reply, for example because
 /// of a timeout, the controller may have made the change all the same.
 ///
 /// Every section is planned first, so a section that can't be read or is

@@ -155,17 +155,32 @@ but apply and rollback are not transactions: either can partially complete.
 A deleted record that a rollback restores gets a new ID. Rules that the rollback
 restores refer to it, but other records that held the old ID do not.
 
-If the reply to a change can't be read or has no record, the change may be made
-or not. `sync` then stops with an error, except for WireGuard peers, and the
-report still has how to undo the change. A rollback can't delete a new record
-whose ID is unknown. It returns an error, and the record has to be removed by
-hand if it exists. Only a new WireGuard peer is looked up by its key and name,
-and it stays too, with an error, unless the server's list can be read and has
-exactly one such peer.
+A controller can accept a change and not say what it stored:
 
-`sync::apply_into` keeps the report when a change fails. Both plan every section
-before they write, so a missing name or an unreadable section changes nothing.
-Always inspect a diff and test against a non-production site.
+- **A reply without a record**, such as an empty list, counts as success for
+  updates of DNS records, traffic rules and WireGuard peers, for new WireGuard
+  peers, for blocked clients and for deletions. `sync` lists the change and goes
+  on. Any other new or updated record has to come back, or `sync` stops with
+  `UnifiError::UnreadableReply`.
+- **A reply that can't be read**, such as a web page instead of JSON, stops
+  `sync` with the same error, whatever the change was.
+
+After `UnreadableReply`, the change may be made or not. It isn't in
+`SyncReport::changes`, but the last entry of `SyncReport::rollback` undoes it, so
+look at that list, not only at the changes, before you run `sync` again or roll
+back. `sync::apply_into` keeps both lists, and `sync::apply` returns only the
+error. After any other error, the change that failed is in neither list. The
+controller may still have made it if the request got no reply, for example
+because of a timeout.
+
+A rollback can't delete a new record whose ID the controller didn't send. It
+returns an error, and the record has to be removed by hand if it exists. Only a
+new WireGuard peer is looked up by its key and name. It stays too, with an
+error, unless the server's list can be read and has exactly one such peer.
+
+Both functions plan every section before they write, so a missing name or an
+unreadable section changes nothing. Always inspect a diff and test against a
+non-production site.
 
 `sync::export_config` exports the resource groups implemented by the sync
 engine, and `sync::export_with_warnings` also returns what it left out. It is

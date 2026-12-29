@@ -348,3 +348,45 @@ async fn only_a_change_that_was_sent_is_undone() {
     assert_eq!(writes[0].1[0]["interface_ip"], "10.9.0.2");
     assert_eq!(writes[0].1[0]["preshared_key"], "sentinel");
 }
+
+#[tokio::test]
+async fn an_update_without_a_record_in_the_reply_counts_as_made() {
+    let record = |key: &str, value: &str| json!({ "key": key, "value": value });
+    let listed = |key: &str| {
+        with(record(key, "10.0.0.1"), &json!({ "_id": key, "record_type": "A", "enabled": true }))
+    };
+    let rule = traffic_rule(json!({ "description": "unread", "enabled": false }));
+    let site = Site::new(json!({
+        "static-dns": [listed("unread.lan"), listed("b.lan")], "trafficrules": [rule]
+    }))
+    .await;
+    let client = connect(&site.server).await;
+    let config = load(json!({
+        "dns": { "records": [record("unread.lan", "10.0.0.2"), record("b.lan", "10.0.0.2")] },
+        "traffic_rules": [{ "description": "unread", "enabled": true }]
+    }))
+    .unwrap();
+    let report = apply(&client, &config, APPLY).await.unwrap();
+    assert_eq!((report.changes.len(), report.rollback.len()), (3, 3), "{report:?}");
+    let writes = site.writes();
+    let paths: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths, ["PUT trafficrules/t1", "PUT static-dns/unread.lan", "PUT static-dns/b.lan"]);
+}
+
+#[tokio::test]
+async fn a_new_peer_with_an_unreadable_reply_stops_the_sync() {
+    let site = site_with_silent_peers(Arc::new(AtomicBool::new(true)), json!([])).await;
+    let client = connect(&site.server).await;
+    let peer = |name: &str, key: &str| json!({ "name": name, "public_key": key });
+    let config = load(json!({ "vpn": { "wireguard": {
+        "enabled": true, "network": "10.9.0.1/24",
+        "clients": [peer("garbled", "k1"), peer("Phone", "k2")]
+    } } }))
+    .unwrap();
+    let mut report = SyncReport::default();
+    let error = apply_into(&client, &config, APPLY, &mut report).await.unwrap_err();
+    assert!(matches!(error, UnifiError::UnreadableReply(_)), "{error}");
+    assert_eq!(site.writes().len(), 1);
+    assert!(report.changes.is_empty());
+    assert!(matches!(report.rollback[..], [RollbackAction::DeleteCreated { .. }]), "{report:?}");
+}
