@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use threatflux_unifi_sdk::config::load_config;
 use threatflux_unifi_sdk::official::NetworkApi;
 use threatflux_unifi_sdk::sync::{
-    SyncOptions, SyncReport, apply_into, diff as sync_diff, export_config,
+    SyncOptions, SyncReport, apply, apply_into, export_with_warnings,
 };
 use threatflux_unifi_sdk::types::{FirewallAction, FirewallRuleset, Protocol, Timeframe};
 use threatflux_unifi_sdk::{
@@ -42,7 +42,7 @@ struct ConnectionArgs {
     api_key: Option<String>,
 
     /// Two-factor code, if the account needs one
-    #[arg(long, conflicts_with = "api_key")]
+    #[arg(long)]
     two_factor_code: Option<String>,
 
     /// `UniFi` site (default: default)
@@ -67,10 +67,15 @@ struct ConnectionArgs {
 }
 
 impl ConnectionArgs {
+    /// The API key, if there is one. An empty variable counts as unset.
+    fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref().filter(|key| !key.is_empty())
+    }
+
     fn to_config(&self) -> anyhow::Result<UnifiConfig> {
         let host =
             self.host.clone().ok_or_else(|| anyhow::anyhow!("UNIFI_HOST or --host is required"))?;
-        let config = if self.api_key.is_some() {
+        let config = if self.api_key().is_some() {
             UnifiConfig::for_api_key(host)
         } else {
             let username = self.username.clone().ok_or_else(|| {
@@ -90,8 +95,11 @@ impl ConnectionArgs {
 
     async fn connect(&self) -> anyhow::Result<UnifiClient> {
         let config = self.to_config()?;
-        let client = match (&self.api_key, &self.two_factor_code) {
-            (Some(api_key), _) => UnifiClient::connect_with_api_key(config, api_key).await?,
+        let client = match (self.api_key(), &self.two_factor_code) {
+            (Some(_), Some(_)) => {
+                anyhow::bail!("--two-factor-code can't be used with an API key")
+            }
+            (Some(api_key), None) => UnifiClient::connect_with_api_key(config, api_key).await?,
             (None, Some(code)) => UnifiClient::connect_with_two_factor(config, code).await?,
             (None, None) => UnifiClient::connect(config).await?,
         };
@@ -413,7 +421,8 @@ async fn handle_sync(args: SyncArgs) -> anyhow::Result<()> {
 async fn handle_diff(args: SyncArgs) -> anyhow::Result<()> {
     let config = load_config(&args.config)?;
     let client = config.unifi.connect().await?;
-    let plan = sync_diff(&client, &config).await?;
+    let options = SyncOptions { dry_run: true, prune: args.prune };
+    let plan = apply(&client, &config, options).await?;
     for change in plan.changes {
         println!("{:?} {:?}: {}", change.action, change.resource, change.name);
     }
@@ -423,7 +432,10 @@ async fn handle_diff(args: SyncArgs) -> anyhow::Result<()> {
 /// Fetch controller configuration and print it in the requested JSON or YAML format.
 async fn handle_export(connection: &ConnectionArgs, args: ExportArgs) -> anyhow::Result<()> {
     let client = connection.connect().await?;
-    let export = export_config(&client).await?;
+    let (export, warnings) = export_with_warnings(&client).await?;
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
     match args.format.as_str() {
         "json" => println!("{}", serde_json::to_string_pretty(&export)?),
         _ => println!("{}", serde_saphyr::to_string(&export)?),
