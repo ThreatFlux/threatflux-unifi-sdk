@@ -131,6 +131,7 @@ async fn records_that_a_config_would_widen_are_left_out_and_not_pruned() {
         json!({ "src_limiting_enabled": true, "src_limiting_type": "firewall_group" }),
         json!({ "src": "any", "src_firewallgroup_id": "g1" }),
         json!({ "src": "any", "src_limiting_enabled": true }),
+        json!({ "src": "192.0.2.1", "src_limiting_enabled": false }),
     ] {
         let forward = json!({ "_id": "p1", "name": "ssh", "dst_port": "22",
                                   "fwd": "10.0.0.2", "fwd_port": "22" });

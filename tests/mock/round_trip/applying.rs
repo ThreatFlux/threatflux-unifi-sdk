@@ -90,7 +90,12 @@ async fn a_mac_address_may_be_written_with_dashes() {
 
 #[tokio::test]
 async fn a_source_that_would_be_open_to_everyone_is_refused() {
-    for source in [json!({}), json!({ "src_ip": "" }), json!({ "src_firewallgroup": "Admins" })] {
+    for source in [
+        json!({}),
+        json!({ "src_ip": "" }),
+        json!({ "src_ip": "Any" }),
+        json!({ "src_firewallgroup": "Admins" }),
+    ] {
         let forward = json!({ "name": "ssh", "src": { "limited": source }, "dst_port": "22",
                               "fwd": "10.0.0.2", "fwd_port": "22" });
         let error = refuse(json!({}), json!({ "port_forward": [forward] })).await;
@@ -305,10 +310,18 @@ async fn a_new_source_of_a_port_forward_is_in_force() {
     assert_eq!(writes[0].1["src"], "192.0.2.1");
     assert_eq!(writes[0].1["src_limiting_enabled"], true);
 
-    let by_group = json!({ "src": "any", "src_limiting_enabled": true,
-                           "src_limiting_type": "firewall_group" });
-    let writes = write(forward(by_group), config(limited.clone()), APPLY).await;
-    assert_eq!(writes[0].1["src_limiting_type"], "ip");
+    // The address may be stored already, but not in force.
+    for fields in [
+        json!({ "src": "192.0.2.1", "src_limiting_enabled": false }),
+        json!({ "src": "192.0.2.1", "src_limiting_enabled": true,
+                "src_limiting_type": "firewall_group" }),
+    ] {
+        let writes = write(forward(fields), config(limited.clone()), APPLY).await;
+        let written = writes[0].1.clone();
+        assert_eq!(written["src_limiting_enabled"], true);
+        assert_ne!(written["src_limiting_type"], "firewall_group");
+        assert_eq!(write(forward(written), config(limited.clone()), APPLY).await, []);
+    }
 
     let closed = json!({ "src": "192.0.2.1", "src_limiting_enabled": true });
     let writes = write(forward(closed), config(json!("any")), APPLY).await;
@@ -317,4 +330,57 @@ async fn a_new_source_of_a_port_forward_is_in_force() {
     // Controllers without the switches are not sent any.
     let writes = write(forward(json!({ "src": "any" })), config(limited), APPLY).await;
     assert_eq!(writes[0].1.get("src_limiting_enabled"), None);
+}
+
+/// A site-to-site VPN with a firewall rule for it.
+fn site_vpn(rule_fields: &Value) -> Value {
+    let to_vpn = rule(json!({ "dst_networkconf_id": "s1", "dst_networkconf_type": "NETv4" }));
+    json!({
+        "networkconf": [lan(), { "_id": "s1", "name": "Office", "enabled": true,
+            "purpose": "site-vpn", "vpn_type": "ipsec-vpn", "ipsec_peer_ip": "203.0.113.1" }],
+        "firewallrule": [with(to_vpn, rule_fields)]
+    })
+}
+
+#[tokio::test]
+async fn a_rule_cannot_refer_to_a_vpn_that_a_prune_deletes() {
+    let network = json!([{ "name": "LAN", "subnet": "10.0.0.1/24" }]);
+    for reference in ["Office", "s1"] {
+        let firewall = json!({ "lan_in": [{ "name": "r", "action": "accept", "enabled": true,
+                                            "dst_network": reference }] });
+        let sections = json!({ "networks": network, "firewall": firewall, "vpn": {} });
+        let error = refuse(site_vpn(&json!({})), sections.clone()).await;
+        assert!(error.contains(reference), "{error}");
+        // Without a prune, the VPN stays.
+        assert_eq!(write(site_vpn(&json!({})), sections, APPLY).await, []);
+    }
+
+    // A rule that no config can hold keeps the VPN that it needs, and one that
+    // is pruned goes first.
+    let sections = json!({ "networks": network, "vpn": {} });
+    let spared = site_vpn(&json!({ "protocol": "icmp", "icmp_typename": "echo-request" }));
+    assert_eq!(write(spared, sections.clone(), PRUNE).await, []);
+    let writes = write(site_vpn(&json!({})), sections, PRUNE).await;
+    let paths: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths, ["DELETE rest/firewallrule/r1", "DELETE rest/networkconf/s1"]);
+}
+
+#[tokio::test]
+async fn a_protected_peer_is_not_pruned() {
+    let peer = |id: &str, fields: Value| {
+        let peer = json!({ "_id": id, "networkId": "wg", "name": id, "public_key": id,
+                           "interface_ip": "10.9.0.2", "allowed_ips": [] });
+        with(peer, &fields)
+    };
+    let site = json!({
+        "networkconf": [{ "_id": "wg", "name": "WireGuard", "purpose": "remote-user-vpn",
+            "vpn_type": "wireguard-server", "enabled": true, "ip_subnet": "10.9.0.1/24" }],
+        "wireguard/users": [peer("kept", json!({ "attr_no_delete": true })), peer("old", json!({}))]
+    });
+    let config = json!({ "vpn": { "wireguard": { "enabled": true, "network": "10.9.0.1/24" } } });
+    let writes = write(site, config, PRUNE).await;
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0].0, "POST wireguard/wg/users/batch_delete");
+    assert!(writes[0].1.to_string().contains("old"), "{writes:?}");
+    assert!(!writes[0].1.to_string().contains("kept"), "{writes:?}");
 }

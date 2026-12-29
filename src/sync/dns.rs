@@ -11,9 +11,7 @@ use crate::types::OpenEnum;
 
 use super::compare::{Desired, match_records};
 use super::rollback::{is_missing, undo_payload};
-use super::{
-    ResourceKind, RollbackAction, Run, SyncAction, SyncChange, change, deletable, list_if_wanted,
-};
+use super::{ResourceKind, RollbackAction, Run, SyncAction, SyncChange, change, list_if_wanted};
 
 /// How well a record on the controller fits one of the config. A name can have
 /// several records of one type.
@@ -53,7 +51,7 @@ pub(super) async fn sync_dns(run: &mut Run<'_>) -> Result<()> {
     )?;
     run.write(&models, found).await?;
 
-    rest.retain(|record| record.record_type.is_known() && deletable(record));
+    rest.retain(|record| record.record_type.is_known());
     run.prune(rest).await?;
     sync_dns_settings(run, dns).await
 }

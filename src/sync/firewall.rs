@@ -9,14 +9,26 @@ use crate::services::{FirewallService, PortForwardService, TrafficService};
 use crate::types::{FirewallRuleset, OpenEnum};
 
 use super::compare::{Desired, Found, match_records};
-use super::export::{describes_port_forward, describes_rule, describes_traffic_rule};
+use super::export::{
+    describes_port_forward, describes_rule, describes_traffic_rule, limits_by_address,
+};
 use super::references::References;
 use super::{Run, deletable, list_if_wanted};
 
-/// Returns all groups, and those to delete once nothing refers to them.
-pub(super) async fn sync_firewall_groups(
+/// Returns the groups to delete once nothing refers to them.
+pub(super) async fn sync_firewall(
     run: &mut Run<'_>,
-) -> Result<(References, Vec<FirewallGroup>)> {
+    networks: &References,
+) -> Result<Vec<FirewallGroup>> {
+    let (groups, old_groups) = sync_firewall_groups(run).await?;
+    sync_firewall_rules(run, networks, &groups).await?;
+    sync_port_forwards(run).await?;
+    sync_traffic_rules(run, networks).await?;
+    Ok(old_groups)
+}
+
+/// Returns all groups, and those to delete once nothing refers to them.
+async fn sync_firewall_groups(run: &mut Run<'_>) -> Result<(References, Vec<FirewallGroup>)> {
     let existing = FirewallService::new(run.client).list_groups().await?;
     let mut references = References::to_groups(&existing);
     let groups = run.config.firewall_groups.iter();
@@ -99,7 +111,7 @@ fn desired_rule(
     ]))
 }
 
-pub(super) async fn sync_firewall_rules(
+async fn sync_firewall_rules(
     run: &mut Run<'_>,
     networks: &References,
     groups: &References,
@@ -150,7 +162,7 @@ fn rule_models<'a>(
     Ok(models)
 }
 
-pub(super) async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
+async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
     let forwards = &run.config.port_forward;
     if forwards.is_empty() && !run.options.prune {
         return Ok(());
@@ -180,22 +192,22 @@ pub(super) async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
 }
 
 /// Set the switches that newer controllers have beside the source, so that they
-/// agree with a new one.
+/// agree with it. A stored address does nothing while they are off.
 fn with_source_limit(mut desired: PortForward, current: &PortForward) -> PortForward {
-    let Some(source) = desired.src.as_ref().filter(|_| desired.src != current.src) else {
+    let Some(source) = &desired.src else {
         return desired;
     };
     let limited = source != "any";
     if current.extra.contains_key("src_limiting_enabled") {
         desired.extra.insert("src_limiting_enabled".to_string(), limited.into());
     }
-    if limited && current.extra.contains_key("src_limiting_type") {
+    if limited && !limits_by_address(current) {
         desired.extra.insert("src_limiting_type".to_string(), "ip".into());
     }
     desired
 }
 
-pub(super) async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References) -> Result<()> {
+async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References) -> Result<()> {
     let rules = &run.config.traffic_rules;
     if rules.is_empty() && !run.options.prune {
         return Ok(());

@@ -174,8 +174,9 @@ This file records changes that need more context than a commit subject.
 - `sync` pairs records that share a name, such as SRV records or port forwards,
   one to one. It used to compare them all with the last one, so that an
   unchanged export could overwrite one and prune another.
-- `sync --prune` deletes networks and firewall groups after the records that may
-  refer to them, and refuses a rule that refers to one it would delete.
+- `sync --prune` deletes networks, site-to-site VPNs and firewall groups after
+  the records that may refer to them, and refuses a rule that refers to one it
+  would delete.
 - Writes to UniFi OS consoles send the CSRF token that the console expects. It
   is read from the login header or from the claim inside the `TOKEN` cookie,
   and follows the console's `X-Updated-CSRF-Token` rotation. The SDK used to

@@ -25,13 +25,11 @@ use self::clients::{sync_blocked_clients, sync_client_groups, sync_dhcp_reservat
 use self::compare::Found;
 use self::dns::sync_dns;
 pub use self::export::{export_config, export_with_warnings};
-use self::firewall::{
-    sync_firewall_groups, sync_firewall_rules, sync_port_forwards, sync_traffic_rules,
-};
+use self::firewall::sync_firewall;
 use self::networks::sync_networks;
 use self::records::Record;
 use self::rollback::{collect_references, undo, undo_payload};
-use self::vpn::sync_vpn;
+use self::vpn::{plan_site_vpns, sync_wireguard};
 
 /// Sync action types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,18 +174,19 @@ async fn apply_all(
         FirewallService::new(client).require_legacy_firewall().await?;
     }
     let run = &mut Run { client, config, options, report, in_use: HashSet::new() };
-    let (networks, old_networks) = sync_networks(run).await?;
-    let (firewall_groups, old_groups) = sync_firewall_groups(run).await?;
-    sync_firewall_rules(run, &networks, &firewall_groups).await?;
-    sync_port_forwards(run).await?;
-    sync_traffic_rules(run, &networks).await?;
-    sync_vpn(run).await?;
+    let (mut networks, old_networks) = sync_networks(run).await?;
+    let (site_vpns, old_site_vpns) = plan_site_vpns(run).await?;
+    networks.remove(old_site_vpns.iter().map(|vpn| &vpn.id));
+    let old_groups = sync_firewall(run, &networks).await?;
+    sync_wireguard(run).await?;
+    run.write(&site_vpns.models, site_vpns.found).await?;
     sync_dhcp_reservations(run, &networks).await?;
     sync_dns(run).await?;
     sync_client_groups(run).await?;
     sync_blocked_clients(run).await?;
     // Last, because records changed above may have referred to them.
     run.prune_unused(old_groups).await?;
+    run.prune_unused(old_site_vpns).await?;
     run.prune_unused(old_networks).await
 }
 
@@ -245,12 +244,13 @@ impl Run<'_> {
     }
 
     /// Plan the deletion of records that the config doesn't have, or delete
-    /// them. Does nothing without the prune option.
+    /// them. Does nothing without the prune option, and never touches a record
+    /// that the controller protects.
     async fn prune<T: Record>(&mut self, records: Vec<T>) -> Result<()> {
         if !self.options.prune {
             return Ok(());
         }
-        for current in records {
+        for current in records.into_iter().filter(deletable) {
             if let Some(id) = current.id() {
                 let undo =
                     RollbackAction::Upsert { resource: T::KIND, payload: current.to_stored()? };

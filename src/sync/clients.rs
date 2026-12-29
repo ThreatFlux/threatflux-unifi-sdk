@@ -8,7 +8,7 @@ use crate::services::{ClientService, DhcpService};
 
 use super::compare::{Desired, match_records};
 use super::references::References;
-use super::{ResourceKind, RollbackAction, Run, SyncAction, change, deletable};
+use super::{ResourceKind, RollbackAction, Run, SyncAction, change};
 
 pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &References) -> Result<()> {
     let reservations = &run.config.dhcp_reservations;
@@ -41,7 +41,7 @@ pub(super) async fn sync_client_groups(run: &mut Run<'_>) -> Result<()> {
     };
     let existing = ClientService::new(run.client).list_groups().await?;
     let models: Vec<_> = clients.groups.iter().map(|group| (group, group.to_model())).collect();
-    let (found, mut rest) = match_records(
+    let (found, rest) = match_records(
         &models,
         existing,
         |(_, desired), current| u8::from(desired.name == current.name),
@@ -49,7 +49,6 @@ pub(super) async fn sync_client_groups(run: &mut Run<'_>) -> Result<()> {
     )?;
     run.write(&models, found).await?;
 
-    rest.retain(deletable);
     run.prune(rest).await
 }
 

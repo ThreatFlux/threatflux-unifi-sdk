@@ -8,7 +8,7 @@ use crate::models::vpn::VpnRecord;
 use crate::services::VpnService;
 use crate::types::OpenEnum;
 
-use super::compare::{Desired, match_records};
+use super::compare::{Desired, Found, match_records};
 use super::{Run, deletable, list_if_wanted, record_id};
 
 /// Compare VPN records as the controller stores them.
@@ -20,21 +20,29 @@ fn updated_vpn<T: VpnRecord>(desired: &T, current: &T, unmanaged: &[&str]) -> Re
         .transpose()
 }
 
-pub(super) async fn sync_vpn(run: &mut Run<'_>) -> Result<()> {
-    let Some(config) = &run.config.vpn else {
+pub(super) async fn sync_wireguard(run: &mut Run<'_>) -> Result<()> {
+    let Some(wireguard) = run.config.vpn.as_ref().and_then(|vpn| vpn.wireguard.as_ref()) else {
         return Ok(());
     };
-    if let Some(wireguard) = &config.wireguard {
-        let server_id = sync_wireguard_server(run, wireguard).await?;
-        sync_wireguard_peers(run, wireguard, server_id).await?;
-    }
-    if config.site_to_site.is_empty() && !run.options.prune {
-        return Ok(());
-    }
-    sync_site_vpns(run, &config.site_to_site).await
+    let server_id = sync_wireguard_server(run, wireguard).await?;
+    sync_wireguard_peers(run, wireguard, server_id).await
 }
 
-async fn sync_site_vpns(run: &mut Run<'_>, configs: &[SiteToSiteConfig]) -> Result<()> {
+/// The site-to-site VPNs of the config, with what the controller has for each.
+#[derive(Default)]
+pub(super) struct SiteVpns<'a> {
+    pub(super) models: Vec<(&'a SiteToSiteConfig, SiteVpn)>,
+    pub(super) found: Vec<Found<SiteVpn>>,
+}
+
+/// Returns the site-to-site VPNs to write, and those to delete once nothing
+/// refers to them. A rule can refer to them, because they are networks too.
+pub(super) async fn plan_site_vpns<'a>(run: &Run<'a>) -> Result<(SiteVpns<'a>, Vec<SiteVpn>)> {
+    let config = run.config;
+    let configs = config.vpn.as_ref().map(|vpn| vpn.site_to_site.as_slice());
+    let Some(configs) = configs.filter(|configs| !configs.is_empty() || run.options.prune) else {
+        return Ok((SiteVpns::default(), Vec::new()));
+    };
     let existing = VpnService::new(run.client).list_site_vpns().await?;
     let mut models = Vec::new();
     for vpn in configs {
@@ -49,10 +57,8 @@ async fn sync_site_vpns(run: &mut Run<'_>, configs: &[SiteToSiteConfig]) -> Resu
         |(_, desired), current| u8::from(desired.name == current.name),
         |(config, desired), current| updated_site_vpn(config, desired, current),
     )?;
-    run.write(&models, found).await?;
-
-    rest.retain(|vpn| vpn.vpn_type.is_known() && deletable(vpn));
-    run.prune(rest).await
+    rest.retain(|vpn| run.options.prune && vpn.vpn_type.is_known() && deletable(vpn));
+    Ok((SiteVpns { models, found }, rest))
 }
 
 fn updated_site_vpn(

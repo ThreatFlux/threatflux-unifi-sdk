@@ -145,6 +145,11 @@ impl PortForwardConfig {
             Some(PortForwardSourceConfig::Limited { src_ip, .. }) => {
                 match src_ip.as_deref().map(str::trim) {
                     None | Some("") => return invalid("a limited source needs src_ip"),
+                    Some(ip) if ip.eq_ignore_ascii_case("any") => {
+                        return invalid(
+                            "src_ip can't be \"any\" in a limited source; use src: any",
+                        );
+                    }
                     Some(ip) => model.src = Some(ip.to_string()),
                 }
             }

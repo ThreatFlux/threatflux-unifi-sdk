@@ -266,19 +266,24 @@ fn export_firewall(
 }
 
 /// Whether a config can describe a port forward. It can't if a firewall group
-/// limits the source, which the forward would lose.
+/// limits the source, which the forward would lose, or if the source is stored
+/// but not in force.
 pub(super) fn describes_port_forward(forward: &PortForward) -> bool {
     let has_source = !matches!(forward.src.as_deref(), None | Some("" | "any"));
-    let limits = |field| is_set(forward.extra.get(field));
-    let by_address = matches!(
-        forward.extra.get("src_limiting_type").and_then(Value::as_str),
-        None | Some("" | "ip")
-    );
+    // An address that is stored but not in force can't be told from a limit.
+    let limits = forward.extra.get("src_limiting_enabled").and_then(Value::as_bool);
+    let agrees = limits.is_none_or(|limits| limits == has_source);
     let has_group = forward
         .extra
         .iter()
         .any(|(field, value)| field.starts_with("src_firewall") && is_set(Some(value)));
-    !has_group && by_address && (has_source || !limits("src_limiting_enabled"))
+    !has_group && limits_by_address(forward) && agrees
+}
+
+/// Whether the source of a port forward, if it has one, is an address.
+pub(super) fn limits_by_address(forward: &PortForward) -> bool {
+    let kind = forward.extra.get("src_limiting_type").and_then(Value::as_str);
+    matches!(kind, None | Some("" | "ip"))
 }
 
 fn export_port_forwards(
