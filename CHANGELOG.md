@@ -22,9 +22,12 @@ This file records changes that need more context than a commit subject.
   `SiteService::system_log`.
 - DNS records of type MX, NS, PTR, SOA, SRV and TXT.
 - `VpnService::wireguard_client_config` writes a client's configuration file
-  for a given endpoint and private key.
+  from a server, a peer, an endpoint and a private key.
 - `sync::apply_into` records changes in a report that the caller keeps when a
   later change fails, so that they can be rolled back.
+- `sync::export_with_warnings` returns what an export leaves out, and
+  `unifi-cli export` prints it on standard error.
+- `dhcp.dns` in a config file takes up to four servers.
 - `UnifiClient::connect_with_api_key` signs in with an `X-API-KEY` header
   instead of a session. Username and password sign-in is unchanged.
 - `UnifiClient::connect_with_two_factor` signs in to accounts that need a
@@ -41,7 +44,19 @@ This file records changes that need more context than a commit subject.
   on by default with an API key. `vpn wireguard add-client` finds the only
   server by itself, takes `--address`, and no longer sends `--tunnel full` to the
   controller, where it would route all traffic to that client.
-- Requests follow redirects only within the same origin.
+- **Breaking:** config files with an unknown key are refused, except in entries
+  of `networks`, which can hold any field of the controller. A misspelled
+  condition used to be dropped, which made its rule match more.
+- **Breaking:** `to_model` of `NetworkConfig`, `FirewallRuleConfig`,
+  `PortForwardConfig`, `TrafficRuleConfig` and `DhcpReservationConfig` returns a
+  `Result`, and `NetworkConfig::vlan_enabled` and `SiteToSiteConfig::vpn_type`
+  are options.
+- **Breaking:** `ResourceKind` and `SyncAction` are `#[non_exhaustive]`, and
+  `ResourceKind` has `DnsSettings`. Add a `_` arm where you match on them.
+- Redirects are errors instead of being followed. If a controller redirects to
+  another HTTPS address, the error names it.
+- `get_raw` and `get_raw_with_query` return an error for an unsuccessful status.
+- `Debug` output of the VPN models leaves out keys and secrets.
 - **Breaking:** `TrafficRule` follows the controller's shape. `schedule_days`,
   `schedule_start` and `schedule_end` are now `schedule`; `domains`,
   `ip_addresses`, `app_ids` and `app_category_ids` hold `TrafficDomain`,
@@ -51,16 +66,18 @@ This file records changes that need more context than a commit subject.
   `WireGuardPeer` has `private_key`, `interface_ip`, `interface_ipv6` and
   `extra`, and `WireGuardServer` and `SiteVpn` have `extra`. Use the
   constructors instead of struct literals.
-- Settings that no controller stores are refused instead of dropped: a
-  disabled WireGuard peer and local subnets of a site-to-site VPN. WireGuard
+- Settings that the SDK can't store are refused instead of dropped: a disabled
+  WireGuard peer, unless its record has a switch, local subnets of a
+  site-to-site VPN, and new OpenVPN site-to-site VPNs. WireGuard
   clients in a config file are now enabled unless it says otherwise.
 - **Breaking:** `Protocol`, `FirewallAction`, `FirewallRuleset`,
   `FirewallGroupType`, `NetworkPurpose`, `PoeMode`, `DayOfWeek`, `IpsecMatch`,
   `DnsRecordType` and `SiteVpnType` are `#[non_exhaustive]` and have an `Other`
   variant for values the SDK does not know. Add a `_` arm where you match on
   them. Config files still reject unknown values, except for protocols.
-- **Breaking:** `FirewallRule`, `PortForward`, `StaticRoute` and `PortOverride`
-  have an `extra` field that keeps the controller's other fields. Use the
+- **Breaking:** `FirewallRule`, `FirewallGroup`, `PortForward`, `StaticRoute`,
+  `PortOverride`, `TargetDevice`, `BandwidthLimit` and `ClientGroup` have an
+  `extra` field that keeps the controller's other fields. Use the
   constructors, or add `extra: HashMap::new()` to struct literals.
 - Exported configs refer to networks and firewall groups by name, and leave out
   VPN records, which hold private keys, from the networks section.
@@ -107,6 +124,26 @@ This file records changes that need more context than a commit subject.
   and made `diff`, `sync` and `export` fail.
 - `generate_wireguard_peer_config` writes the file itself instead of asking the
   controller for one.
+- An unchanged export applies without a write, also with prune. An export fails
+  if the controller has no such list, instead of saying that it is empty.
+- Records that a config file can't describe are left out of an export and never
+  pruned, nor are records that the controller marks as not deletable.
+- A name that several networks or groups share is refused in a config file
+  instead of being resolved to one of them. An export then writes the ID.
+- `sync` no longer turns a VPN of the same name into a LAN, or a rule for a
+  gateway address into one for its network.
+- Port forwards that are limited to nothing or to a firewall group, and rate
+  limits without a rate, are refused. They were created without a limit.
+- MAC addresses with dashes or capitals match in config files.
+- DNS settings are written only if they differ, and are planned, reported and
+  rolled back.
+- A rollback refers to records that it creates again by their new ID, and empties
+  fields that an update added.
+- `diff --prune` lists deletions, and an empty `UNIFI_API_KEY` counts as unset.
+- `update_site_vpn` and `update_wireguard_server` no longer overwrite another
+  network whose ID they are given.
+- Route numbers sent as strings are read, and protocol spellings such as `006`
+  are written back unchanged.
 - `export` leaves out traffic rules that a config file can't describe. It used
   to write every rule as one for all traffic of all clients.
 - One value that the SDK does not know no longer makes a whole list
@@ -137,6 +174,8 @@ This file records changes that need more context than a commit subject.
   is read from the login header or from the claim inside the `TOKEN` cookie,
   and follows the console's `X-Updated-CSRF-Token` rotation. The SDK used to
   send the whole cookie.
+- No password is sent if the controller answers its detection with status 429 or
+  a server error.
 - Consoles that answer the login probe with a status other than 405 or 404 are
   no longer taken for classic controllers.
 - `delete` reports errors and expired sessions like the other methods, and

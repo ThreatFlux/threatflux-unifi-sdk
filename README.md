@@ -156,7 +156,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 <!-- END QUICKSTART -->
 
 With an API key, use `UnifiClient::connect_with_api_key`. The official API works
-only with one:
+only with one. [`examples/official_api.rs`](examples/official_api.rs) also lists
+firewall policies:
 
 ```rust,no_run
 use threatflux_unifi_sdk::official::NetworkApi;

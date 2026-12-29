@@ -582,6 +582,18 @@ const fn default_ike_version() -> u8 {
 }
 
 impl SiteVpn {
+    /// Refuse a new VPN that would be incomplete. The names of the settings that
+    /// an `OpenVPN` record needs are not known.
+    pub(crate) fn check_new(&self) -> Result<()> {
+        if self.vpn_type == SiteVpnType::OpenVpn {
+            return Err(UnifiError::NotSupported(format!(
+                "OpenVPN site-to-site VPN {:?} can't be created through the API",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
     /// Create a new `IPsec` site-to-site VPN.
     #[must_use]
     pub fn new(name: impl Into<String>, remote_host: impl Into<String>) -> Self {

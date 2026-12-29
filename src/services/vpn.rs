@@ -201,6 +201,7 @@ impl<'a> VpnService<'a> {
     /// Create a site-to-site VPN.
     #[instrument(skip(self, vpn))]
     pub async fn create_site_vpn(&self, vpn: &SiteVpn) -> Result<SiteVpn> {
+        vpn.check_new()?;
         self.create_network(vpn).await
     }
 

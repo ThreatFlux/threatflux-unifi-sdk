@@ -241,7 +241,6 @@ async fn exported_rules_and_dns_apply_without_a_change() {
     let forwards = ["any", "", "192.0.2.0/24"].map(|src| forward("p", src));
     round_trip("port forward sources", json!({ "portforward": forwards })).await;
 
-    round_trip("no such lists", json!({ "trafficrules": 404, "static-dns": 404 })).await;
     let settings = json!([{ "_id": "d", "upstream_dns": ["9.9.9.9"], "dns1": "9.9.9.9",
                             "filtering_enabled": true, "filtering_level": "family" }]);
     let records = json!([{ "_id": "d1", "key": "a.lan", "value": "10.0.0.1", "record_type": "A" }]);
@@ -264,6 +263,21 @@ async fn an_unreadable_section_fails_the_export() {
     let site = Site::new(json!({ "setting/dns": 500 })).await;
     let client = connect(&site.server).await;
     export_with_warnings(&client).await.unwrap_err();
+
+    // An empty section would let a later prune delete the records.
+    let server = json!({ "_id": "wg", "name": "VPN", "purpose": "remote-user-vpn",
+                         "vpn_type": "wireguard-server", "ip_subnet": "10.9.0.1/24" });
+    for (list, section) in [
+        ("trafficrules", "traffic rules"),
+        ("static-dns", "DNS records"),
+        ("wireguard/users", "WireGuard clients"),
+    ] {
+        let site = Site::new(json!({ "networkconf": [server], list: 404 })).await;
+        let client = connect(&site.server).await;
+        let error = export_with_warnings(&client).await.unwrap_err();
+        assert!(matches!(error, UnifiError::NotFound(_)), "{error}");
+        assert!(error.to_string().contains(section), "{error}");
+    }
 }
 
 #[tokio::test]

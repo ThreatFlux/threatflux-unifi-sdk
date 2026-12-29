@@ -130,6 +130,9 @@ site-to-site VPNs in `vpn`. It can contain secrets, such as pre-shared keys and
 the password of an internet connection. Applied to the same site, an unchanged
 export writes nothing.
 
+An export fails if a list can't be read, also on an old release that doesn't
+have it. An empty section would let a later prune delete the records.
+
 These are left out of an export, with a warning, because a file can't describe
 them, and they are never pruned:
 

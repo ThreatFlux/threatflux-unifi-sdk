@@ -658,7 +658,12 @@ async fn sync_firewall_rules(
                 let change = change(SyncAction::Update, desired);
                 let id = record_id(current.id.as_ref(), &desired.name)?;
                 report
-                    .update(options, change, (&current, &update), service.update_rule(id, &update))
+                    .update(
+                        options,
+                        change,
+                        (&current, &update),
+                        service.update_legacy_rule(id, &update),
+                    )
                     .await?;
             }
             Found::Missing => {
@@ -895,6 +900,7 @@ async fn sync_vpn(
                     .await?;
             }
             Found::Missing => {
+                desired.check_new()?;
                 let change = change(ResourceKind::SiteVpn, SyncAction::Create, &desired.name);
                 let create = async { Ok(service.create_site_vpn(desired).await?.id) };
                 report.create(options, change, create).await?;

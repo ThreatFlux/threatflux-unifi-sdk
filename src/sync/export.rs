@@ -60,14 +60,14 @@ pub async fn export_with_warnings(
     };
     let port_forwards = PortForwardService::new(client).list().await?;
     let traffic_rules = TrafficService::new(client).list().await;
-    let traffic_rules = exported("traffic rules", traffic_rules, &mut warnings)?;
+    let traffic_rules = exported("traffic rules", traffic_rules)?;
     let wireguard_servers = vpn_service.list_wireguard_servers().await?;
     let wireguard_peers = vpn_service.list_wireguard_peers().await;
-    let wireguard_peers = exported("WireGuard clients", wireguard_peers, &mut warnings)?;
+    let wireguard_peers = exported("WireGuard clients", wireguard_peers)?;
     let site_vpns = vpn_service.list_site_vpns().await?;
     let dhcp_reservations = DhcpService::new(client).list_reservations().await?;
     let dns_records = DnsService::new(client).list().await;
-    let dns_records = exported("DNS records", dns_records, &mut warnings)?;
+    let dns_records = exported("DNS records", dns_records)?;
     let dns_settings = dns_settings(client).await?;
     let client_groups = client_service.list_groups().await?;
     let blocked_clients = client_service.list_blocked().await?;
@@ -93,19 +93,15 @@ pub async fn export_with_warnings(
     Ok((config, warnings))
 }
 
-/// Leave out a section that the controller's release does not have.
-fn exported<T>(
-    section: &str,
-    records: Result<Vec<T>>,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<T>> {
-    match records {
-        Err(UnifiError::NotFound(_)) => {
-            warnings.push(format!("no {section} exported: this controller has no such list"));
-            Ok(Vec::new())
-        }
-        records => records,
-    }
+/// Name the section if the controller has no such list. An empty section would
+/// say that there are no records, and a later prune could delete them.
+fn exported<T>(section: &str, records: Result<Vec<T>>) -> Result<Vec<T>> {
+    records.map_err(|error| match error {
+        UnifiError::NotFound(reason) => UnifiError::NotFound(format!(
+            "can't export {section}, because the controller has no such list: {reason}"
+        )),
+        error => error,
+    })
 }
 
 fn skipped(kind: &str, name: &str) -> String {
