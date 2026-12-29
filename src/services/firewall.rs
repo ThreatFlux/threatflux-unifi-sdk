@@ -19,8 +19,9 @@ pub(crate) fn current_rule_index(index: i32) -> Option<i32> {
 /// Service for managing firewall groups and the legacy firewall rules.
 ///
 /// Legacy rules have no effect on a site with the zone-based firewall, which
-/// includes every site from Network 11 on. Methods that would mislead there
-/// return [`UnifiError::NotSupported`].
+/// includes every site from Network 11 on. Listing, creating, changing and
+/// reordering them returns [`UnifiError::NotSupported`] there, also where the
+/// site still has some from before. Deleting those is allowed.
 pub struct FirewallService<'a> {
     client: &'a UnifiClient,
 }
@@ -35,12 +36,8 @@ impl<'a> FirewallService<'a> {
     /// List all firewall rules.
     #[instrument(skip(self))]
     pub async fn list_rules(&self) -> Result<Vec<FirewallRule>> {
-        let rules: Vec<FirewallRule> = self.client.get("rest/firewallrule").await?;
-        // An empty list may only mean that the site keeps its rules elsewhere.
-        if rules.is_empty() {
-            self.require_legacy_firewall().await?;
-        }
-        Ok(rules)
+        self.require_legacy_firewall().await?;
+        self.client.get("rest/firewallrule").await
     }
 
     /// Whether the site uses the zone-based firewall instead of these rules.
@@ -52,7 +49,8 @@ impl<'a> FirewallService<'a> {
     pub async fn uses_zone_based_firewall(&self) -> Result<bool> {
         let info: Vec<Value> = self.client.get("stat/sysinfo").await?;
         let version = info.first().and_then(|info| info["version"].as_str()).unwrap_or_default();
-        match version.split('.').next().and_then(|major| major.parse::<u32>().ok()) {
+        let major = version.split('.').next().and_then(|major| major.parse::<u32>().ok());
+        match major {
             Some(major) if major >= 11 => return Ok(true),
             Some(major) if major < 9 => return Ok(false),
             _ => {}
@@ -64,12 +62,16 @@ impl<'a> FirewallService<'a> {
         if migrations.is_some_and(|value| value.to_string().contains("\"ZONE_BASED_FIREWALL\"")) {
             return Ok(true);
         }
+        let unclear = |reason: &str| {
+            UnifiError::InvalidResponse(format!(
+                "can't tell which firewall the site uses: {reason}"
+            ))
+        };
         match self.v2_or_missing("firewall/zone").await? {
-            None => Ok(false),
-            Some(Value::Array(zones)) => Ok(!zones.is_empty()),
-            Some(_) => Err(UnifiError::InvalidResponse(
-                "can't tell which firewall the site uses: the zone list is not a list".to_string(),
-            )),
+            Some(Value::Array(zones)) if !zones.is_empty() => Ok(true),
+            None | Some(Value::Array(_)) if major.is_some() => Ok(false),
+            None | Some(Value::Array(_)) => Err(unclear("the controller's version is unknown")),
+            Some(_) => Err(unclear("the zone list is not a list")),
         }
     }
 
@@ -151,6 +153,16 @@ impl<'a> FirewallService<'a> {
     /// Update a firewall rule.
     #[instrument(skip(self, rule))]
     pub async fn update_rule(&self, id: &str, rule: &FirewallRule) -> Result<FirewallRule> {
+        self.require_legacy_firewall().await?;
+        self.update_legacy_rule(id, rule).await
+    }
+
+    /// Update a rule on a site that is known to use the legacy firewall.
+    pub(crate) async fn update_legacy_rule(
+        &self,
+        id: &str,
+        rule: &FirewallRule,
+    ) -> Result<FirewallRule> {
         let rules: Vec<FirewallRule> =
             self.client.put(&format!("rest/firewallrule/{id}"), rule).await?;
         rules

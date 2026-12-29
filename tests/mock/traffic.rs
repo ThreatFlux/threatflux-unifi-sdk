@@ -9,7 +9,8 @@ fn rule() -> Value {
         "app_category_ids": [],
         "app_ids": [262_256],
         "bandwidth_limit": {
-            "download_limit_kbps": 1024, "enabled": false, "upload_limit_kbps": 1024
+            "download_limit_kbps": 1024, "enabled": false, "upload_limit_kbps": 1024,
+            "burst": "kept"
         },
         "description": "Video",
         "domains": [],
@@ -24,7 +25,7 @@ fn rule() -> Value {
             "repeat_on_days": ["mon"], "time_all_day": false,
             "time_range_end": "12:00", "time_range_start": "09:00"
         },
-        "target_devices": [{ "type": "ALL_CLIENTS" }]
+        "target_devices": [{ "type": "ALL_CLIENTS", "label": "kept" }]
     })
 }
 

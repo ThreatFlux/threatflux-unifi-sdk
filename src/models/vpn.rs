@@ -20,6 +20,7 @@
 //! assert_eq!(peer.name, "Phone");
 //! ```
 
+use std::fmt;
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -79,8 +80,37 @@ fn set_fields<const N: usize>(record: &mut Map<String, Value>, fields: [(&str, O
     }
 }
 
+/// Stands in for a secret in `Debug` output.
+const REDACTED: &str = "[redacted]";
+
+/// Copy controller fields without the secrets, for `Debug` output.
+///
+/// Controllers start the names of secret fields with `x_`.
+fn without_secrets(fields: &Map<String, Value>) -> Map<String, Value> {
+    fn clean(value: &Value) -> Value {
+        match value {
+            Value::Object(fields) => without_secrets(fields).into(),
+            Value::Array(items) => items.iter().map(clean).collect(),
+            other => other.clone(),
+        }
+    }
+    let is_secret = |field: &str| {
+        let field = field.to_ascii_lowercase();
+        field.starts_with("x_")
+            || ["private_key", "privatekey", "shared", "secret", "passw", "passphrase", "psk"]
+                .iter()
+                .any(|word| field.contains(word))
+    };
+    fields
+        .iter()
+        .map(|(field, value)| {
+            (field.clone(), if is_secret(field) { REDACTED.into() } else { clean(value) })
+        })
+        .collect()
+}
+
 /// WireGuard VPN server configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WireGuardServer {
     /// Unique identifier.
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -109,14 +139,16 @@ pub struct WireGuardServer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
 
-    /// DNS servers for clients.
+    /// DNS servers for clients. Empty if the server gives them none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns_servers: Vec<String>,
 
     /// Networks that clients reach through the VPN.
     ///
-    /// The controller does not store them. They are used by
-    /// `VpnService::wireguard_client_config`.
+    /// The controller does not store them, so they are empty in a server that
+    /// was read from it. They are used by
+    /// `VpnService::wireguard_client_config`, which routes all traffic through
+    /// the VPN if there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_networks: Vec<String>,
 
@@ -182,6 +214,37 @@ impl WireGuardServer {
 /// DNS servers that a network record has fields for.
 const DNS_FIELDS: [&str; 4] = ["dhcpd_dns_1", "dhcpd_dns_2", "dhcpd_dns_3", "dhcpd_dns_4"];
 
+/// The DNS servers that a network record gives to clients.
+fn dns_servers(record: &Map<String, Value>) -> Vec<String> {
+    if record.get("dhcpd_dns_enabled").and_then(Value::as_bool) != Some(true) {
+        return Vec::new();
+    }
+    DNS_FIELDS
+        .iter()
+        .filter_map(|field| record.get(*field)?.as_str())
+        .filter(|server| !server.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+impl fmt::Debug for WireGuardServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireGuardServer")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field("private_key", &self.private_key.as_ref().map(|_| REDACTED))
+            .field("public_key", &self.public_key)
+            .field("dns_servers", &self.dns_servers)
+            .field("allowed_networks", &self.allowed_networks)
+            .field("site_id", &self.site_id)
+            .field("extra", &without_secrets(&self.extra))
+            .finish()
+    }
+}
+
 impl VpnRecord for WireGuardServer {
     fn to_record(&self) -> Result<Value> {
         if self.dns_servers.len() > DNS_FIELDS.len() {
@@ -204,13 +267,16 @@ impl VpnRecord for WireGuardServer {
                 ("local_port", Some(self.port.into())),
                 ("x_wireguard_private_key", self.private_key.clone().map(Value::from)),
                 ("wireguard_public_key", self.public_key.clone().map(Value::from)),
-                ("dhcpd_dns_enabled", Some((!self.dns_servers.is_empty()).into())),
             ],
         );
-        let mut servers = self.dns_servers.iter();
-        for field in DNS_FIELDS {
-            let server = servers.next().map_or("", String::as_str);
-            record.insert(field.to_string(), server.into());
+        // Servers that are stored but turned off stay as they are.
+        if self.dns_servers != dns_servers(&self.extra) {
+            record.insert("dhcpd_dns_enabled".to_string(), (!self.dns_servers.is_empty()).into());
+            let mut servers = self.dns_servers.iter();
+            for field in DNS_FIELDS {
+                let server = servers.next().map_or("", String::as_str);
+                record.insert(field.to_string(), server.into());
+            }
         }
         Ok(Value::Object(record))
     }
@@ -219,12 +285,6 @@ impl VpnRecord for WireGuardServer {
         let mut record = Record::new(record)?;
         record.0.remove("purpose");
         record.0.remove("vpn_type");
-        let use_dns = record.flag("dhcpd_dns_enabled").unwrap_or(false);
-        let mut dns_servers: Vec<String> =
-            DNS_FIELDS.iter().filter_map(|field| record.text(field)).collect();
-        if !use_dns {
-            dns_servers.clear();
-        }
         Ok(Self {
             id: record.text("_id"),
             name: record.text("name").unwrap_or_default(),
@@ -236,7 +296,8 @@ impl VpnRecord for WireGuardServer {
                 .unwrap_or_else(default_wg_port),
             private_key: record.text("x_wireguard_private_key"),
             public_key: record.text("wireguard_public_key"),
-            dns_servers,
+            // Kept in `extra` too, which shows whether the caller changed them.
+            dns_servers: dns_servers(&record.0),
             allowed_networks: Vec::new(),
             site_id: record.text("site_id"),
             extra: record.0,
@@ -245,7 +306,7 @@ impl VpnRecord for WireGuardServer {
 }
 
 /// WireGuard VPN peer/client.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WireGuardPeer {
     /// Unique identifier.
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -256,7 +317,8 @@ pub struct WireGuardPeer {
 
     /// Whether enabled.
     ///
-    /// Current controllers have no switch for a peer and reject `false`.
+    /// Only `true` is accepted where the controller's record has no such
+    /// switch.
     #[serde(default = "default_true")]
     pub enabled: bool,
 
@@ -269,7 +331,8 @@ pub struct WireGuardPeer {
 
     /// The peer's IPv4 address in the tunnel.
     ///
-    /// If this is not set, the first single address in `allowed_ips` is used.
+    /// A new peer without an address here or in `interface_ipv6` gets the
+    /// first single address of each kind in `allowed_ips`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interface_ip: Option<String>,
 
@@ -287,8 +350,8 @@ pub struct WireGuardPeer {
 
     /// Persistent keepalive interval.
     ///
-    /// The controller does not store it. It is used by
-    /// `VpnService::wireguard_client_config`.
+    /// The controller does not store it, so it is `None` in a peer that was
+    /// read from it. It is used by `VpnService::wireguard_client_config`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub persistent_keepalive: Option<u16>,
 
@@ -342,6 +405,26 @@ impl WireGuardPeer {
     }
 }
 
+impl fmt::Debug for WireGuardPeer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireGuardPeer")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("public_key", &self.public_key)
+            .field("private_key", &self.private_key.as_ref().map(|_| REDACTED))
+            .field("interface_ip", &self.interface_ip)
+            .field("interface_ipv6", &self.interface_ipv6)
+            .field("preshared_key", &self.preshared_key.as_ref().map(|_| REDACTED))
+            .field("allowed_ips", &self.allowed_ips)
+            .field("persistent_keepalive", &self.persistent_keepalive)
+            .field("server_id", &self.server_id)
+            .field("site_id", &self.site_id)
+            .field("extra", &without_secrets(&self.extra))
+            .finish()
+    }
+}
+
 /// The address of a network that holds a single one, such as `10.0.0.2/32`.
 fn single_address(network: &str) -> Option<IpAddr> {
     let (address, prefix) = network.split_once('/').unwrap_or((network, ""));
@@ -362,17 +445,30 @@ impl VpnRecord for WireGuardPeer {
             ));
         }
 
-        // Callers may give the tunnel address as the first allowed network.
-        let own_address = |ipv4: bool, address: Option<&String>| {
-            address.and_then(|address| single_address(address)).or_else(|| {
-                self.allowed_ips
-                    .iter()
-                    .filter_map(|network| single_address(network))
-                    .find(|address| address.is_ipv4() == ipv4)
-            })
+        // Callers may give a new peer's tunnel addresses as allowed networks.
+        let infer =
+            self.id.is_none() && self.interface_ip.is_none() && self.interface_ipv6.is_none();
+        let own_address = |ipv4: bool, address: Option<&String>| match address {
+            Some(address) => single_address(address)
+                .filter(|address| address.is_ipv4() == ipv4)
+                .map(Some)
+                .ok_or_else(|| {
+                    let family = if ipv4 { "IPv4" } else { "IPv6" };
+                    UnifiError::InvalidInput(format!(
+                        "tunnel address {address:?} of WireGuard peer {:?} is not a single \
+                             {family} address",
+                        self.name
+                    ))
+                }),
+            None if infer => Ok(self
+                .allowed_ips
+                .iter()
+                .filter_map(|network| single_address(network))
+                .find(|address| address.is_ipv4() == ipv4)),
+            None => Ok(None),
         };
-        let ipv4 = own_address(true, self.interface_ip.as_ref());
-        let ipv6 = own_address(false, self.interface_ipv6.as_ref());
+        let ipv4 = own_address(true, self.interface_ip.as_ref())?;
+        let ipv6 = own_address(false, self.interface_ipv6.as_ref())?;
         let allowed_ips: Vec<String> = self
             .allowed_ips
             .iter()
@@ -424,7 +520,7 @@ impl VpnRecord for WireGuardPeer {
 }
 
 /// Site-to-site VPN configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SiteVpn {
     /// Unique identifier.
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -441,7 +537,10 @@ pub struct SiteVpn {
     #[serde(rename = "vpn_type", default)]
     pub vpn_type: SiteVpnType,
 
-    /// Remote host/IP.
+    /// Remote host/IP of an `IPsec` VPN.
+    ///
+    /// The controller's field for `OpenVPN` is not known, so it can't be set
+    /// for one, and one that was read has it in `extra`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_host: Option<String>,
 
@@ -456,11 +555,15 @@ pub struct SiteVpn {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_subnets: Vec<String>,
 
-    /// Pre-shared key.
+    /// Pre-shared key of an `IPsec` VPN. For `OpenVPN` it has the same limit as
+    /// `remote_host`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub psk: Option<String>,
 
     /// IKE version (1 or 2).
+    ///
+    /// It is 2 if the controller's record has none or one that the SDK doesn't
+    /// know. Such a record keeps its value unless this field is changed.
     #[serde(default = "default_ike_version")]
     pub ike_version: u8,
 
@@ -519,6 +622,34 @@ impl SiteVpn {
     }
 }
 
+impl fmt::Debug for SiteVpn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SiteVpn")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("vpn_type", &self.vpn_type)
+            .field("remote_host", &self.remote_host)
+            .field("remote_subnets", &self.remote_subnets)
+            .field("local_subnets", &self.local_subnets)
+            .field("psk", &self.psk.as_ref().map(|_| REDACTED))
+            .field("ike_version", &self.ike_version)
+            .field("site_id", &self.site_id)
+            .field("extra", &without_secrets(&self.extra))
+            .finish()
+    }
+}
+
+/// The VPN type in a record, which is empty if there is none.
+fn site_vpn_type(record: &Map<String, Value>) -> Result<SiteVpnType> {
+    record.get("vpn_type").and_then(Value::as_str).unwrap_or_default().parse()
+}
+
+/// The IKE version in a record.
+fn ike_version(record: &Map<String, Value>) -> Option<u8> {
+    record.get("ipsec_key_exchange")?.as_str()?.strip_prefix("ikev")?.parse().ok()
+}
+
 impl VpnRecord for SiteVpn {
     fn to_record(&self) -> Result<Value> {
         if !self.local_subnets.is_empty() {
@@ -527,6 +658,27 @@ impl VpnRecord for SiteVpn {
                 self.name
             )));
         }
+        let mut remote_host = self.remote_host.as_ref();
+        if self.vpn_type == SiteVpnType::OpenVpn {
+            remote_host = remote_host.filter(|host| !host.is_empty());
+            if remote_host.is_some() || self.psk.is_some() {
+                return Err(UnifiError::NotSupported(format!(
+                    "remote host and key of OpenVPN site-to-site VPN {:?} can't be set through \
+                     the API",
+                    self.name
+                )));
+            }
+        }
+
+        // The type and IKE version stay as stored unless the caller changed
+        // them, because the stored values may be missing or unknown.
+        let new_type = site_vpn_type(&self.extra)? != self.vpn_type;
+        let new_version = ike_version(&self.extra).unwrap_or_else(default_ike_version)
+            != self.ike_version
+            || (new_type
+                && self.vpn_type == SiteVpnType::Manual
+                && !self.extra.contains_key("ipsec_key_exchange"));
+
         let mut record = self.extra.clone();
         set_fields(
             &mut record,
@@ -536,38 +688,39 @@ impl VpnRecord for SiteVpn {
                 ("name", Some(self.name.as_str().into())),
                 ("enabled", Some(self.enabled.into())),
                 ("purpose", Some("site-vpn".into())),
-                ("vpn_type", Some(self.vpn_type.as_str().into())),
-                ("ipsec_peer_ip", self.remote_host.clone().map(Value::from)),
+                ("vpn_type", new_type.then(|| self.vpn_type.as_str().into())),
+                ("ipsec_peer_ip", remote_host.cloned().map(Value::from)),
                 ("remote_vpn_subnets", Some(self.remote_subnets.clone().into())),
                 ("x_ipsec_pre_shared_key", self.psk.clone().map(Value::from)),
+                (
+                    "ipsec_key_exchange",
+                    new_version.then(|| format!("ikev{}", self.ike_version).into()),
+                ),
             ],
         );
-        if self.vpn_type == SiteVpnType::Manual {
-            let version = format!("ikev{}", self.ike_version);
-            record.insert("ipsec_key_exchange".to_string(), version.into());
-        }
         Ok(Value::Object(record))
     }
 
     fn from_record(record: Value) -> Result<Self> {
         let mut record = Record::new(record)?;
         record.0.remove("purpose");
-        let ike_version = record
-            .0
-            .get("ipsec_key_exchange")
-            .and_then(Value::as_str)
-            .and_then(|version| version.strip_prefix("ikev")?.parse().ok())
-            .unwrap_or_else(default_ike_version);
+        let vpn_type = site_vpn_type(&record.0)?;
+        // These are IPsec settings, so an OpenVPN record keeps them in `extra`.
+        let (remote_host, psk) = if vpn_type == SiteVpnType::OpenVpn {
+            (None, None)
+        } else {
+            (record.text("ipsec_peer_ip"), record.text("x_ipsec_pre_shared_key"))
+        };
         Ok(Self {
             id: record.text("_id"),
             name: record.text("name").unwrap_or_default(),
             enabled: record.flag("enabled").unwrap_or(true),
-            vpn_type: record.text("vpn_type").unwrap_or_default().parse()?,
-            remote_host: record.text("ipsec_peer_ip"),
+            vpn_type,
+            remote_host,
             remote_subnets: record.list("remote_vpn_subnets"),
             local_subnets: Vec::new(),
-            psk: record.text("x_ipsec_pre_shared_key"),
-            ike_version,
+            psk,
+            ike_version: ike_version(&record.0).unwrap_or_else(default_ike_version),
             site_id: record.text("site_id"),
             extra: record.0,
         })
@@ -577,6 +730,7 @@ impl VpnRecord for SiteVpn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_wireguard_server() {
@@ -661,5 +815,175 @@ mod tests {
         let json = serde_json::to_string(&vpn).unwrap();
         assert!(json.contains("Test VPN"));
         assert!(json.contains("remote.host"));
+    }
+
+    /// Read a record, change the model and write it back.
+    fn rewrite<T: VpnRecord>(record: &Value, change: impl FnOnce(&mut T)) -> Result<Value> {
+        let mut model = T::from_record(record.clone())?;
+        change(&mut model);
+        model.to_record()
+    }
+
+    /// A copy of a record with some fields replaced.
+    fn with(record: &Value, fields: &Value) -> Value {
+        let mut record = record.clone();
+        for (field, value) in fields.as_object().unwrap() {
+            record[field] = value.clone();
+        }
+        record
+    }
+
+    #[test]
+    fn networks_behind_a_peer_stay_there() {
+        let record = json!({
+            "_id": "p1", "networkId": "wg", "name": "Router", "public_key": "k",
+            "interface_ip": "10.9.0.2", "allowed_ips": ["10.7.0.5/32", "fd00:7::5/128"]
+        });
+        assert_eq!(rewrite::<WireGuardPeer>(&record, |_| ()).unwrap(), record);
+
+        // A new peer with an address of its own keeps them too.
+        let mut peer = WireGuardPeer::new("Router", "k").with_allowed_ips(vec![
+            "10.9.0.2/32".to_string(),
+            "fd00:7::5/128".to_string(),
+            "10.7.0.0/24".to_string(),
+        ]);
+        peer.interface_ip = Some("10.9.0.2".to_string());
+        let written = peer.to_record().unwrap();
+        assert_eq!(written["allowed_ips"], json!(["fd00:7::5/128", "10.7.0.0/24"]));
+        assert_eq!(written.get("interface_ipv6"), None);
+
+        peer.interface_ip = None;
+        let written = peer.to_record().unwrap();
+        assert_eq!(written["interface_ip"], "10.9.0.2");
+        assert_eq!(written["interface_ipv6"], "fd00:7::5");
+        assert_eq!(written["allowed_ips"], json!(["10.7.0.0/24"]));
+    }
+
+    #[test]
+    fn an_invalid_tunnel_address_is_refused() {
+        let peer = |ipv4: Option<&str>, ipv6: Option<&str>| {
+            let mut peer = WireGuardPeer::new("Phone", "k");
+            peer.interface_ip = ipv4.map(str::to_string);
+            peer.interface_ipv6 = ipv6.map(str::to_string);
+            peer.to_record()
+        };
+        assert_eq!(peer(Some("10.9.0.2/32"), None).unwrap()["interface_ip"], "10.9.0.2");
+        for address in ["10.9.0.2/24", "10.9.0", "", "fd00::2"] {
+            let err = peer(Some(address), None).unwrap_err();
+            assert!(matches!(err, UnifiError::InvalidInput(_)), "{address}: {err}");
+        }
+        for address in ["fd00::2/64", "10.9.0.2"] {
+            let err = peer(None, Some(address)).unwrap_err();
+            assert!(matches!(err, UnifiError::InvalidInput(_)), "{address}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_unknown_type_and_ike_version_stay() {
+        let record = |fields: Value| {
+            let base = json!({
+                "_id": "s2s", "name": "Office", "enabled": true, "purpose": "site-vpn",
+                "ipsec_peer_ip": "203.0.113.1", "remote_vpn_subnets": []
+            });
+            with(&base, &fields)
+        };
+        for fields in [
+            json!({}),
+            json!({ "vpn_type": "ipsec-vpn" }),
+            json!({ "vpn_type": "", "ipsec_key_exchange": "" }),
+            json!({ "vpn_type": "new-type", "ipsec_key_exchange": "auto" }),
+            json!({ "vpn_type": "ipsec-vpn", "ipsec_key_exchange": "ikev1" }),
+        ] {
+            let stored = record(fields);
+            let written = rewrite::<SiteVpn>(&stored, |vpn| vpn.enabled = false).unwrap();
+            assert_eq!(written, with(&stored, &json!({ "enabled": false })));
+        }
+
+        let stored = record(json!({ "vpn_type": "ipsec-vpn" }));
+        let written = rewrite::<SiteVpn>(&stored, |vpn| vpn.ike_version = 1).unwrap();
+        assert_eq!(written["ipsec_key_exchange"], "ikev1");
+        let written =
+            rewrite::<SiteVpn>(&record(json!({})), |vpn| vpn.vpn_type = SiteVpnType::Manual)
+                .unwrap();
+        assert_eq!(written["vpn_type"], "ipsec-vpn");
+        assert_eq!(written["ipsec_key_exchange"], "ikev2");
+        let new = SiteVpn::new("Office", "203.0.113.1").to_record().unwrap();
+        assert_eq!(
+            (&new["vpn_type"], &new["ipsec_key_exchange"]),
+            (&json!("ipsec-vpn"), &json!("ikev2"))
+        );
+    }
+
+    #[test]
+    fn dns_servers_that_are_turned_off_stay_stored() {
+        let stored = json!({
+            "_id": "wg", "name": "VPN", "enabled": true, "purpose": "remote-user-vpn",
+            "vpn_type": "wireguard-server", "ip_subnet": "10.9.0.1/24", "local_port": 51820,
+            "dhcpd_dns_enabled": false, "dhcpd_dns_1": "1.1.1.1", "dhcpd_dns_2": ""
+        });
+        assert_eq!(rewrite::<WireGuardServer>(&stored, |_| ()).unwrap(), stored);
+
+        let set = |record: &Value, servers: &[&str]| {
+            rewrite::<WireGuardServer>(record, |server| {
+                assert!(server.dns_servers.is_empty() || record["dhcpd_dns_enabled"] == true);
+                server.dns_servers = servers.iter().map(ToString::to_string).collect();
+            })
+            .unwrap()
+        };
+        let on = set(&stored, &["9.9.9.9"]);
+        assert_eq!(
+            (&on["dhcpd_dns_enabled"], &on["dhcpd_dns_1"]),
+            (&json!(true), &json!("9.9.9.9"))
+        );
+        assert_eq!(set(&on, &["9.9.9.9"]), on);
+        let off = set(&on, &[]);
+        assert_eq!((&off["dhcpd_dns_enabled"], &off["dhcpd_dns_1"]), (&json!(false), &json!("")));
+    }
+
+    #[test]
+    fn openvpn_tunnels_take_no_ipsec_settings() {
+        let stored = json!({
+            "_id": "ovpn", "name": "Branch", "enabled": true, "purpose": "site-vpn",
+            "vpn_type": "openvpn-vpn", "remote_vpn_subnets": ["10.2.0.0/24"],
+            "ipsec_peer_ip": "", "openvpn_unknown": "kept", "x_openvpn_shared_secret_key": "key"
+        });
+        let written = rewrite::<SiteVpn>(&stored, |vpn| vpn.enabled = false).unwrap();
+        assert_eq!(written, with(&stored, &json!({ "enabled": false })));
+
+        let changes: [fn(&mut SiteVpn); 2] = [
+            |vpn| vpn.remote_host = Some("203.0.113.1".to_string()),
+            |vpn| vpn.psk = Some("key".to_string()),
+        ];
+        for change in changes {
+            let err = rewrite::<SiteVpn>(&stored, change).unwrap_err();
+            assert!(matches!(err, UnifiError::NotSupported(_)), "{err}");
+        }
+        let mut new = SiteVpn::new("Branch", "203.0.113.1");
+        new.vpn_type = SiteVpnType::OpenVpn;
+        assert!(matches!(new.to_record().unwrap_err(), UnifiError::NotSupported(_)));
+    }
+
+    #[test]
+    fn debug_output_has_no_secrets() {
+        let server = WireGuardServer::from_record(json!({
+            "name": "VPN", "x_wireguard_private_key": "hidden-1", "wireguard_public_key": "shown",
+            "nested": [{ "x_key": "hidden-2", "port": 1194 }]
+        }))
+        .unwrap();
+        let peer = WireGuardPeer::from_record(json!({
+            "name": "Phone", "public_key": "shown", "private_key": "hidden-3",
+            "preshared_key": "hidden-4", "client_secret": "hidden-5"
+        }))
+        .unwrap();
+        let vpn = SiteVpn::from_record(json!({
+            "name": "shown", "x_ipsec_pre_shared_key": "hidden-6",
+            "x_openvpn_shared_secret_key": "hidden-7"
+        }))
+        .unwrap();
+        for text in [format!("{server:?}"), format!("{peer:#?}"), format!("{vpn:?}")] {
+            assert!(!text.contains("hidden"), "{text}");
+            assert!(text.contains("shown") && text.contains("[redacted]"), "{text}");
+        }
+        assert!(format!("{server:?}").contains("1194"));
     }
 }

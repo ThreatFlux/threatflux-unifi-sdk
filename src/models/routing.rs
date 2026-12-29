@@ -21,7 +21,9 @@
 
 use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::models::de::{lenient_int, lenient_int_or_default};
 
 /// Static route configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,7 +59,11 @@ pub struct StaticRoute {
     pub interface: Option<String>,
 
     /// Route distance/metric.
-    #[serde(rename = "static-route_distance", default = "default_distance")]
+    #[serde(
+        rename = "static-route_distance",
+        default = "default_distance",
+        deserialize_with = "lenient_distance"
+    )]
     pub distance: u32,
 
     /// Site ID.
@@ -80,6 +86,10 @@ fn default_nexthop() -> String {
 
 const fn default_distance() -> u32 {
     1
+}
+
+fn lenient_distance<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    Ok(lenient_int(deserializer)?.unwrap_or_else(default_distance))
 }
 
 impl StaticRoute {
@@ -172,15 +182,15 @@ pub struct RouteTableEntry {
     pub route_type: Option<String>,
 
     /// Administrative distance.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_int_or_default")]
     pub distance: u32,
 
     /// Metric.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_int_or_default")]
     pub metric: u32,
 
     /// Uptime.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "lenient_int", skip_serializing_if = "Option::is_none")]
     pub uptime: Option<u64>,
 }
 
@@ -196,7 +206,7 @@ pub struct NextHop {
     pub interface: Option<String>,
 
     /// Weight (for ECMP).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_int_or_default")]
     pub weight: u32,
 }
 
@@ -283,6 +293,28 @@ mod tests {
         assert_eq!(entry.prefix, "10.0.0.0/8");
         assert_eq!(entry.next_hop.len(), 1);
         assert_eq!(entry.next_hop[0].ip, Some("192.168.1.1".to_string()));
+    }
+
+    #[test]
+    fn numbers_are_read_from_strings() {
+        let distance = |value: serde_json::Value| {
+            serde_json::from_value::<StaticRoute>(serde_json::json!({
+                "static-route_network": "10.0.0.0/8", "static-route_distance": value
+            }))
+            .unwrap()
+            .distance
+        };
+        assert_eq!(distance("5".into()), 5);
+        assert_eq!(distance(5.into()), 5);
+        assert_eq!(distance("".into()), 1);
+
+        let entry: RouteTableEntry = serde_json::from_value(serde_json::json!({
+            "pfx": "10.0.0.0/8", "nh": [{ "ip": "10.0.0.1", "weight": "2" }],
+            "distance": "20", "metric": "", "uptime": "3600"
+        }))
+        .unwrap();
+        assert_eq!((entry.distance, entry.metric, entry.uptime), (20, 0, Some(3600)));
+        assert_eq!(entry.next_hop[0].weight, 2);
     }
 
     #[test]
