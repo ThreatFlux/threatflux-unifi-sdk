@@ -69,7 +69,8 @@ This file records changes that need more context than a commit subject.
   constructors instead of struct literals.
 - Settings that the SDK can't store are refused instead of dropped: a disabled
   WireGuard peer, unless its record has a switch, local subnets of a
-  site-to-site VPN, and new OpenVPN site-to-site VPNs. WireGuard
+  site-to-site VPN, new OpenVPN site-to-site VPNs, and an address or key for an
+  existing one, also if the config file doesn't name its type. WireGuard
   clients in a config file are now enabled unless it says otherwise.
 - **Breaking:** `Protocol`, `FirewallAction`, `FirewallRuleset`,
   `FirewallGroupType`, `NetworkPurpose`, `PoeMode`, `DayOfWeek`, `IpsecMatch`,
@@ -128,7 +129,8 @@ This file records changes that need more context than a commit subject.
 - `generate_wireguard_peer_config` writes the file itself instead of asking the
   controller for one.
 - An unchanged export applies without a write, also with prune. An export fails
-  if the controller has no such list, instead of saying that it is empty.
+  if the controller has no such list, instead of saying that it is empty. A rule
+  that refers to a deleted network or group is refused until it is corrected.
 - Records that a config file can't describe are left out of an export and never
   pruned, nor are records that the controller marks as not deletable.
 - A name that several networks or groups share is refused in a config file

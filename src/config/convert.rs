@@ -10,8 +10,8 @@ use super::schema::{
 };
 use crate::error::{Result, UnifiError};
 use crate::models::{
-    ClientGroup, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, Network, PortForward,
-    SiteVpn, TrafficRule, WireGuardPeer, WireGuardServer,
+    ClientGroup, DHCP_DNS_FIELDS, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, Network,
+    PortForward, SiteVpn, TrafficRule, WireGuardPeer, WireGuardServer,
 };
 use crate::types::{FirewallRuleset, SiteVpnType};
 
@@ -34,9 +34,6 @@ pub fn checked_mac(mac: &str) -> Result<String> {
     normal_mac(mac)
         .ok_or_else(|| UnifiError::InvalidInput(format!("{mac:?} is not a valid MAC address")))
 }
-
-/// Fields of a network record for the DNS servers that DHCP hands out.
-pub const DHCP_DNS_FIELDS: [&str; 4] = ["dhcpd_dns_1", "dhcpd_dns_2", "dhcpd_dns_3", "dhcpd_dns_4"];
 
 impl NetworkConfig {
     /// Convert to SDK network model.

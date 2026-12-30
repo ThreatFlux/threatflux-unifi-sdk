@@ -242,14 +242,31 @@ async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References) -> Result<
     run.prune(rest).await
 }
 
+/// The targets of a traffic rule that have a list, with its field.
+const TARGET_LISTS: [(&str, &str); 5] = [
+    ("APP", "app_ids"),
+    ("APP_CATEGORY", "app_category_ids"),
+    ("DOMAIN", "domains"),
+    ("IP", "ip_addresses"),
+    ("REGION", "regions"),
+];
+
 fn traffic_rule_update(
     config: &TrafficRuleConfig,
     desired: &TrafficRule,
     current: &TrafficRule,
 ) -> Result<Option<TrafficRule>> {
+    let mut unmanaged = Vec::new();
     // Without a schedule, a rule applies at all times.
-    let unmanaged: &[&str] =
-        if config.schedule.is_none() && current.schedule.is_none() { &["schedule"] } else { &[] };
+    if config.schedule.is_none() && current.schedule.is_none() {
+        unmanaged.push("schedule");
+    }
+    // Only the list for the rule's target counts. A controller may have kept
+    // the lists for earlier ones.
+    if desired.matching_target == current.matching_target {
+        let others = TARGET_LISTS.iter().filter(|(target, _)| *target != desired.matching_target);
+        unmanaged.extend(others.map(|(_, list)| list));
+    }
     // A config can't hold ranges, so they would match more than it says.
     let cleared: &[&str] = if desired.matching_target == "IP" { &["ip_ranges"] } else { &[] };
     let mut desired = desired.clone();
@@ -266,7 +283,7 @@ fn traffic_rule_update(
         if mode(&desired) == mode(current) { &[] } else { &["date_start", "date_end"] };
     // A direction that the config doesn't limit has no limit.
     Desired::new(&desired)?
-        .without(unmanaged)
+        .without(&unmanaged)
         .clearing(cleared)
         .clearing_in("schedule", dates)
         .clearing_in("bandwidth_limit", &["download_limit_kbps", "upload_limit_kbps"])

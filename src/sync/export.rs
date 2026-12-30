@@ -9,7 +9,6 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::client::UnifiClient;
-use crate::config::convert::DHCP_DNS_FIELDS;
 use crate::config::{
     BlockedClientConfig, ClientGroupConfig, ClientsConfig, DhcpConfig, DhcpReservationConfig,
     DnsConfig, DnsFilteringConfig, DnsRecordConfig, FirewallConfig, FirewallGroupConfig,
@@ -19,8 +18,8 @@ use crate::config::{
 };
 use crate::error::{Result, UnifiError};
 use crate::models::{
-    Client, ClientGroup, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, Network,
-    PortForward, SiteVpn,
+    Client, ClientGroup, DHCP_DNS_FIELDS, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule,
+    Network, PortForward, SiteVpn,
 };
 use crate::services::{
     ClientService, DhcpService, DnsService, FirewallService, NetworkService, PortForwardService,
@@ -392,9 +391,11 @@ fn export_dhcp_reservations(
             mac: reservation.mac_address,
             ip: reservation.ip_address,
             name: reservation.name,
+            // One that was deleted can't be referred to. Without it, `sync`
+            // leaves the reservation as it is.
             network: reservation
                 .network_id
-                .filter(|id| !id.is_empty())
+                .filter(|id| networks.has(id))
                 .map(|id| networks.name_of(&id)),
         })
         .collect()

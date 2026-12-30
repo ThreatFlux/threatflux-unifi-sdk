@@ -1,10 +1,9 @@
 //! The VPN section.
 
-use crate::config::convert::DHCP_DNS_FIELDS;
 use crate::config::{SiteToSiteConfig, WireGuardConfig};
 use crate::error::{Result, UnifiError};
 use crate::models::vpn::VpnRecord;
-use crate::models::{SiteVpn, WireGuardServer};
+use crate::models::{DHCP_DNS_FIELDS, SiteVpn, WireGuardServer};
 use crate::services::VpnService;
 use crate::types::OpenEnum;
 
@@ -52,7 +51,10 @@ pub(super) async fn sync_site_vpns(
     let (found, mut rest) = match_records(
         &models,
         existing,
-        |(_, desired), current| u8::from(desired.name == current.name),
+        |(_, desired), current| {
+            let same_type = u8::from(desired.vpn_type == current.vpn_type);
+            if desired.name == current.name { 1 + same_type } else { 0 }
+        },
         |(config, desired), current| updated_site_vpn(config, desired, current),
     )?;
     networks.add(run.write(&models, found).await?);
@@ -67,6 +69,14 @@ fn updated_site_vpn(
     desired: &SiteVpn,
     current: &SiteVpn,
 ) -> Result<Option<SiteVpn>> {
+    let mut desired = desired.clone();
+    if config.vpn_type.is_none() {
+        desired.vpn_type = current.vpn_type;
+        // Not every type can store what the config sets.
+        desired.to_record()?;
+    } else if desired.vpn_type != current.vpn_type {
+        desired.check_new()?;
+    }
     // A config can't choose the IKE version.
     let mut unmanaged = vec!["ipsec_key_exchange"];
     if config.remote_subnets.is_empty() {
@@ -75,10 +85,11 @@ fn updated_site_vpn(
     if config.remote_ip.is_none() {
         unmanaged.push("ipsec_peer_ip");
     }
-    if config.vpn_type.is_none() {
+    // The same type may be stored in another spelling.
+    if desired.vpn_type == current.vpn_type {
         unmanaged.push("vpn_type");
     }
-    updated_vpn(desired, current, &unmanaged)
+    updated_vpn(&desired, current, &unmanaged)
 }
 
 /// The server that a config means by a name, which only one may have.
@@ -114,7 +125,9 @@ async fn sync_wireguard_server(
 
     // Leave what the config doesn't set as it is on the controller.
     let mut unmanaged = Vec::new();
-    if wireguard.dns.is_empty() {
+    // The same DNS servers may be stored in other fields.
+    let given = desired.dns_servers.iter().filter(|server| !server.is_empty());
+    if wireguard.dns.is_empty() || given.eq(&current.dns_servers) {
         unmanaged.push("dhcpd_dns_enabled");
         unmanaged.extend(DHCP_DNS_FIELDS);
     }
@@ -169,6 +182,10 @@ async fn sync_wireguard_peers(
             desired.interface_ipv6.clone_from(&current.interface_ipv6);
             if desired.interface_ip.is_none() {
                 desired.interface_ip.clone_from(&current.interface_ip);
+            }
+            // A peer without the switch is on, even if others have one.
+            if desired.enabled && !current.extra.contains_key("enabled") {
+                desired.extra.remove("enabled");
             }
             updated_vpn(&desired, current, unmanaged)
         },

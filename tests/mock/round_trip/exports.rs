@@ -22,6 +22,26 @@ async fn an_exported_network_applies_without_a_change() {
 }
 
 #[tokio::test]
+async fn dns_servers_of_a_vpn_may_be_in_any_field() {
+    let server = json!({ "_id": "wg", "name": "VPN", "enabled": true, "purpose": "remote-user-vpn",
+                         "vpn_type": "wireguard-server", "ip_subnet": "10.9.0.1/24",
+                         "dhcpd_dns_enabled": true, "dhcpd_dns_1": "", "dhcpd_dns_2": "1.1.1.1" });
+    let site = json!({ "networkconf": [server] });
+    let (config, _) = round_trip("only the second server", site.clone()).await;
+    assert_eq!(config.vpn.unwrap().wireguard.unwrap().dns, ["1.1.1.1"]);
+
+    let vpn = |dns: Value| {
+        json!({ "vpn": { "wireguard": { "name": "VPN", "enabled": true,
+                                        "network": "10.9.0.1/24", "dns": dns } } })
+    };
+    assert_eq!(write(site.clone(), vpn(json!(["1.1.1.1"])), PRUNE).await, []);
+    let writes = write(site, vpn(json!(["9.9.9.9"])), PRUNE).await;
+    let [(path, body)] = writes.as_slice() else { panic!("{writes:?}") };
+    assert_eq!(path, "PUT rest/networkconf/wg");
+    assert_eq!((&body["dhcpd_dns_1"], &body["dhcpd_dns_2"]), (&json!("9.9.9.9"), &json!("")));
+}
+
+#[tokio::test]
 async fn an_exported_vpn_applies_without_a_change() {
     let site_vpn = |fields: Value| {
         let vpn = json!({ "_id": "s1", "name": "Office", "enabled": true,
@@ -32,11 +52,16 @@ async fn an_exported_vpn_applies_without_a_change() {
     round_trip("key with an unclosed brace", site_vpn(psk)).await;
     let auto = json!({ "vpn_type": "auto", "ipsec_peer_ip": "203.0.113.1" });
     round_trip("auto with a peer address", site_vpn(auto)).await;
+    let manual = json!({ "vpn_type": "manual", "ipsec_peer_ip": "203.0.113.1" });
+    round_trip("another spelling of the type", site_vpn(manual)).await;
     let (config, warnings) =
         round_trip("unknown type", site_vpn(json!({ "vpn_type": "magic" }))).await;
     assert!(config.vpn.unwrap().site_to_site.is_empty());
     assert!(warnings.iter().any(|warning| warning.contains("Office")), "{warnings:?}");
+}
 
+#[tokio::test]
+async fn exported_wireguard_peers_apply_without_a_change() {
     let server = json!({ "_id": "wg", "name": "VPN", "enabled": true, "purpose": "remote-user-vpn",
                          "vpn_type": "wireguard-server", "ip_subnet": "10.9.0.1/24" });
     for (label, fields) in [
@@ -51,6 +76,15 @@ async fn an_exported_vpn_applies_without_a_change() {
         let peer = with(peer, &fields);
         round_trip(label, json!({ "networkconf": [server], "wireguard/users": [peer] })).await;
     }
+
+    let peer = |id: &str, fields: Value| {
+        let peer = json!({ "_id": id, "name": id, "public_key": id, "networkId": "wg",
+                           "interface_ip": "10.9.0.2", "allowed_ips": [] });
+        with(peer, &fields)
+    };
+    let peers = [peer("p1", json!({ "enabled": false })), peer("p2", json!({}))];
+    let site = json!({ "networkconf": [server], "wireguard/users": peers });
+    round_trip("a peer without the switch that another has", site).await;
 
     // A listed peer belongs to the server unless it names another one.
     let peers = [json!({}), json!({ "networkId": "" }), json!({ "networkId": "wg2" })];
@@ -79,6 +113,17 @@ async fn exported_rules_and_dns_apply_without_a_change() {
     let mut no_schedule = traffic_rule(json!({}));
     no_schedule.as_object_mut().unwrap().remove("schedule");
     round_trip("no schedule", json!({ "trafficrules": [no_schedule] })).await;
+
+    let kept = json!({ "matching_target": "DOMAIN", "domains": [{ "domain": "example.com" }],
+                       "app_ids": [1], "regions": ["US"] });
+    let site = json!({ "trafficrules": [traffic_rule(kept)] });
+    round_trip("lists for earlier targets", site.clone()).await;
+    let region = json!({ "traffic_rules": [{ "description": "t", "enabled": true,
+        "action": "block", "matching_target": { "region": { "regions": ["DE"] } } }] });
+    let writes = write(site, region, APPLY).await;
+    let rule = &writes[0].1;
+    assert_eq!(rule["regions"], json!(["DE"]));
+    assert_eq!((&rule["domains"], &rule["app_ids"]), (&json!([]), &json!([])));
 
     let forward = |id: &str, src: &str| {
         json!({ "_id": id, "name": id, "src": src, "dst_port": "80", "fwd": "10.0.0.2",

@@ -10,6 +10,7 @@ use crate::redact::{REDACTED, without_secrets};
 
 use super::{Record, VpnRecord, default_true, set_fields};
 use crate::error::{Result, UnifiError};
+use crate::models::DHCP_DNS_FIELDS;
 
 /// WireGuard VPN server configuration.
 #[derive(Clone, Serialize, Deserialize)]
@@ -109,15 +110,12 @@ impl WireGuardServer {
     }
 }
 
-/// DNS servers that a network record has fields for.
-const DNS_FIELDS: [&str; 4] = ["dhcpd_dns_1", "dhcpd_dns_2", "dhcpd_dns_3", "dhcpd_dns_4"];
-
 /// The DNS servers that a network record gives to clients.
 fn dns_servers(record: &Map<String, Value>) -> Vec<String> {
     if record.get("dhcpd_dns_enabled").and_then(Value::as_bool) != Some(true) {
         return Vec::new();
     }
-    DNS_FIELDS
+    DHCP_DNS_FIELDS
         .iter()
         .filter_map(|field| record.get(*field)?.as_str())
         .filter(|server| !server.is_empty())
@@ -145,10 +143,10 @@ impl fmt::Debug for WireGuardServer {
 
 impl VpnRecord for WireGuardServer {
     fn to_record(&self) -> Result<Value> {
-        if self.dns_servers.len() > DNS_FIELDS.len() {
+        if self.dns_servers.len() > DHCP_DNS_FIELDS.len() {
             return Err(UnifiError::InvalidInput(format!(
                 "a WireGuard server takes at most {} DNS servers",
-                DNS_FIELDS.len()
+                DHCP_DNS_FIELDS.len()
             )));
         }
         let mut record = self.extra.clone();
@@ -171,7 +169,7 @@ impl VpnRecord for WireGuardServer {
         if self.dns_servers != dns_servers(&self.extra) {
             record.insert("dhcpd_dns_enabled".to_string(), (!self.dns_servers.is_empty()).into());
             let mut servers = self.dns_servers.iter();
-            for field in DNS_FIELDS {
+            for field in DHCP_DNS_FIELDS {
                 let server = servers.next().map_or("", String::as_str);
                 record.insert(field.to_string(), server.into());
             }

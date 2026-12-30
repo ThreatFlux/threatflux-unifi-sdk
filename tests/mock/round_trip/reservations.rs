@@ -183,3 +183,11 @@ async fn a_protected_reservation_and_its_network_are_not_pruned() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_reservation_in_a_deleted_network_is_exported_without_it() {
+    let site = json!({ "user": [{ "_id": "u1", "mac": MAC, "use_fixedip": true,
+                                  "fixed_ip": "10.0.0.4", "network_id": "deleted" }] });
+    let (config, _) = round_trip("deleted network", site).await;
+    assert_eq!(config.dhcp_reservations[0].network, None);
+}

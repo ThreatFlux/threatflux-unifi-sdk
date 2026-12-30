@@ -464,3 +464,50 @@ async fn a_name_that_two_wireguard_servers_have_is_refused_and_not_exported() {
     let only = "WireGuard server \"Guests\" not exported: a config can describe only one";
     assert_eq!(warnings, [twin, twin, only]);
 }
+
+#[tokio::test]
+async fn an_openvpn_tunnel_takes_no_ipsec_settings() {
+    let site = |vpn_type: &str| {
+        json!({ "networkconf": [{ "_id": "s1", "name": "Office", "enabled": true,
+                                  "purpose": "site-vpn", "vpn_type": vpn_type }] })
+    };
+    let config = |fields: &Value| {
+        let vpn = with(json!({ "name": "Office", "enabled": true }), fields);
+        json!({ "vpn": { "site_to_site": [vpn] } })
+    };
+    let address = json!({ "remote_ip": "203.0.113.1" });
+    let key = json!({ "psk": "secret" });
+    for (vpn_type, fields) in [
+        ("openvpn-vpn", &address),
+        ("openvpn-vpn", &key),
+        // Nor can an IPsec tunnel be turned into one.
+        ("ipsec-vpn", &json!({ "vpn_type": "openvpn-vpn" })),
+    ] {
+        let site = Site::new(site(vpn_type)).await;
+        let client = connect(&site.server).await;
+        let error = apply(&client, &load(config(fields)).unwrap(), PRUNE).await.unwrap_err();
+        assert!(matches!(error, UnifiError::NotSupported(_)), "{fields}: {error}");
+        assert_eq!(site.writes(), [], "{fields}");
+    }
+
+    // One of the same name as an IPsec tunnel isn't meant by its settings.
+    let [ipsec, mut openvpn] =
+        ["ipsec-vpn", "openvpn-vpn"].map(|vpn_type| site(vpn_type)["networkconf"][0].clone());
+    openvpn["_id"] = "s0".into();
+    let both = json!({ "networkconf": [openvpn, ipsec] });
+    let writes = write(both.clone(), config(&address), APPLY).await;
+    let paths: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths, ["PUT rest/networkconf/s1"]);
+    round_trip("two types of one name", both).await;
+
+    for (vpn_type, fields, field, value) in [
+        ("openvpn-vpn", &json!({ "enabled": false }), "enabled", json!(false)),
+        ("ipsec-vpn", &address, "ipsec_peer_ip", json!("203.0.113.1")),
+        ("ipsec-vpn", &key, "x_ipsec_pre_shared_key", json!("secret")),
+    ] {
+        let writes = write(site(vpn_type), config(fields), PRUNE).await;
+        let [(path, body)] = writes.as_slice() else { panic!("{writes:?}") };
+        assert_eq!(path, "PUT rest/networkconf/s1");
+        assert_eq!((&body[field], &body["vpn_type"]), (&value, &json!(vpn_type)));
+    }
+}

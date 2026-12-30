@@ -33,13 +33,17 @@ impl References {
         self.records.retain(|(id, _)| !ids.contains(id));
     }
 
+    pub(super) fn has(&self, id: &str) -> bool {
+        self.records.iter().any(|(other, _)| other.as_deref() == Some(id))
+    }
+
     /// The ID for a name or an ID.
     ///
     /// Fails on a name that does not exist, instead of leaving the condition
     /// out, which would make a rule apply to everything, and on one that more
     /// than one record has.
     pub(super) fn id_of(&self, owner: &str, reference: &str) -> Result<String> {
-        if self.records.iter().any(|(id, _)| id.as_deref() == Some(reference)) {
+        if self.has(reference) {
             return Ok(reference.to_string());
         }
         let kind = self.kind;

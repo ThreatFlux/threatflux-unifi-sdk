@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use crate::models::de::lenient_int;
 use crate::types::NetworkPurpose;
 
+/// Fields of a network record for the DNS servers that DHCP hands out.
+pub(crate) const DHCP_DNS_FIELDS: [&str; 4] =
+    ["dhcpd_dns_1", "dhcpd_dns_2", "dhcpd_dns_3", "dhcpd_dns_4"];
+
 /// Network/VLAN configuration.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Network {

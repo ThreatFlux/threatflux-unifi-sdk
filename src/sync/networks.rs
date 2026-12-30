@@ -1,9 +1,8 @@
 //! The networks section.
 
 use crate::config::NetworkConfig;
-use crate::config::convert::DHCP_DNS_FIELDS;
 use crate::error::{Result, UnifiError};
-use crate::models::Network;
+use crate::models::{DHCP_DNS_FIELDS, Network};
 use crate::services::NetworkService;
 use crate::types::NetworkPurpose;
 

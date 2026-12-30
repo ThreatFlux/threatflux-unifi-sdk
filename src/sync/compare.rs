@@ -79,7 +79,8 @@ pub enum Found<T> {
 ///
 /// Names need not be unique, so records that already match are paired first.
 /// `closeness` ranks the others: a higher number is a better match, and 0 is
-/// none. The second list holds the controller's records that are left over.
+/// none. Fails if `update` does for a record that is the best match. The second
+/// list holds the controller's records that are left over.
 pub fn match_records<D, T>(
     desired: &[D],
     current: Vec<T>,
@@ -91,8 +92,9 @@ pub fn match_records<D, T>(
         for (column, current) in current.iter().enumerate() {
             let closeness = closeness(desired, current);
             if closeness > 0 {
-                let update = update(desired, current)?;
-                candidates.push((update.is_none(), closeness, row, column, update));
+                let update = update(desired, current);
+                let same = matches!(update, Ok(None));
+                candidates.push((same, closeness, row, column, update));
             }
         }
     }
@@ -105,7 +107,7 @@ pub fn match_records<D, T>(
         if matches!(found[row], Found::Missing)
             && let Some(current) = current[column].take()
         {
-            found[row] = match update {
+            found[row] = match update? {
                 None => Found::Unchanged(current),
                 Some(update) => Found::Changed { current, update },
             };
