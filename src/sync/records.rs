@@ -5,6 +5,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::client::UnifiClient;
+use crate::config::convert::normal_mac;
 use crate::error::{Result, UnifiError};
 use crate::models::vpn::VpnRecord;
 use crate::models::{
@@ -221,7 +222,7 @@ impl Record for DhcpReservation {
     }
 
     fn name(&self) -> String {
-        self.mac_address.to_lowercase()
+        normal_mac(&self.mac_address).unwrap_or_else(|| self.mac_address.to_lowercase())
     }
 
     async fn create(&self, client: &UnifiClient) -> Result<Option<String>> {

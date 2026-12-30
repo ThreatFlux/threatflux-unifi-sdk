@@ -191,3 +191,44 @@ async fn a_reservation_in_a_deleted_network_is_exported_without_it() {
     let (config, _) = round_trip("deleted network", site).await;
     assert_eq!(config.dhcp_reservations[0].network, None);
 }
+
+#[tokio::test]
+async fn a_reservation_with_a_mac_address_in_another_spelling_is_the_same_one() {
+    for stored in ["AA-BB-CC-DD-EE-FF", "aa-bb-cc-dd-ee-ff", "AA:BB:CC:DD:EE:FF"] {
+        // The controller finds the client by no other spelling.
+        let client = json!({ "_id": "u1", "mac": stored, "use_fixedip": true,
+                             "fixed_ip": "10.0.0.4", "network_id": "lan" });
+        let site = json!({ "networkconf": [lan()], "user": [client] });
+        let (config, _) = round_trip(stored, site.clone()).await;
+        assert_eq!(config.dhcp_reservations.len(), 1);
+
+        for mac in [stored, MAC] {
+            let reservation = json!({ "mac": mac, "ip": "10.0.0.5", "network": "LAN" });
+            let sections = json!({ "networks": [{ "name": "LAN", "subnet": "10.0.0.1/24" }],
+                                   "dhcp_reservations": [reservation] });
+            let live = Site::new(site.clone()).await;
+            let connected = connect(&live.server).await;
+            let config = load(sections).unwrap();
+            let report = apply(&connected, &config, PRUNE).await.unwrap();
+            let writes = live.writes();
+            assert_eq!(writes.len(), 1, "{writes:?}");
+            assert_eq!(writes[0].0, "PUT rest/user/u1");
+            assert_eq!(writes[0].1["fixed_ip"], "10.0.0.5");
+            report.rollback(&connected).await.unwrap();
+            let writes = live.writes();
+            assert_eq!(writes.len(), 1, "{writes:?}");
+            assert_eq!(
+                (&*writes[0].0, &writes[0].1["fixed_ip"]),
+                ("PUT rest/user/u1", &json!("10.0.0.4"))
+            );
+        }
+
+        // A prune releases it, unless the controller protects it.
+        let sections = json!({ "networks": [{ "name": "LAN", "subnet": "10.0.0.1/24" }] });
+        let writes = write(site.clone(), sections.clone(), PRUNE).await;
+        assert_eq!(writes, [("PUT rest/user/u1".to_string(), json!({ "use_fixedip": false }))]);
+        let mut protected = site;
+        protected["user"][0]["attr_no_delete"] = true.into();
+        assert_eq!(write(protected, sections, PRUNE).await, []);
+    }
+}

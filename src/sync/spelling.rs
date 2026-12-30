@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 
-use crate::config::convert::normal_mac;
+pub use crate::config::convert::is_same_mac;
 
 // These say which record a config means, not whether it needs an update.
 
@@ -19,10 +19,6 @@ pub fn are_same_hosts(one: &[String], other: &[String]) -> bool {
 /// Like [`are_same_hosts`], for lists with commas.
 pub fn is_same_list(one: &str, other: &str) -> bool {
     canonical_list(one) == canonical_list(other)
-}
-
-pub fn is_same_mac(one: &str, other: &str) -> bool {
-    one == other || normal_mac(one).is_some_and(|mac| normal_mac(other) == Some(mac))
 }
 
 /// Compare a value that the config may leave out, which gives `None`.

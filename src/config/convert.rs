@@ -29,6 +29,11 @@ pub fn normal_mac(mac: &str) -> Option<String> {
     valid.then(|| pairs.join(":").to_ascii_lowercase())
 }
 
+/// Whether two MAC addresses are the same, in whatever spelling.
+pub fn is_same_mac(one: &str, other: &str) -> bool {
+    one == other || normal_mac(one).is_some_and(|mac| normal_mac(other) == Some(mac))
+}
+
 /// Read a MAC address of a config, or fail if it is none.
 pub fn checked_mac(mac: &str) -> Result<String> {
     normal_mac(mac)

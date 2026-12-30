@@ -4,6 +4,7 @@ use serde_json::Value;
 use tracing::instrument;
 
 use crate::client::{UnifiClient, path_segment, written};
+use crate::config::convert::{is_same_mac, normal_mac};
 use crate::error::{Result, UnifiError};
 use crate::models::client::Client;
 use crate::models::dhcp::{DhcpLease, DhcpReservation};
@@ -63,7 +64,7 @@ impl<'a> DhcpService<'a> {
         let reservations = self.list_reservations().await?;
         reservations
             .into_iter()
-            .find(|r| r.mac_address.eq_ignore_ascii_case(mac))
+            .find(|r| is_same_mac(&r.mac_address, mac))
             .ok_or_else(|| UnifiError::NotFound(format!("Reservation for {mac} not found")))
     }
 
@@ -103,7 +104,8 @@ impl<'a> DhcpService<'a> {
             let path = format!("rest/user/{}", path_segment(id)?);
             self.client.put(&path, &payload).await?
         } else {
-            payload["mac"] = reservation.mac_address.to_lowercase().into();
+            let mac = &reservation.mac_address;
+            payload["mac"] = normal_mac(mac).unwrap_or_else(|| mac.to_lowercase()).into();
             self.client.post("rest/user", &payload).await?
         };
         written(result)
@@ -160,7 +162,7 @@ impl<'a> DhcpService<'a> {
     #[instrument(skip(self))]
     pub async fn get_lease(&self, mac: &str) -> Result<Option<DhcpLease>> {
         let leases = self.list_leases().await?;
-        Ok(leases.into_iter().find(|l| l.mac_address.eq_ignore_ascii_case(mac)))
+        Ok(leases.into_iter().find(|l| is_same_mac(&l.mac_address, mac)))
     }
 
     /// Find lease by IP address.

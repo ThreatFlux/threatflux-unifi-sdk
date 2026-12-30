@@ -1,9 +1,11 @@
 //! Client management service.
 
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use tracing::instrument;
 
 use crate::client::{UnifiClient, path_segment, written};
+use crate::config::convert::{is_same_mac, normal_mac};
 use crate::error::{Result, UnifiError};
 use crate::models::client::{Client, ClientGroup, ClientStats};
 use crate::types::Timeframe;
@@ -40,18 +42,31 @@ impl<'a> ClientService<'a> {
 
     /// Look up a known client by MAC address.
     pub(crate) async fn find<T: DeserializeOwned>(&self, mac: &str) -> Result<Option<T>> {
-        // Controllers store MAC addresses in lower case.
-        let path = format!("stat/user/{}", path_segment(&mac.to_lowercase())?);
-        match self.client.get::<Vec<T>>(&path).await {
-            Ok(clients) => Ok(clients.into_iter().next()),
-            Err(UnifiError::NotFound(_)) => Ok(None),
+        // Controllers store MAC addresses in lower case and with colons.
+        let usual = normal_mac(mac).unwrap_or_else(|| mac.to_lowercase());
+        let path = format!("stat/user/{}", path_segment(&usual)?);
+        let found = match self.client.get::<Vec<T>>(&path).await {
+            Ok(clients) => clients.into_iter().next(),
+            Err(UnifiError::NotFound(_)) => None,
             Err(UnifiError::ApiError { message, .. })
                 if message.contains("api.err.UnknownUser") =>
             {
-                Ok(None)
+                None
             }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
+        };
+        if found.is_some() {
+            return Ok(found);
         }
+        // One that is stored in another spelling may not be found by this one.
+        let clients: Vec<Value> = match self.client.get("rest/user").await {
+            Err(UnifiError::NotFound(_)) => return Ok(None),
+            clients => clients?,
+        };
+        let is_same =
+            |client: &Value| client["mac"].as_str().is_some_and(|other| is_same_mac(other, mac));
+        let client = clients.into_iter().find(is_same);
+        Ok(client.map(serde_json::from_value).transpose()?)
     }
 
     /// Change some fields of a known client.

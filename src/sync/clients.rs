@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 
 use crate::client::UnifiClient;
-use crate::config::convert::{checked_mac, normal_mac};
+use crate::config::convert::{checked_mac, is_same_mac, normal_mac};
 use crate::config::schema::DhcpReservationConfig;
 use crate::error::{Result, UnifiError};
 use crate::models::DhcpReservation;
@@ -33,8 +33,7 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &Referen
         &deletes,
         |_| None,
         |(_, desired), current| {
-            let is_match = desired.mac_address.eq_ignore_ascii_case(&current.mac_address);
-            is_match.then(Fit::default)
+            is_same_mac(&desired.mac_address, &current.mac_address).then(Fit::default)
         },
         |(_, desired), current| Desired::new(desired)?.without(&["mac"]).update(current),
     )?;
