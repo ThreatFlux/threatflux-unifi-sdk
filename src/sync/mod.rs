@@ -265,6 +265,15 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// Picks the records that this sync deletes if the config doesn't have them.
+    fn deletes<T: Record, F: Fn(&T) -> bool>(
+        &self,
+        is_managed: F,
+    ) -> impl Fn(&T) -> bool + use<T, F> {
+        let prune = self.options.prune;
+        move |record| prune && is_managed(record) && deletable(record)
+    }
+
     /// Prune records that others can refer to, except those still in use.
     async fn prune_unused<T: Record>(&mut self, mut records: Vec<T>) -> Result<()> {
         records.retain(|record| record.id().is_none_or(|id| !self.in_use.contains(&id)));

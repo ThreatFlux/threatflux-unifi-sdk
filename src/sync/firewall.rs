@@ -15,7 +15,7 @@ use super::export::{
 };
 use super::pairing::{Found, closeness, match_records};
 use super::references::References;
-use super::{Run, deletable, list_if_wanted};
+use super::{Run, list_if_wanted};
 
 /// Returns the groups to delete once nothing refers to them.
 pub(super) async fn sync_firewall(
@@ -35,10 +35,11 @@ async fn sync_firewall_groups(run: &mut Run<'_>) -> Result<(References, Vec<Fire
     let mut references = References::to_groups(&existing);
     let groups = run.config.firewall_groups.iter();
     let models: Vec<_> = groups.map(|group| (group, group.to_model())).collect();
+    let deletes = run.deletes(|group: &FirewallGroup| group.group_type.is_known());
     let (found, mut rest) = match_records(
         &models,
         existing,
-        run.options.prune,
+        &deletes,
         |(_, desired), current| {
             closeness(desired.name == current.name, &[desired.group_type == current.group_type])
         },
@@ -46,7 +47,7 @@ async fn sync_firewall_groups(run: &mut Run<'_>) -> Result<(References, Vec<Fire
     )?;
     references.add(run.write(&models, found).await?);
 
-    rest.retain(|group| run.options.prune && group.group_type.is_known() && deletable(group));
+    rest.retain(&deletes);
     references.remove(rest.iter().map(|group| &group.id));
     Ok((references, rest))
 }
@@ -124,10 +125,11 @@ async fn sync_firewall_rules(
     // A config can't hold rules of other rulesets, so they are left alone.
     run.spare(&mut existing, |rule| CONFIG_RULESETS.contains(&rule.ruleset))?;
     let models = rule_models(desired_rules, networks, groups)?;
+    let deletes = run.deletes(describes_rule);
     let (found, mut rest) = match_records(
         &models,
         existing,
-        run.options.prune,
+        &deletes,
         // An export leaves out what a config can't describe, so the others are
         // the better match here and below.
         |(config, desired), current| {
@@ -143,7 +145,7 @@ async fn sync_firewall_rules(
     )?;
     run.write(&models, found).await?;
 
-    run.spare(&mut rest, |rule| describes_rule(rule) && deletable(rule))?;
+    run.spare(&mut rest, &deletes)?;
     run.prune(rest).await
 }
 
@@ -173,10 +175,11 @@ async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
         .iter()
         .map(|forward| Ok((forward, forward.to_model()?)))
         .collect::<Result<Vec<_>>>()?;
+    let deletes = run.deletes(describes_port_forward);
     let (found, mut rest) = match_records(
         &models,
         existing,
-        run.options.prune,
+        &deletes,
         |(_, desired), current| {
             let common = [
                 describes_port_forward(current),
@@ -194,7 +197,7 @@ async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
     )?;
     run.write(&models, found).await?;
 
-    run.spare(&mut rest, |forward| describes_port_forward(forward) && deletable(forward))?;
+    run.spare(&mut rest, &deletes)?;
     run.prune(rest).await
 }
 
@@ -225,10 +228,11 @@ async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References) -> Result<
         .iter()
         .map(|rule| Ok((rule, traffic_rule_model(rule, networks)?)))
         .collect::<Result<Vec<_>>>()?;
+    let deletes = run.deletes(describes_traffic_rule);
     let (mut found, mut rest) = match_records(
         &models,
         existing,
-        run.options.prune,
+        &deletes,
         |(_, desired), current| {
             let common = [
                 describes_traffic_rule(current),
@@ -250,7 +254,7 @@ async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References) -> Result<
     run.write(&models, found).await?;
 
     // Leave rules alone that a config can't hold.
-    run.spare(&mut rest, |rule| describes_traffic_rule(rule) && deletable(rule))?;
+    run.spare(&mut rest, &deletes)?;
     run.prune(rest).await
 }
 

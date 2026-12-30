@@ -3,14 +3,14 @@
 use crate::config::{SiteToSiteConfig, WireGuardConfig};
 use crate::error::{Result, UnifiError};
 use crate::models::vpn::VpnRecord;
-use crate::models::{DHCP_DNS_FIELDS, SiteVpn, WireGuardServer};
+use crate::models::{DHCP_DNS_FIELDS, SiteVpn, WireGuardPeer, WireGuardServer};
 use crate::services::VpnService;
 use crate::types::OpenEnum;
 
 use super::compare::Desired;
 use super::pairing::{closeness, match_records};
 use super::references::References;
-use super::{Run, deletable, list_if_wanted, record_id};
+use super::{Run, list_if_wanted, record_id};
 
 /// Compare VPN records as the controller stores them.
 fn updated_vpn<T: VpnRecord>(desired: &T, current: &T, unmanaged: &[&str]) -> Result<Option<T>> {
@@ -49,10 +49,11 @@ pub(super) async fn sync_site_vpns(
         model.to_record()?;
         models.push((vpn, model));
     }
+    let deletes = run.deletes(|vpn: &SiteVpn| vpn.vpn_type.is_known());
     let (found, mut rest) = match_records(
         &models,
         existing,
-        run.options.prune,
+        &deletes,
         |(config, desired), current| {
             let same_type = desired.vpn_type == current.vpn_type;
             // A type that the config doesn't name says less than an address.
@@ -67,7 +68,7 @@ pub(super) async fn sync_site_vpns(
     )?;
     networks.add(run.write(&models, found).await?);
 
-    rest.retain(|vpn| run.options.prune && vpn.vpn_type.is_known() && deletable(vpn));
+    rest.retain(&deletes);
     networks.remove(rest.iter().map(|vpn| &vpn.id));
     Ok(rest)
 }
@@ -176,10 +177,11 @@ async fn sync_wireguard_peers(
         // Reject what the controller can't store before anything is written.
         peer.to_record()?;
     }
+    let deletes = run.deletes(|_: &WireGuardPeer| true);
     let (found, rest) = match_records(
         &models,
         existing,
-        run.options.prune,
+        &deletes,
         // Names need not be unique, but the key is.
         |(_, desired), current| {
             closeness(desired.name == current.name, &[desired.public_key == current.public_key])

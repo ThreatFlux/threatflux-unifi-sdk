@@ -6,10 +6,10 @@ use crate::models::{DHCP_DNS_FIELDS, Network};
 use crate::services::NetworkService;
 use crate::types::NetworkPurpose;
 
+use super::Run;
 use super::compare::Desired;
 use super::pairing::{closeness, match_records};
 use super::references::References;
-use super::{Run, deletable};
 
 /// Whether a network is a LAN, the only kind that sync deletes. VPN and WAN
 /// records are stored in the same collection.
@@ -92,10 +92,11 @@ pub(super) async fn sync_networks(run: &mut Run<'_>) -> Result<(References, Vec<
         .iter()
         .map(|network| Ok((network, network_model(network)?)))
         .collect::<Result<Vec<_>>>()?;
+    let deletes = run.deletes(|network: &Network| is_local_network(network.purpose));
     let (found, mut rest) = match_records(
         &models,
         existing,
-        run.options.prune,
+        &deletes,
         |(_, desired), current| {
             let is_wan = |network: &Network| network.purpose == NetworkPurpose::Wan;
             let common = [
@@ -109,9 +110,7 @@ pub(super) async fn sync_networks(run: &mut Run<'_>) -> Result<(References, Vec<
     )?;
     references.add(run.write(&models, found).await?);
 
-    rest.retain(|network| {
-        run.options.prune && is_local_network(network.purpose) && deletable(network)
-    });
+    rest.retain(&deletes);
     references.remove(rest.iter().map(|network| &network.id));
     Ok((references, rest))
 }

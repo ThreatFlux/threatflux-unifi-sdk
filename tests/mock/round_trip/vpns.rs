@@ -175,13 +175,41 @@ async fn of_several_tunnels_of_one_name_the_address_decides() {
             assert_eq!(paths, ["PUT rest/networkconf/s2"]);
         }
     }
-    // Without an address, nothing says which one is meant.
-    let [first, second] = [vpn("s1", "203.0.113.1", true), vpn("s2", "203.0.113.2", true)];
-    for vpns in [[&first, &second], [&second, &first]] {
-        let error = refuse(json!({ "networkconf": vpns }), offices(&[&key])).await;
-        assert!(error.contains("which one to change"), "{error}");
+}
+
+#[tokio::test]
+async fn a_name_that_could_mean_several_tunnels_is_refused() {
+    let vpn = |id: &str, address: &str| {
+        with(office(id, "ipsec-vpn"), &json!({ "ipsec_peer_ip": address, "enabled": true }))
+    };
+    let [one, same, other] =
+        [("s1", 1), ("s2", 1), ("s3", 2)].map(|(id, host)| vpn(id, &format!("203.0.113.{host}")));
+    let (key, nothing) = (json!({ "psk": "new" }), json!({}));
+    let sites = [
+        vec![&one, &other],
+        vec![&other, &one],
+        vec![&one, &same, &other],
+        vec![&one, &other, &same],
+        vec![&other, &one, &same],
+        vec![&same, &one, &other],
+        vec![&same, &other, &one],
+        vec![&other, &same, &one],
+    ];
+    for vpns in sites {
+        let site = json!({ "networkconf": vpns });
+        // Either could be the one to change, or the one that stays.
+        for (config, options) in [(&key, APPLY), (&key, PRUNE), (&nothing, PRUNE)] {
+            let error = refuse_with(site.clone(), offices(&[config]), options).await;
+            assert!(error.contains("which one on the controller is meant"), "{error}");
+        }
+        // Without prune, all stay as they are.
+        assert_eq!(write(site, offices(&[&nothing]), APPLY).await, []);
     }
-    // It doesn't matter if they are the same.
-    let same = json!({ "networkconf": [first, vpn("s2", "203.0.113.1", true)] });
-    assert_eq!(write(same, offices(&[&key]), APPLY).await.len(), 1);
+    // It doesn't matter which one it is if they are the same.
+    let site = json!({ "networkconf": [one, same] });
+    for (config, options, writes) in
+        [(&key, APPLY, 1), (&key, PRUNE, 2), (&nothing, PRUNE, 1), (&nothing, APPLY, 0)]
+    {
+        assert_eq!(write(site.clone(), offices(&[config]), options).await.len(), writes);
+    }
 }

@@ -43,17 +43,18 @@ pub(super) async fn sync_dns(run: &mut Run<'_>) -> Result<()> {
     let existing = DnsService::new(run.client).list().await;
     let existing = list_if_wanted(existing, !dns.records.is_empty())?;
     let models: Vec<_> = dns.records.iter().map(|record| (record, record.to_model())).collect();
+    let deletes = run.deletes(|record: &DnsRecord| record.record_type.is_known());
     let (found, mut rest) = match_records(
         &models,
         existing,
-        run.options.prune,
+        &deletes,
         |(_, desired), current| dns_match(desired, current),
         // Config records have no switch, so a disabled record stays so.
         |(_, desired), current| Desired::new(desired)?.without(&["enabled"]).update(current),
     )?;
     run.write(&models, found).await?;
 
-    rest.retain(|record| record.record_type.is_known());
+    rest.retain(&deletes);
     run.prune(rest).await?;
     sync_dns_settings(run, dns).await
 }

@@ -1,6 +1,7 @@
 //! Pairing the records of a config with those on the controller.
 
 use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde::Serialize;
 
@@ -34,31 +35,51 @@ pub fn closeness(is_match: bool, common: &[bool]) -> u8 {
 ///
 /// Fails if the update of a pair does, or if another way is as good but would
 /// leave the controller with other records. The second list holds the
-/// controller's records that are left over, which `prune` deletes.
-pub fn match_records<D, T: Serialize>(
+/// controller's records that are left over, of which the sync deletes those that
+/// `deletes` picks.
+pub fn match_records<D: Serialize, T: Serialize>(
     desired: &[D],
     current: Vec<T>,
-    prune: bool,
+    deletes: impl Fn(&T) -> bool,
     closeness: impl Fn(&D, &T) -> u8,
     update: impl Fn(&D, &T) -> Result<Option<T>>,
 ) -> Result<(Vec<Found<T>>, Vec<T>)> {
     let mut updates = Vec::new();
-    let mut pairing = Pairing::new(current.len());
+    let mut rows = Vec::new();
     for desired in desired {
+        let created = content_hash(desired)?;
         let mut candidates = Vec::new();
         for (column, current) in current.iter().enumerate() {
             let closeness = closeness(desired, current);
             if closeness > 0 {
                 let update = update(desired, current);
-                let weight = weight(closeness, current, &update)?;
+                let mut weight = weight(closeness, current, &update)?;
+                weight[OUTCOME] = outcome(current, &update, deletes(current))? - created;
                 candidates.push(Candidate { column, weight, update: updates.len() });
                 updates.push(Some(update));
             }
         }
-        pairing.add_row(candidates);
+        rows.push(candidates);
     }
-    check_unambiguous(&pairing, &current, &updates, prune)?;
+    let pairing = Pairing::of(rows, current.len());
+    // One that fails says why below.
+    let fails = |pair: Candidate| matches!(updates[pair.update], Some(Err(_)));
+    if !pairing.pairs().flatten().any(fails)
+        && let Some(column) = pairing.ambiguous_column()
+    {
+        return Err(ambiguous(&current[column])?);
+    }
 
+    found(&pairing, current, updates)
+}
+
+/// What a pairing gives each record of the config, and the controller's records
+/// that are left over.
+fn found<T>(
+    pairing: &Pairing,
+    current: Vec<T>,
+    mut updates: Vec<Option<Result<Option<T>>>>,
+) -> Result<(Vec<Found<T>>, Vec<T>)> {
     let mut current: Vec<Option<T>> = current.into_iter().map(Some).collect();
     let mut found = Vec::new();
     for pair in pairing.pairs() {
@@ -75,60 +96,43 @@ pub fn match_records<D, T: Serialize>(
     Ok((found, current.into_iter().flatten().collect()))
 }
 
-/// The updates that candidates need, by index.
-type Updates<T> = [Option<Result<Option<T>>>];
-
-/// Fail if another pairing is as good and would leave other records.
-fn check_unambiguous<T: Serialize>(
-    pairing: &Pairing,
-    current: &[T],
-    updates: &Updates<T>,
-    prune: bool,
-) -> Result<()> {
-    for (row, pair) in pairing.pairs().enumerate() {
-        let is_update = |pair: &Candidate| matches!(updates[pair.update], Some(Ok(Some(_))));
-        let Some(pair) = pair.filter(is_update) else { continue };
-        let other = pairing.without(row);
-        if other.total() == pairing.total()
-            && outcome(&other, current, updates, prune)?
-                != outcome(pairing, current, updates, prune)?
-        {
-            let record = serde_json::to_value(&current[pair.column])?;
-            let mut names = ["name", "description", "key"].iter();
-            let name = names.find_map(|field| record.get(field)?.as_str()).unwrap_or_default();
-            return Err(UnifiError::InvalidInput(format!(
-                "more than one record on the controller has the name {name:?}, and the config \
-                 doesn't say which one to change"
-            )));
-        }
-    }
-    Ok(())
+/// The error for a record that may or may not be the one that is meant.
+fn ambiguous<T: Serialize>(record: &T) -> Result<UnifiError> {
+    let record = serde_json::to_value(record)?;
+    let mut names = ["name", "description", "key"].iter();
+    let name = names.find_map(|field| record.get(field)?.as_str()).unwrap_or_default();
+    Ok(UnifiError::InvalidInput(format!(
+        "more than one record has the name {name:?}, and the config doesn't say which one on the \
+         controller is meant"
+    )))
 }
 
-/// The records that a pairing leaves on the controller, without their IDs and
-/// those that it creates.
+/// What a pair changes about the records that are on the controller after the
+/// sync, as a number, apart from the new record that it saves. Two pairings lead
+/// to the same records if their sums are the same, because each record counts
+/// with its hash.
 fn outcome<T: Serialize>(
-    pairing: &Pairing,
-    current: &[T],
-    updates: &Updates<T>,
-    prune: bool,
-) -> Result<Vec<String>> {
-    let mut left: Vec<Option<&T>> =
-        current.iter().map(|record| (!prune).then_some(record)).collect();
-    for pair in pairing.pairs().flatten() {
-        let update = updates[pair.update].as_ref().and_then(|update| update.as_ref().ok());
-        left[pair.column] = update.and_then(Option::as_ref).or(Some(&current[pair.column]));
+    current: &T,
+    update: &Result<Option<T>>,
+    is_deleted_without: bool,
+) -> Result<i64> {
+    let without = if is_deleted_without { 0 } else { content_hash(current)? };
+    let kept = match update {
+        Ok(Some(update)) => update,
+        _ => current,
+    };
+    Ok(content_hash(kept)? - without)
+}
+
+/// A hash of a record without its IDs, small enough to add up many.
+fn content_hash<T: Serialize>(record: &T) -> Result<i64> {
+    let mut record = serde_json::to_value(record)?;
+    if let Some(fields) = record.as_object_mut() {
+        fields.retain(|field, _| !IDENTITY_FIELDS.contains(&field.as_str()));
     }
-    let mut records = Vec::new();
-    for record in left.into_iter().flatten() {
-        let mut record = serde_json::to_value(record)?;
-        if let Some(fields) = record.as_object_mut() {
-            fields.retain(|field, _| !IDENTITY_FIELDS.contains(&field.as_str()));
-        }
-        records.push(record.to_string());
-    }
-    records.sort_unstable();
-    Ok(records)
+    let mut hasher = DefaultHasher::new();
+    record.to_string().hash(&mut hasher);
+    Ok((hasher.finish() >> 16).cast_signed())
 }
 
 /// How many fields an update of a record changes.
@@ -138,8 +142,11 @@ fn changed_fields<T: Serialize>(current: &T, update: &T) -> Result<i64> {
     Ok(fields.map(|(field, value)| i64::from(current.get(field) != Some(value))).sum())
 }
 
-/// How good a pair is. The first number counts most.
-type Weight = [i64; 5];
+/// How good a pair is. The first number counts most. The last one is the pair's
+/// [`outcome`], which only tells pairs apart that are as good.
+type Weight = [i64; 6];
+
+const OUTCOME: usize = 5;
 
 fn weight<T: Serialize>(closeness: u8, current: &T, update: &Result<Option<T>>) -> Result<Weight> {
     let changes = match update {
@@ -147,7 +154,7 @@ fn weight<T: Serialize>(closeness: u8, current: &T, update: &Result<Option<T>>) 
         _ => 0,
     };
     let same = matches!(update, Ok(None));
-    Ok([1, same.into(), closeness.into(), update.is_ok().into(), -changes])
+    Ok([1, same.into(), closeness.into(), update.is_ok().into(), -changes, 0])
 }
 
 /// The weight after one pair is given up for another.
@@ -184,8 +191,13 @@ struct Step {
 }
 
 impl Pairing {
-    fn new(columns: usize) -> Self {
-        Self { candidates: Vec::new(), chosen: Vec::new(), holders: vec![None; columns] }
+    fn of(rows: Vec<Vec<Candidate>>, columns: usize) -> Self {
+        let mut pairing =
+            Self { candidates: Vec::new(), chosen: Vec::new(), holders: vec![None; columns] };
+        for candidates in rows {
+            pairing.add_row(candidates);
+        }
+        pairing
     }
 
     fn pairs(&self) -> impl Iterator<Item = Option<Candidate>> {
@@ -195,27 +207,32 @@ impl Pairing {
             .map(|(candidates, chosen)| chosen.map(|chosen| candidates[chosen]))
     }
 
-    /// The best pairing in which a row doesn't have the pair that it has here.
-    fn without(&self, row: usize) -> Self {
-        let mut other = Self::new(self.holders.len());
-        for (index, candidates) in self.candidates.iter().enumerate() {
-            let mut candidates = candidates.clone();
-            if let Some(chosen) = self.chosen[row].filter(|_| index == row) {
-                candidates.remove(chosen);
-            }
-            other.add_row(candidates);
+    /// A column that another pairing, which is as good, leaves with another
+    /// outcome.
+    fn ambiguous_column(&self) -> Option<usize> {
+        // This pairing has the highest sum of outcomes of all that are as good.
+        // The outcome is the same for all if the lowest sum is the same.
+        let mut rows = self.candidates.clone();
+        for candidate in rows.iter_mut().flatten() {
+            candidate.weight[OUTCOME] *= -1;
         }
-        other
-    }
-
-    fn total(&self) -> Weight {
-        let rows = 0..self.chosen.len();
-        rows.fold([0; 5], |total, row| exchange(total, [0; 5], self.weight(row)))
+        let lowest = Self::of(rows, self.holders.len());
+        let outcomes = |pairing: &Self, sign: i64| -> Vec<Option<i64>> {
+            pairing.pairs().map(|pair| Some(pair?.weight[OUTCOME] * sign)).collect()
+        };
+        let (highest, lowest_outcomes) = (outcomes(self, 1), outcomes(&lowest, -1));
+        let sum = |outcomes: &[Option<i64>]| outcomes.iter().flatten().sum::<i64>();
+        if sum(&highest) == sum(&lowest_outcomes) {
+            return None;
+        }
+        let row = highest.iter().zip(&lowest_outcomes).position(|(one, other)| one != other)?;
+        let pair = self.pairs().nth(row).flatten().or_else(|| lowest.pairs().nth(row).flatten());
+        pair.map(|pair| pair.column)
     }
 
     /// The weight of the pair that a row has.
     fn weight(&self, row: usize) -> Weight {
-        self.chosen[row].map_or([0; 5], |chosen| self.candidates[row][chosen].weight)
+        self.chosen[row].map_or([0; 6], |chosen| self.candidates[row][chosen].weight)
     }
 
     /// Add a row. Others move to another column or give theirs up if that makes
@@ -227,7 +244,7 @@ impl Pairing {
 
         // The best way to each column, as in a search for the longest path.
         let mut steps: Vec<Option<Step>> = vec![None; self.holders.len()];
-        let mut open = VecDeque::from([(new, [0; 5])]);
+        let mut open = VecDeque::from([(new, [0; 6])]);
         while let Some((row, before)) = open.pop_front() {
             let given_up = self.weight(row);
             for (candidate, to) in self.candidates[row].iter().enumerate() {
@@ -244,13 +261,13 @@ impl Pairing {
         let mut best = None;
         for (column, step) in steps.iter().enumerate() {
             let Some(step) = step else { continue };
-            let lost = self.holders[column].map_or([0; 5], |holder| self.weight(holder));
-            let gain = exchange(step.gain, lost, [0; 5]);
+            let lost = self.holders[column].map_or([0; 6], |holder| self.weight(holder));
+            let gain = exchange(step.gain, lost, [0; 6]);
             if best.is_none_or(|(_, best)| best < gain) {
                 best = Some((column, gain));
             }
         }
-        let Some((column, _)) = best.filter(|(_, gain)| *gain > [0; 5]) else { return };
+        let Some((column, _)) = best.filter(|(_, gain)| *gain > [0; 6]) else { return };
         if let Some(holder) = self.holders[column] {
             self.chosen[holder] = None;
         }
@@ -265,6 +282,10 @@ impl Pairing {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
+    use serde_json::{Value, json};
+
     use super::*;
 
     #[test]
@@ -273,7 +294,7 @@ mod tests {
             let (found, rest) = match_records(
                 desired,
                 current.to_vec(),
-                false,
+                |_| false,
                 |desired, current| u8::from(desired.0 == current.0),
                 |desired, current| Ok((desired.1 != current.1).then_some((current.0, desired.1))),
             )
@@ -306,7 +327,7 @@ mod tests {
             let (found, _) = match_records(
                 rows,
                 current.chars().collect(),
-                false,
+                |_| false,
                 |_, _| 1,
                 |[same, changed], current| {
                     if same.contains(*current) {
@@ -337,5 +358,121 @@ mod tests {
         }
         // The row that could only fail is the one that is left over.
         assert_eq!(pairs(&[["", ""], ["", "a"]], "a").unwrap(), "-a");
+    }
+    /// Random numbers that are the same in each run.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: u64) -> u8 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            u8::try_from((self.0 >> 33) % limit).unwrap()
+        }
+    }
+
+    /// How records of the config compare with those on the controller, each of
+    /// which is a number below 4.
+    struct Tables {
+        closeness: [u8; 16],
+        /// What an update makes of the record, or 4 if it fails.
+        updated: [u8; 16],
+        is_deleted: [bool; 4],
+    }
+
+    impl Tables {
+        fn random(random: &mut Random) -> Self {
+            Self {
+                closeness: std::array::from_fn(|_| [0, 1, 1, 2][usize::from(random.below(4))]),
+                updated: std::array::from_fn(|_| random.below(5)),
+                is_deleted: std::array::from_fn(|_| random.below(2) == 0),
+            }
+        }
+
+        /// The best sum of the weights, and all that can be on the controller
+        /// after a sync that has it. Tries every way to pair the records.
+        fn best(&self, desired: &[u8], current: &[u8]) -> (Weight, HashSet<Vec<u8>>) {
+            let Some((first, others)) = desired.split_first() else {
+                let mut kept = current.to_vec();
+                kept.retain(|record| !self.is_deleted[usize::from(*record)]);
+                kept.sort_unstable();
+                return ([0; 6], HashSet::from([kept]));
+            };
+            // Nothing is paired with the first one, so it is created.
+            let mut ways = vec![([0; 6], 10 + first, self.best(others, current))];
+            for (column, record) in current.iter().enumerate() {
+                let index = usize::from(4 * first + record);
+                if self.closeness[index] > 0 {
+                    let updated = self.updated[index];
+                    let (same, valid) = (updated == *record, updated < 4);
+                    let changes = if valid { (updated ^ record).count_ones().into() } else { 0 };
+                    let closeness = self.closeness[index].into();
+                    let weight = [1, same.into(), closeness, valid.into(), -changes, 0];
+                    let mut rest = current.to_vec();
+                    rest.remove(column);
+                    ways.push((weight, updated, self.best(others, &rest)));
+                }
+            }
+            let mut best = ([-1; 6], HashSet::new());
+            for (weight, record, (total, outcomes)) in ways {
+                let total = exchange(total, [0; 6], weight);
+                if total > best.0 {
+                    best = (total, HashSet::new());
+                }
+                if total == best.0 {
+                    best.1.extend(outcomes.into_iter().map(|mut outcome| {
+                        outcome.push(record);
+                        outcome.sort_unstable();
+                        outcome
+                    }));
+                }
+            }
+            best
+        }
+
+        /// What is on the controller after a sync.
+        fn sync(&self, desired: &[u8], current: &[u8]) -> Result<Vec<u8>> {
+            let record = |number: &u8| json!({ "one": number & 1, "two": number & 2 });
+            let number =
+                |record: &Value| u8::from(record["one"] == 1) + 2 * u8::from(record["two"] == 2);
+            let (found, rest) = match_records(
+                desired,
+                current.iter().map(record).collect(),
+                |record| self.is_deleted[usize::from(number(record))],
+                |desired, current| self.closeness[usize::from(4 * desired + number(current))],
+                |desired, current| match self.updated[usize::from(4 * desired + number(current))] {
+                    4 => Err(UnifiError::InvalidInput("fails".to_string())),
+                    updated => Ok((updated != number(current)).then(|| record(&updated))),
+                },
+            )?;
+            let kept = rest.iter().map(number).filter(|rest| !self.is_deleted[usize::from(*rest)]);
+            let found = found.iter().zip(desired).map(|(found, desired)| match found {
+                Found::Missing => 10 + desired,
+                Found::Unchanged(record) | Found::Changed { update: record, .. } => number(record),
+            });
+            let mut outcome: Vec<u8> = kept.chain(found).collect();
+            outcome.sort_unstable();
+            Ok(outcome)
+        }
+    }
+
+    #[test]
+    fn a_choice_that_makes_a_difference_is_refused() {
+        let mut random = Random(1);
+        let mut refused = 0;
+        for _ in 0..5_000 {
+            let tables = Tables::random(&mut random);
+            let [desired, current]: [Vec<u8>; 2] =
+                std::array::from_fn(|_| (0..random.below(5)).map(|_| random.below(4)).collect());
+            let (weight, outcomes) = tables.best(&desired, &current);
+            let result = tables.sync(&desired, &current).map_err(|error| error.to_string());
+            if weight[0] > weight[3] {
+                assert!(result.unwrap_err().contains("fails"));
+            } else if outcomes.len() > 1 {
+                assert!(result.unwrap_err().contains("is meant"));
+                refused += 1;
+            } else {
+                assert!(outcomes.contains(&result.unwrap()));
+            }
+        }
+        assert!(refused > 200, "{refused}");
     }
 }

@@ -181,9 +181,13 @@ async fn write(collections: Value, sections: Value, options: SyncOptions) -> Vec
 
 /// Apply a config that must be refused before anything is written.
 async fn refuse(collections: Value, sections: Value) -> String {
+    refuse_with(collections, sections, PRUNE).await
+}
+
+async fn refuse_with(collections: Value, sections: Value, options: SyncOptions) -> String {
     let site = Site::new(collections).await;
     let client = connect(&site.server).await;
-    let error = apply(&client, &load(sections).unwrap(), PRUNE).await.unwrap_err();
+    let error = apply(&client, &load(sections).unwrap(), options).await.unwrap_err();
     assert!(matches!(error, UnifiError::InvalidInput(_)), "{error}");
     assert_eq!(site.writes(), []);
     error.to_string()
