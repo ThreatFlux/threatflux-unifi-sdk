@@ -3,8 +3,8 @@
 use crate::config::convert::DHCP_DNS_FIELDS;
 use crate::config::{SiteToSiteConfig, WireGuardConfig};
 use crate::error::{Result, UnifiError};
-use crate::models::SiteVpn;
 use crate::models::vpn::VpnRecord;
+use crate::models::{SiteVpn, WireGuardServer};
 use crate::services::VpnService;
 use crate::types::OpenEnum;
 
@@ -81,6 +81,21 @@ fn updated_site_vpn(
     updated_vpn(desired, current, &unmanaged)
 }
 
+/// The server that a config means by a name, which only one may have.
+pub(super) fn server_named<'a>(
+    servers: &'a [WireGuardServer],
+    name: &str,
+) -> Result<Option<&'a WireGuardServer>> {
+    let mut named = servers.iter().filter(|server| server.name == name);
+    let server = named.next();
+    if named.next().is_some() {
+        return Err(UnifiError::InvalidInput(format!(
+            "more than one WireGuard server has the name {name:?}"
+        )));
+    }
+    Ok(server)
+}
+
 /// Returns the server's ID, which a plan that only creates it doesn't have.
 async fn sync_wireguard_server(
     run: &mut Run<'_>,
@@ -90,15 +105,7 @@ async fn sync_wireguard_server(
     let desired = wireguard.to_server();
     desired.to_record()?;
     let existing = VpnService::new(run.client).list_wireguard_servers().await?;
-    let mut named = existing.iter().filter(|server| server.name == desired.name);
-    let current = named.next();
-    if named.next().is_some() {
-        return Err(UnifiError::InvalidInput(format!(
-            "more than one WireGuard server has the name {:?}",
-            desired.name
-        )));
-    }
-    let Some(current) = current else {
+    let Some(current) = server_named(&existing, &desired.name)? else {
         let created = run.create(&desired).await?;
         let id = created.as_ref().and_then(|(id, _)| id.clone());
         networks.add(created);

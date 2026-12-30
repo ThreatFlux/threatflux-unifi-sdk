@@ -34,6 +34,7 @@ use super::dns::{dns_filtering, dns_settings, dns_upstream};
 use super::networks::{dhcp_dns, in_section};
 use super::record_id;
 use super::references::References;
+use super::vpn::server_named;
 
 /// Export current configuration into a declarative config object.
 ///
@@ -322,15 +323,21 @@ async fn export_wireguard(
     warnings: &mut Vec<String>,
 ) -> Result<Option<WireGuardConfig>> {
     let servers = service.list_wireguard_servers().await?;
-    let Some((server, others)) = servers.split_first() else {
+    // `sync` finds a server by its name, so it refuses one that several have.
+    let server = servers.iter().find(|server| server_named(&servers, &server.name).is_ok());
+    for other in &servers {
+        let reason = if server_named(&servers, &other.name).is_err() {
+            "another server has the same name"
+        } else if server.is_some_and(|server| !std::ptr::eq(server, other)) {
+            "a config can describe only one"
+        } else {
+            continue;
+        };
+        warnings.push(format!("WireGuard server {:?} not exported: {reason}", other.name));
+    }
+    let Some(server) = server else {
         return Ok(None);
     };
-    for other in others {
-        warnings.push(format!(
-            "WireGuard server {:?} not exported: a config can describe only one",
-            other.name
-        ));
-    }
     // Read as `sync` does, so that a peer which it would prune isn't missing.
     let peers = service.list_wireguard_peers_for_server(&record_id(server)?).await;
     let peers = exported("WireGuard clients", peers)?;

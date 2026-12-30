@@ -431,13 +431,36 @@ async fn a_protected_peer_or_one_of_another_server_is_not_pruned() {
 }
 
 #[tokio::test]
-async fn a_name_that_two_wireguard_servers_have_is_refused() {
-    let server = |id: &str| {
-        json!({ "_id": id, "name": "VPN", "enabled": true, "purpose": "remote-user-vpn",
+async fn a_name_that_two_wireguard_servers_have_is_refused_and_not_exported() {
+    let server = |id: &str, name: &str| {
+        json!({ "_id": id, "name": name, "enabled": true, "purpose": "remote-user-vpn",
                 "vpn_type": "wireguard-server", "ip_subnet": "10.9.0.1/24", "local_port": 51820 })
     };
-    let site = json!({ "networkconf": [server("one"), server("two")] });
+    let peer = |id: &str, server: &str| {
+        json!({ "_id": id, "networkId": server, "name": id, "public_key": id,
+                "interface_ip": "10.9.0.2", "allowed_ips": [] })
+    };
+    let peers = json!([peer("p1", "one"), peer("p2", "two"), peer("p3", "wg")]);
+    let twins = [server("one", "VPN"), server("two", "VPN")];
+    let site = json!({ "networkconf": twins, "wireguard/users": peers });
     let wireguard = json!({ "name": "VPN", "enabled": true, "network": "10.8.0.1/24" });
-    let error = refuse(site, json!({ "vpn": { "wireguard": wireguard } })).await;
+    let error = refuse(site.clone(), json!({ "vpn": { "wireguard": wireguard } })).await;
     assert!(error.contains("more than one WireGuard server"), "{error}");
+
+    let (config, warnings) = round_trip("two servers of one name", site).await;
+    assert!(config.vpn.unwrap().wireguard.is_none());
+    let twin = "WireGuard server \"VPN\" not exported: another server has the same name";
+    assert_eq!(warnings, [twin, twin]);
+
+    // The next server whose name is its own is exported in their place.
+    let [one, two] = twins;
+    let servers = [one, two, server("wg", "Home"), server("more", "Guests")];
+    let site = json!({ "networkconf": servers, "wireguard/users": peers });
+    let (config, warnings) = round_trip("another server beside them", site).await;
+    let wireguard = config.vpn.unwrap().wireguard.unwrap();
+    assert_eq!(wireguard.name.as_deref(), Some("Home"));
+    let names: Vec<&str> = wireguard.clients.iter().map(|peer| peer.name.as_str()).collect();
+    assert_eq!(names, ["p3"]);
+    let only = "WireGuard server \"Guests\" not exported: a config can describe only one";
+    assert_eq!(warnings, [twin, twin, only]);
 }

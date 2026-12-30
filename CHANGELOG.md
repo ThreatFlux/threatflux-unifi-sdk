@@ -149,6 +149,7 @@ This file records changes that need more context than a commit subject.
 - `sync` refuses a file with two DHCP reservations for the same MAC address, in
   any spelling.
 - `sync` refuses to change a WireGuard server whose name another server has too.
+  An export leaves such servers and their peers out, with a warning.
 - Requests that find the session expired at the same time share one sign-in, and
   a new sign-in no longer clears the session while others use it.
 - `diff --prune` lists deletions, and an empty `UNIFI_API_KEY` counts as unset.
