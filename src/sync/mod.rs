@@ -10,6 +10,7 @@ mod pairing;
 mod records;
 mod references;
 mod rollback;
+mod spelling;
 mod vpn;
 
 use std::collections::{HashMap, HashSet};

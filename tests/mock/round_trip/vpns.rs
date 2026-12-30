@@ -249,3 +249,46 @@ async fn a_tunnel_that_a_rule_may_refer_to_is_not_replaced() {
         assert_eq!(paths, ["POST rest/firewallrule", "DELETE rest/networkconf/s1"]);
     }
 }
+
+#[tokio::test]
+async fn a_peer_with_a_new_key_is_found_by_its_address() {
+    let peer = |id: &str, address: &str| {
+        json!({ "_id": id, "name": "Phone", "public_key": id, "networkId": "wg",
+                "interface_ip": address, "allowed_ips": [] })
+    };
+    let switched = with(peer("p1", "10.9.0.3"), &json!({ "enabled": true }));
+    let plain = peer("p2", "10.9.0.2");
+    let server = json!({ "_id": "wg", "name": "WireGuard", "purpose": "remote-user-vpn",
+        "vpn_type": "wireguard-server", "enabled": true, "ip_subnet": "10.9.0.1/24" });
+    for address in [
+        json!({ "assigned_ip": "10.9.0.2" }),
+        json!({ "assigned_ip": "10.9.0.2/32" }),
+        json!({ "allowed_ips": ["10.9.0.2/32"] }),
+        // It may be either then.
+        json!({}),
+    ] {
+        let config = |enabled: bool| {
+            let client = json!({ "name": "Phone", "public_key": "new", "enabled": enabled });
+            json!({ "vpn": { "wireguard": { "enabled": true, "network": "10.9.0.1/24",
+                                            "clients": [with(client, &address)] } } })
+        };
+        for peers in [[&switched, &plain], [&plain, &switched]] {
+            let collections = json!({ "networkconf": [server], "wireguard/users": peers });
+            // That one can't be disabled, so nothing is written.
+            let site = Site::new(collections.clone()).await;
+            let client = connect(&site.server).await;
+            let off = load(config(false)).unwrap();
+            let error = apply(&client, &off, APPLY).await.unwrap_err();
+            assert!(matches!(error, UnifiError::NotSupported(_)), "{error}");
+            assert_eq!(site.writes(), []);
+            if address == json!({}) {
+                continue;
+            }
+
+            let writes = write(collections, config(true), APPLY).await;
+            let [(path, body)] = writes.as_slice() else { panic!("{writes:?}") };
+            assert_eq!(path, "PUT wireguard/wg/users/batch");
+            assert_eq!((&body[0]["_id"], &body[0]["public_key"]), (&json!("p2"), &json!("new")));
+        }
+    }
+}

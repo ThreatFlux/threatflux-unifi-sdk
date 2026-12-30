@@ -12,6 +12,7 @@ use crate::types::OpenEnum;
 use super::compare::Desired;
 use super::pairing::{Fit, match_records};
 use super::rollback::{is_missing, undo_payload};
+use super::spelling::is_same;
 use super::{ResourceKind, RollbackAction, Run, SyncAction, SyncChange, change, list_if_wanted};
 
 /// How a record on the controller fits one of the config. A name can have several
@@ -28,7 +29,7 @@ fn dns_fit(desired: &DnsRecord, current: &DnsRecord) -> Option<Fit> {
     let is_match = desired.key == current.key && desired.record_type == current.record_type;
     is_match.then(|| {
         Fit::named([
-            Some(desired.value == current.value),
+            Some(is_same(&desired.value, &current.value)),
             Some(details(desired) == details(current)),
         ])
     })

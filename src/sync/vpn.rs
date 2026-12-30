@@ -10,6 +10,7 @@ use crate::types::OpenEnum;
 use super::compare::Desired;
 use super::pairing::{Fit, match_records};
 use super::references::References;
+use super::spelling::{are_same, is_same_if_set};
 use super::{Run, list_if_wanted, record_id};
 
 /// Compare VPN records as the controller stores them.
@@ -60,9 +61,9 @@ pub(super) async fn sync_site_vpns(
             // A type that the config doesn't name is only a guess.
             let fit = Fit::named([
                 config.vpn_type.map(|_| same_type),
-                config.remote_ip.as_ref().map(|_| desired.remote_host == current.remote_host),
+                is_same_if_set(config.remote_ip.as_deref(), current.remote_host.as_deref()),
                 (!config.remote_subnets.is_empty())
-                    .then(|| desired.remote_subnets == current.remote_subnets),
+                    .then(|| are_same(&desired.remote_subnets, &current.remote_subnets)),
                 config.psk.as_ref().map(|_| desired.psk == current.psk),
             ]);
             (desired.name == current.name).then(|| fit.likely(same_type))
@@ -156,10 +157,16 @@ async fn sync_wireguard_server(
 /// How a peer on the controller fits one of the config. Names need not be unique,
 /// but the key is.
 fn peer_fit(desired: &WireGuardPeer, current: &WireGuardPeer) -> Option<Fit> {
-    let same_ip =
-        desired.interface_ip.as_ref().map(|_| desired.interface_ip == current.interface_ip);
-    let fit = Fit::named([Some(desired.public_key == current.public_key), same_ip]);
-    (desired.name == current.name).then_some(fit)
+    let addresses = |peer: &WireGuardPeer| peer.tunnel_addresses().unwrap_or_default();
+    let ([ipv4, ipv6], [current_ipv4, current_ipv6]) = (addresses(desired), addresses(current));
+    let fit = Fit::named([
+        Some(desired.public_key == current.public_key),
+        ipv4.map(|_| ipv4 == current_ipv4),
+        ipv6.map(|_| ipv6 == current_ipv6),
+    ]);
+    // That one can't be disabled is no sign that another one is meant.
+    let is_refused = !desired.enabled && !current.extra.contains_key("enabled");
+    (desired.name == current.name).then(|| fit.likely(is_refused))
 }
 
 async fn sync_wireguard_peers(
