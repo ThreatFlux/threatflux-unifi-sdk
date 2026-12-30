@@ -11,8 +11,8 @@ use crate::types::{FirewallRuleset, OpenEnum};
 
 use super::compare::Desired;
 use super::export::{
-    describes_port_forward, describes_rule, describes_traffic_rule, has_same_targets, is_set,
-    limits_by_address,
+    describes_conditions, describes_port_forward, describes_rule, describes_traffic_rule,
+    has_same_targets, is_set, limits_by_address,
 };
 use super::pairing::{Fit, Found, match_records};
 use super::references::References;
@@ -93,9 +93,9 @@ fn desired_rule(
     if config.rule_index.is_none() {
         unmanaged.push("rule_index");
     }
-    // It turns the match around, so it can't stay with another protocol.
+    // It turns the match around, so the rule would do the opposite.
     let excepted = "protocol_match_excepted";
-    if model.protocol != current.protocol && current.extra.contains_key(excepted) {
+    if is_set(current.extra.get(excepted)) {
         model.extra.insert(excepted.to_string(), false.into());
     }
     Ok(Desired::new(&model)?.without(&unmanaged).clearing(&[
@@ -158,9 +158,9 @@ async fn sync_firewall_rules(
     run.prune(rest).await
 }
 
-/// Whether two firewall rules match the same traffic, apart from the MAC address
-/// that it comes from.
-fn matches_same_traffic(one: &FirewallRule, other: &FirewallRule) -> bool {
+/// Whether a firewall rule matches the traffic that the config's rule names,
+/// apart from the MAC address that it comes from.
+fn matches_same_traffic(desired: &FirewallRule, current: &FirewallRule) -> bool {
     let conditions = |rule: &FirewallRule| {
         let groups = [&rule.src_firewallgroup_ids, &rule.dst_firewallgroup_ids].map(|ids| {
             let mut ids = ids.clone();
@@ -177,8 +177,9 @@ fn matches_same_traffic(one: &FirewallRule, other: &FirewallRule) -> bool {
         [&rule.src_address, &rule.src_port, &rule.dst_address, &rule.dst_port]
             .map(|value| value.clone().unwrap_or_default())
     };
-    let values = values(one).into_iter().zip(values(other));
-    conditions(one) == conditions(other)
+    let values = values(desired).into_iter().zip(values(current));
+    describes_conditions(current)
+        && conditions(desired) == conditions(current)
         && values.into_iter().all(|(one, other)| is_same_list(&one, &other))
 }
 

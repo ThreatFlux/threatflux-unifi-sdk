@@ -261,3 +261,42 @@ async fn how_much_would_change_does_not_say_which_rule_is_meant() {
         "protocol": "tcp", "dst_port": "8080" }] } });
     assert!(refuse_with(site, config, APPLY).await.contains("is meant"));
 }
+
+#[tokio::test]
+async fn a_rule_with_a_condition_that_the_config_does_not_have_is_not_the_one_that_is_meant() {
+    for (protocol, condition) in [
+        ("tcp", json!({ "protocol_match_excepted": true })),
+        ("icmp", json!({ "icmp_typename": "echo-request" })),
+        ("tcp", json!({ "ipsec": "match-ipsec" })),
+        ("tcp", json!({ "src_networkconf_type": "ADDRv4" })),
+    ] {
+        // The first would need no update, or hardly one.
+        let fields = |id: &str, action: &str| {
+            rule(json!({ "_id": id, "rule_index": 20_000, "action": action, "protocol": protocol,
+                         "src_networkconf_id": "n1", "src_networkconf_type": "NETv4" }))
+        };
+        let (drops, accepts) = (with(fields("a", "drop"), &condition), fields("b", "accept"));
+        let config = json!({ "firewall": { "lan_in": [{ "name": "r", "enabled": true,
+            "action": "drop", "protocol": protocol, "src_network": "one" }] } });
+        for rules in [[&drops, &accepts], [&accepts, &drops]] {
+            for options in [APPLY, PRUNE] {
+                let network = json!({ "_id": "n1", "name": "one", "purpose": "wan" });
+                let site = json!({ "networkconf": [network], "firewallrule": rules });
+                let writes = write(site, config.clone(), options).await;
+                let paths: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
+                assert_eq!(paths, ["PUT rest/firewallrule/b"], "{condition}");
+                assert_eq!(writes[0].1["action"], "drop");
+            }
+        }
+    }
+
+    let forward = |id: &str, enabled: bool| {
+        json!({ "_id": id, "name": "web", "enabled": enabled, "proto": "tcp", "dst_port": "80",
+                "fwd": "10.0.0.2", "fwd_port": "80", "pfwd_interface": "wan", "src": "any" })
+    };
+    let limited = with(forward("a", true), &json!({ "src_firewallgroup_id": "g1" }));
+    let config = json!({ "port_forward": [{ "name": "web", "enabled": true, "proto": "tcp",
+        "dst_port": "80", "fwd": "10.0.0.2", "fwd_port": "80", "src": "any" }] });
+    let forwards = [limited, forward("b", false)];
+    changes_the_second("portforward", "rest/portforward", forwards, config).await;
+}

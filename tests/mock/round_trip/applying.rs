@@ -317,12 +317,14 @@ async fn a_direction_that_the_config_does_not_limit_has_no_limit() {
 
 #[tokio::test]
 async fn an_update_leaves_no_condition_that_would_change_its_meaning() {
-    let old = rule(json!({ "protocol": "tcp", "protocol_match_excepted": true }));
-    let config = json!({ "firewall": { "lan_in": [{ "name": "r", "action": "accept",
-        "protocol": "udp", "enabled": true }] } });
-    let writes = write(json!({ "firewallrule": [old] }), config, APPLY).await;
-    assert_eq!(writes[0].1["protocol"], "udp");
-    assert_eq!(writes[0].1["protocol_match_excepted"], false);
+    for protocol in ["udp", "tcp"] {
+        let old = rule(json!({ "protocol": "tcp", "protocol_match_excepted": true }));
+        let config = json!({ "firewall": { "lan_in": [{ "name": "r", "action": "accept",
+            "protocol": protocol, "enabled": true }] } });
+        let writes = write(json!({ "firewallrule": [old] }), config, APPLY).await;
+        assert_eq!(writes[0].1["protocol"], protocol);
+        assert_eq!(writes[0].1["protocol_match_excepted"], false);
+    }
 
     let weekly = json!({ "mode": "CUSTOM", "date_start": "2026-01-01", "date_end": "2026-01-02",
         "repeat_on_days": ["mon"], "time_range_start": "08:00", "time_range_end": "09:00" });

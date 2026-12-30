@@ -165,10 +165,9 @@ const OUTCOME: usize = NAMED + 4;
 
 fn weight<T>(fit: Fit, update: &Result<Option<T>>) -> Weight {
     let same = matches!(update, Ok(None));
-    // A record that needs no update has all that the config says, in whatever
-    // spelling.
-    let [first, second, third, fourth] =
-        fit.named.map(|is_so| i64::from(is_so.is_some_and(|is_so| is_so || same)));
+    // One that needs no update may still have a condition that isn't what the
+    // config says, because a sync leaves those alone that a config can't hold.
+    let [first, second, third, fourth] = fit.named.map(|is_so| (is_so == Some(true)).into());
     let (likely, valid) = (fit.likely.into(), update.is_ok().into());
     [1, first, second, third, fourth, same.into(), likely, valid, 0]
 }
@@ -432,9 +431,7 @@ mod tests {
                 if let Some(fit) = self.fit[index] {
                     let updated = self.updated[index];
                     let (same, valid) = (updated == *record, updated < 4);
-                    let is_so =
-                        |is_so: Option<bool>| i64::from(is_so.is_some_and(|is_so| is_so || same));
-                    let [one, two, ..] = fit.named.map(is_so);
+                    let [one, two, ..] = fit.named.map(|is_so| (is_so == Some(true)).into());
                     let (same, likely, valid) = (same.into(), fit.likely.into(), valid.into());
                     let weight = [1, one, two, 0, 0, same, likely, valid, 0];
                     let mut rest = current.to_vec();

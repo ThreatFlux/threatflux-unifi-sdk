@@ -190,12 +190,16 @@ pub(super) fn is_set(value: Option<&Value>) -> bool {
 /// Whether a config can describe a rule. It can't hold every condition, and
 /// without one the rule would apply to more traffic.
 pub(super) fn describes_rule(rule: &FirewallRule) -> bool {
+    rule.action.is_known() && describes_conditions(rule)
+}
+
+/// Whether a config can describe what a rule matches.
+pub(super) fn describes_conditions(rule: &FirewallRule) -> bool {
     let whole_network = |id: &Option<String>, kind: &Option<String>| {
         id.as_deref().unwrap_or_default().is_empty()
             || matches!(kind.as_deref(), None | Some("" | "NETv4"))
     };
-    rule.action.is_known()
-        && rule.icmp_typename.as_deref().unwrap_or_default().is_empty()
+    rule.icmp_typename.as_deref().unwrap_or_default().is_empty()
         && rule.ipsec.is_none_or(|ipsec| ipsec.as_str().is_empty())
         && whole_network(&rule.src_networkconf_id, &rule.src_networkconf_type)
         && whole_network(&rule.dst_networkconf_id, &rule.dst_networkconf_type)
