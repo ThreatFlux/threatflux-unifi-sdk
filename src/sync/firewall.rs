@@ -11,7 +11,8 @@ use crate::types::{FirewallRuleset, OpenEnum};
 
 use super::compare::Desired;
 use super::export::{
-    describes_port_forward, describes_rule, describes_traffic_rule, is_set, limits_by_address,
+    describes_port_forward, describes_rule, describes_traffic_rule, has_same_targets, is_set,
+    limits_by_address,
 };
 use super::pairing::{Fit, Found, match_records};
 use super::references::References;
@@ -143,7 +144,8 @@ async fn sync_firewall_rules(
             });
             let [mac, current_mac] = [desired, current].map(|rule| rule.src_mac_address.as_deref());
             let same_source = if_set(mac, current_mac, is_same_mac);
-            let fit = Fit::named([same_index, same_source]);
+            let same_traffic = matches_same_traffic(desired, current);
+            let fit = Fit::named([same_index, same_source, Some(same_traffic)]);
             same.then(|| fit.likely(describes_rule(current)))
         },
         |(config, desired), current| {
@@ -154,6 +156,30 @@ async fn sync_firewall_rules(
 
     run.spare(&mut rest, &deletes)?;
     run.prune(rest).await
+}
+
+/// Whether two firewall rules match the same traffic, apart from the MAC address
+/// that it comes from.
+fn matches_same_traffic(one: &FirewallRule, other: &FirewallRule) -> bool {
+    let conditions = |rule: &FirewallRule| {
+        let groups = [&rule.src_firewallgroup_ids, &rule.dst_firewallgroup_ids].map(|ids| {
+            let mut ids = ids.clone();
+            ids.sort_unstable();
+            ids
+        });
+        let networks = [&rule.src_networkconf_id, &rule.dst_networkconf_id]
+            .map(|id| id.clone().unwrap_or_default());
+        let states =
+            [rule.state_new, rule.state_established, rule.state_invalid, rule.state_related];
+        (rule.protocol, groups, networks, states)
+    };
+    let values = |rule: &FirewallRule| {
+        [&rule.src_address, &rule.src_port, &rule.dst_address, &rule.dst_port]
+            .map(|value| value.clone().unwrap_or_default())
+    };
+    let values = values(one).into_iter().zip(values(other));
+    conditions(one) == conditions(other)
+        && values.into_iter().all(|(one, other)| is_same_list(&one, &other))
 }
 
 fn rule_models<'a>(
@@ -261,6 +287,7 @@ async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References) -> Result<
         |(_, desired), current| {
             let fit = Fit::named([
                 Some(desired.matching_target == current.matching_target),
+                has_same_targets(desired, current),
                 Some(have_same_devices(desired, current)),
             ]);
             let is_match = desired.description == current.description;

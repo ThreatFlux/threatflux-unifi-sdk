@@ -175,3 +175,89 @@ async fn a_source_or_vlan_that_is_not_in_force_says_nothing() {
     let networks = [network("a", false), network("b", true)];
     changes_the_second("networkconf", "rest/networkconf", networks, config).await;
 }
+
+#[tokio::test]
+async fn a_traffic_rule_is_found_by_its_targets_and_not_by_what_it_does() {
+    let domain = |name: &str| json!([{ "domain": name, "port_ranges": [], "ports": [] }]);
+    let address = |address: &str| json!([{ "ip_or_subnet": address, "ip_version": "v4", "port_ranges": [], "ports": [] }]);
+    for (target, list, other, meant, wanted) in [
+        ("APP", "app_ids", json!([202]), json!([101]), json!({ "app": { "app_id": "101" } })),
+        ("APP", "app_ids", json!(["202"]), json!(["101"]), json!({ "app": { "app_id": "101" } })),
+        (
+            "APP_CATEGORY",
+            "app_category_ids",
+            json!([5]),
+            json!([4]),
+            json!({ "app_category": { "category_id": "4" } }),
+        ),
+        (
+            "DOMAIN",
+            "domains",
+            domain("b.example"),
+            domain("a.example"),
+            json!({ "domain": { "domains": ["A.example"] } }),
+        ),
+        (
+            "IP",
+            "ip_addresses",
+            address("192.0.2.2"),
+            address("192.0.2.1"),
+            json!({ "ip_address": { "addresses": ["192.0.2.1"] } }),
+        ),
+        (
+            "REGION",
+            "regions",
+            json!(["FR"]),
+            json!(["DE", "NL"]),
+            json!({ "region": { "regions": ["NL", "DE"] } }),
+        ),
+    ] {
+        // The other one already does what the config says, for other traffic.
+        let blocks = json!({ "_id": "a", "matching_target": target, list: other });
+        let allows = json!({ "_id": "b", "matching_target": target, list: meant,
+                             "enabled": false, "action": "ALLOW" });
+        let config = json!({ "traffic_rules": [{ "description": "t", "enabled": true,
+            "action": "block", "matching_target": wanted, "target_devices": "all_clients" }] });
+        let rules = [blocks, allows].map(traffic_rule);
+        changes_the_second("trafficrules", "trafficrules", rules, config).await;
+    }
+}
+
+#[tokio::test]
+async fn a_firewall_rule_is_found_by_what_it_matches_and_not_by_what_it_does() {
+    for (field, other, meant, wanted) in [
+        ("dst_port", "443", "80", "80"),
+        ("src_address", "192.0.2.2", "192.0.2.1", "192.0.2.1/32"),
+        ("protocol", "udp", "tcp", "tcp"),
+    ] {
+        let mut config = json!({ "name": "r", "enabled": true, "action": "drop" });
+        config[field] = json!(wanted);
+        let drops = json!({ "_id": "a", "rule_index": 20_000, "action": "drop", field: other });
+        let accepts = json!({ "_id": "b", "rule_index": 20_010, "enabled": false, field: meant });
+        let config = json!({ "firewall": { "lan_in": [config] } });
+        let rules = [drops, accepts].map(rule);
+        changes_the_second("firewallrule", "rest/firewallrule", rules, config).await;
+    }
+}
+
+#[tokio::test]
+async fn how_much_would_change_does_not_say_which_rule_is_meant() {
+    // Neither is for the app or port that the config has now.
+    let app = |id: &str, app: u32, action: &str| {
+        traffic_rule(json!({ "_id": id, "matching_target": "APP", "app_ids": [app],
+                             "action": action }))
+    };
+    let site = json!({ "trafficrules": [app("a", 101, "ALLOW"), app("b", 202, "BLOCK")] });
+    let config = json!({ "traffic_rules": [{ "description": "t", "enabled": true, "action": "block",
+        "matching_target": { "app": { "app_id": "303" } }, "target_devices": "all_clients" }] });
+    assert!(refuse_with(site, config, APPLY).await.contains("is meant"));
+
+    let port = |id: &str, port: &str, action: &str| {
+        rule(json!({ "_id": id, "rule_index": 20_000, "action": action, "protocol": "tcp",
+                     "dst_port": port }))
+    };
+    let site = json!({ "firewallrule": [port("a", "80", "accept"), port("b", "443", "drop")] });
+    let config = json!({ "firewall": { "lan_in": [{ "name": "r", "enabled": true, "action": "drop",
+        "protocol": "tcp", "dst_port": "8080" }] } });
+    assert!(refuse_with(site, config, APPLY).await.contains("is meant"));
+}

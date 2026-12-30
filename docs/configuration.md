@@ -184,6 +184,9 @@ A sync changes only settings that the file contains, with these rules:
 
 - A rule or reservation names a network or firewall group. If more than one
   record has that name, use the ID, as an export does.
+- If several rules or other records on the controller share a name, an entry
+  updates the one that it matches as it is, or by what identifies it, such as a
+  rule's index, ports or targets. A sync that would have to guess is refused.
 - `networks` changes only LAN and WAN networks, never a VPN with the same name.
 - A network is tagged if `vlan` is set, unless `vlan_enabled` is `false`.
 - `dhcp.dns` takes up to four servers and replaces the whole list.

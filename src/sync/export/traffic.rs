@@ -11,6 +11,7 @@ use crate::models::traffic::TrafficSchedule;
 use crate::types::OpenEnum;
 
 use super::{References, skipped};
+use crate::sync::spelling::are_same_hosts;
 
 pub(super) fn export_traffic_rules(
     rules: &[TrafficRule],
@@ -99,6 +100,26 @@ fn matching_target_config(rule: &TrafficRule) -> Option<MatchingTargetConfig> {
         },
         "REGION" => MatchingTargetConfig::Region { regions: rule.regions.clone() },
         _ => return None,
+    })
+}
+
+/// Whether a traffic rule is for what the config's rule names, or `None` if that
+/// is all traffic.
+pub(in crate::sync) fn has_same_targets(desired: &TrafficRule, rule: &TrafficRule) -> Option<bool> {
+    use MatchingTargetConfig::{AllTraffic, App, AppCategory, Domain, IpAddress, Region};
+
+    let desired = matching_target_config(desired).filter(|target| !matches!(target, AllTraffic))?;
+    Some(match (&desired, matching_target_config(rule)) {
+        (App { app_id: id }, Some(App { app_id: other }))
+        | (AppCategory { category_id: id }, Some(AppCategory { category_id: other })) => {
+            *id == other
+        }
+        (Domain { domains: names }, Some(Domain { domains: others }))
+        | (IpAddress { addresses: names }, Some(IpAddress { addresses: others }))
+        | (Region { regions: names }, Some(Region { regions: others })) => {
+            are_same_hosts(names, &others)
+        }
+        _ => false,
     })
 }
 

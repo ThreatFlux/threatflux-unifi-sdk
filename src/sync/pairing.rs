@@ -46,10 +46,11 @@ impl Fit {
 /// of all ways to pair the records, this takes the one that is best as a whole:
 /// with the most pairs, then the most in which the record is the one that the
 /// config names, then the most that need no update, then the most that are likely,
-/// then the fewest whose update fails, and then the fewest changed fields.
+/// and then the fewest whose update fails.
 ///
 /// Fails if the update of a pair does, or if another way is as good but would
-/// leave the controller with other records. The second list holds the
+/// leave the controller with other records. How much an update changes doesn't
+/// say which record is meant, so it doesn't count. The second list holds the
 /// controller's records that are left over, of which the sync deletes those that
 /// `deletes` picks. `reference` is the ID that other records may refer to a record
 /// by, so it matters which of two that are the same has it.
@@ -69,7 +70,7 @@ pub fn match_records<D: Serialize, T: Serialize>(
         for (column, current) in current.iter().enumerate() {
             if let Some(fit) = fit(desired, current) {
                 let update = update(desired, current);
-                let mut weight = weight(fit, current, &update)?;
+                let mut weight = weight(fit, &update);
                 weight[OUTCOME] =
                     outcome(current, reference(current).as_deref(), &update, deletes(current))?
                         - created;
@@ -155,32 +156,21 @@ fn record_hash<T: Serialize>(reference: Option<&str>, record: &T) -> Result<i64>
     Ok((hasher.finish() >> 16).cast_signed())
 }
 
-/// How many fields an update of a record changes.
-fn changed_fields<T: Serialize>(current: &T, update: &T) -> Result<i64> {
-    let (current, update) = (serde_json::to_value(current)?, serde_json::to_value(update)?);
-    let fields = update.as_object().into_iter().flatten();
-    Ok(fields.map(|(field, value)| i64::from(current.get(field) != Some(value))).sum())
-}
-
 /// How good a pair is. The first number counts most. The last one is the pair's
 /// [`outcome`], which only tells pairs apart that are as good.
-type Weight = [i64; NAMED + 6];
+type Weight = [i64; NAMED + 5];
 
-const NOTHING: Weight = [0; NAMED + 6];
-const OUTCOME: usize = NAMED + 5;
+const NOTHING: Weight = [0; NAMED + 5];
+const OUTCOME: usize = NAMED + 4;
 
-fn weight<T: Serialize>(fit: Fit, current: &T, update: &Result<Option<T>>) -> Result<Weight> {
-    let changes = match update {
-        Ok(Some(update)) => changed_fields(current, update)?,
-        _ => 0,
-    };
+fn weight<T>(fit: Fit, update: &Result<Option<T>>) -> Weight {
     let same = matches!(update, Ok(None));
     // A record that needs no update has all that the config says, in whatever
     // spelling.
     let [first, second, third, fourth] =
         fit.named.map(|is_so| i64::from(is_so.is_some_and(|is_so| is_so || same)));
     let (likely, valid) = (fit.likely.into(), update.is_ok().into());
-    Ok([1, first, second, third, fourth, same.into(), likely, valid, -changes, 0])
+    [1, first, second, third, fourth, same.into(), likely, valid, 0]
 }
 
 /// The weight after one pair is given up for another.
@@ -442,18 +432,17 @@ mod tests {
                 if let Some(fit) = self.fit[index] {
                     let updated = self.updated[index];
                     let (same, valid) = (updated == *record, updated < 4);
-                    let changes = if valid { (updated ^ record).count_ones().into() } else { 0 };
                     let is_so =
                         |is_so: Option<bool>| i64::from(is_so.is_some_and(|is_so| is_so || same));
                     let [one, two, ..] = fit.named.map(is_so);
                     let (same, likely, valid) = (same.into(), fit.likely.into(), valid.into());
-                    let weight = [1, one, two, 0, 0, same, likely, valid, -changes, 0];
+                    let weight = [1, one, two, 0, 0, same, likely, valid, 0];
                     let mut rest = current.to_vec();
                     rest.remove(column);
                     ways.push((weight, (*id, updated), self.best(others, &rest)));
                 }
             }
-            let mut best = ([-1; NAMED + 6], HashSet::new());
+            let mut best = ([-1; NAMED + 5], HashSet::new());
             for (weight, record, (total, outcomes)) in ways {
                 let total = exchange(total, NOTHING, weight);
                 if total > best.0 {
