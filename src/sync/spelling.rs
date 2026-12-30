@@ -4,37 +4,49 @@ use std::net::IpAddr;
 
 use crate::config::convert::normal_mac;
 
-/// Whether two values stand for the same thing, such as an address, a network, a
-/// host name, a MAC address or a list of ports. Says which record a config means,
-/// not whether it needs an update.
-pub fn is_same(one: &str, other: &str) -> bool {
-    one == other || canonical(one) == canonical(other)
+// These say which record a config means, not whether it needs an update.
+
+/// Whether two addresses, networks or host names are the same.
+pub fn is_same_host(one: &str, other: &str) -> bool {
+    one == other || canonical_host(one) == canonical_host(other)
 }
 
-/// Like [`is_same`], for a value that the config may leave out.
-pub fn is_same_if_set(desired: Option<&str>, current: Option<&str>) -> Option<bool> {
+/// Whether two lists have the same addresses, networks or ports, in any order.
+pub fn are_same_hosts(one: &[String], other: &[String]) -> bool {
+    canonical_list(&one.join(",")) == canonical_list(&other.join(","))
+}
+
+/// Like [`are_same_hosts`], for lists with commas.
+pub fn is_same_list(one: &str, other: &str) -> bool {
+    canonical_list(one) == canonical_list(other)
+}
+
+pub fn is_same_mac(one: &str, other: &str) -> bool {
+    one == other || normal_mac(one).is_some_and(|mac| normal_mac(other) == Some(mac))
+}
+
+/// Compare a value that the config may leave out, which gives `None`.
+pub fn if_set(
+    desired: Option<&str>,
+    current: Option<&str>,
+    is_same: impl Fn(&str, &str) -> bool,
+) -> Option<bool> {
     let desired = desired.filter(|desired| !desired.is_empty())?;
     Some(current.is_some_and(|current| is_same(desired, current)))
 }
 
-/// Like [`is_same`], for lists in any order.
-pub fn are_same(one: &[String], other: &[String]) -> bool {
-    is_same(&one.join(","), &other.join(","))
-}
-
-fn canonical(value: &str) -> Vec<String> {
-    let mut parts: Vec<String> = value.split(',').map(|part| canonical_part(part.trim())).collect();
+fn canonical_list(list: &str) -> Vec<String> {
+    let mut parts: Vec<String> = list.split(',').map(canonical_host).collect();
     parts.sort_unstable();
     parts.dedup();
     parts
 }
 
-fn canonical_part(part: &str) -> String {
-    let network = || {
-        let (address, prefix) = part.split_once('/').unwrap_or((part, ""));
-        canonical_network(address.parse().ok()?, prefix)
-    };
-    normal_mac(part).or_else(network).unwrap_or_else(|| part.trim_end_matches('.').to_lowercase())
+fn canonical_host(host: &str) -> String {
+    let host = host.trim();
+    let (address, prefix) = host.split_once('/').unwrap_or((host, ""));
+    let network = address.parse().ok().and_then(|address| canonical_network(address, prefix));
+    network.unwrap_or_else(|| host.trim_end_matches('.').to_lowercase())
 }
 
 /// The network that an address is in, or the address itself if it is alone in it.
@@ -70,11 +82,9 @@ mod tests {
             ("0.0.0.0/0", "10.0.0.1/0"),
             ("::/0", "fd00::1/0"),
             ("VPN.example.com.", "vpn.example.com"),
-            ("AA-BB-CC-DD-EE-0F", "aa:bb:cc:dd:ee:0f"),
-            ("443, 80", "80,443"),
             ("any", "any"),
         ] {
-            assert!(is_same(one, other), "{one} {other}");
+            assert!(is_same_host(one, other), "{one} {other}");
         }
         for (one, other) in [
             ("10.9.0.2", "10.9.0.3"),
@@ -82,16 +92,20 @@ mod tests {
             ("10.0.0.1/24", "10.0.0.1"),
             ("10.0.0.1/33", "10.0.0.1/34"),
             ("80", "80-90"),
-            ("80,443", "80"),
+            ("80,443", "443,80"),
         ] {
-            assert!(!is_same(one, other), "{one} {other}");
+            assert!(!is_same_host(one, other), "{one} {other}");
         }
-        assert_eq!(is_same_if_set(None, Some("a")), None);
-        assert_eq!(is_same_if_set(Some(""), Some("a")), None);
-        assert_eq!(is_same_if_set(Some("a"), None), Some(false));
-        assert_eq!(is_same_if_set(Some("a"), Some("A")), Some(true));
         let lists = [["10.1.0.0/24", "10.2.0.0/24"], ["10.2.0.0/24", "10.1.0.0/24"]];
         let [one, other] = lists.map(|list| list.map(str::to_string));
-        assert!(are_same(&one, &other));
+        assert!(are_same_hosts(&one, &other));
+        assert!(is_same_list("443, 80", "80,443"));
+        assert!(!is_same_list("443, 80", "80"));
+        assert!(is_same_mac("AA-BB-CC-DD-EE-0F", "aa:bb:cc:dd:ee:0f"));
+        assert!(!is_same_mac("no", "NO"));
+        assert_eq!(if_set(None, Some("a"), is_same_host), None);
+        assert_eq!(if_set(Some(""), Some("a"), is_same_host), None);
+        assert_eq!(if_set(Some("a"), None, is_same_host), Some(false));
+        assert_eq!(if_set(Some("a"), Some("A"), is_same_host), Some(true));
     }
 }

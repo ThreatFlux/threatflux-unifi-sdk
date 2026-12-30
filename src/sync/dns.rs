@@ -7,32 +7,37 @@ use crate::config::DnsConfig;
 use crate::error::{Result, UnifiError};
 use crate::models::DnsRecord;
 use crate::services::DnsService;
-use crate::types::OpenEnum;
+use crate::types::{DnsRecordType, OpenEnum};
 
 use super::compare::Desired;
 use super::pairing::{Fit, match_records};
 use super::rollback::{is_missing, undo_payload};
-use super::spelling::is_same;
+use super::spelling::is_same_host;
 use super::{ResourceKind, RollbackAction, Run, SyncAction, SyncChange, change, list_if_wanted};
 
 /// How a record on the controller fits one of the config. A name can have several
 /// records of one type.
 fn dns_fit(desired: &DnsRecord, current: &DnsRecord) -> Option<Fit> {
     // Controllers send 0 for what a record type doesn't have.
-    let details = |record: &DnsRecord| {
-        (
-            record.port.unwrap_or_default(),
-            record.priority.unwrap_or_default(),
-            record.weight.unwrap_or_default(),
-        )
-    };
+    let details = [
+        (desired.port, current.port),
+        (desired.priority, current.priority),
+        (desired.weight, current.weight),
+    ]
+    .into_iter()
+    .filter_map(|(desired, current)| Some(desired? == current.unwrap_or_default()));
     let is_match = desired.key == current.key && desired.record_type == current.record_type;
-    is_match.then(|| {
-        Fit::named([
-            Some(is_same(&desired.value, &current.value)),
-            Some(details(desired) == details(current)),
-        ])
-    })
+    let same_value = match desired.record_type {
+        DnsRecordType::A
+        | DnsRecordType::Aaaa
+        | DnsRecordType::Cname
+        | DnsRecordType::Mx
+        | DnsRecordType::Ns
+        | DnsRecordType::Srv => is_same_host(&desired.value, &current.value),
+        // Every character of a text counts.
+        _ => desired.value == current.value,
+    };
+    is_match.then(|| Fit::named([Some(same_value), details.reduce(|all, is_same| all && is_same)]))
 }
 
 pub(super) async fn sync_dns(run: &mut Run<'_>) -> Result<()> {

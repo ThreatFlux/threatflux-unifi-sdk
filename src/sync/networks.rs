@@ -10,7 +10,7 @@ use super::Run;
 use super::compare::Desired;
 use super::pairing::{Fit, match_records};
 use super::references::References;
-use super::spelling::is_same_if_set;
+use super::spelling::{if_set, is_same_host};
 
 /// Whether a network is a LAN, the only kind that sync deletes. VPN and WAN
 /// records are stored in the same collection.
@@ -103,8 +103,8 @@ pub(super) async fn sync_networks(run: &mut Run<'_>) -> Result<(References, Vec<
             let is_wan = |network: &Network| network.purpose == NetworkPurpose::Wan;
             let fit = Fit::named([
                 desired.vlan.map(|_| desired.vlan == current.vlan),
-                is_same_if_set(desired.subnet.as_deref(), current.subnet.as_deref()),
-                is_same_if_set(config.networkgroup.as_deref(), Some(&current.networkgroup)),
+                if_set(desired.subnet.as_deref(), current.subnet.as_deref(), is_same_host),
+                config.networkgroup.as_ref().map(|group| *group == current.networkgroup),
             ]);
             let same = desired.name == current.name && is_wan(desired) == is_wan(current);
             same.then_some(fit)

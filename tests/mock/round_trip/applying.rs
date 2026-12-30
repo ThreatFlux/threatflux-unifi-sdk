@@ -516,3 +516,26 @@ async fn a_rule_that_matches_in_another_spelling_is_left_alone() {
         }
     }
 }
+
+#[tokio::test]
+async fn dns_texts_that_differ_in_case_or_order_are_not_the_same() {
+    for (on, off) in [("Token", "token"), ("b,a", "a,b"), ("host.", "host")] {
+        let text = |id: &str, value: &str, enabled: bool, ttl: u32| {
+            json!({ "_id": id, "key": "x.lan", "record_type": "TXT", "value": value,
+                    "enabled": enabled, "ttl": ttl })
+        };
+        let (first, second) = (text("a", on, true, 60), text("b", off, false, 120));
+        let wanted = |value: &str, ttl: u32| json!({ "key": "x.lan", "record_type": "TXT", "value": value, "ttl": ttl });
+        let config = json!({ "dns": { "records": [wanted(on, 120), wanted("Fresh", 60)] } });
+        for records in [[&first, &second], [&second, &first]] {
+            let site = json!({ "static-dns": records });
+            let writes = write(site, config.clone(), APPLY).await;
+            assert_eq!(writes.len(), 2);
+            for (path, body) in writes {
+                let is_first = path == "PUT static-dns/a";
+                let value = if is_first { on } else { "Fresh" };
+                assert_eq!((&body["value"], &body["enabled"]), (&json!(value), &json!(is_first)));
+            }
+        }
+    }
+}

@@ -15,7 +15,7 @@ use super::export::{
 };
 use super::pairing::{Fit, Found, match_records};
 use super::references::References;
-use super::spelling::{is_same, is_same_if_set};
+use super::spelling::{if_set, is_same_list, is_same_mac};
 use super::{Run, list_if_wanted};
 
 /// Returns the groups to delete once nothing refers to them.
@@ -142,7 +142,7 @@ async fn sync_firewall_rules(
                 index == current.rule_index || current_rule_index(index) == Some(current.rule_index)
             });
             let [mac, current_mac] = [desired, current].map(|rule| rule.src_mac_address.as_deref());
-            let same_source = is_same_if_set(mac, current_mac);
+            let same_source = if_set(mac, current_mac, is_same_mac);
             let fit = Fit::named([same_index, same_source]);
             same.then(|| fit.likely(describes_rule(current)))
         },
@@ -190,10 +190,10 @@ async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
         |_| None,
         |(config, desired), current| {
             let fit = Fit::named([
-                Some(is_same(&desired.dst_port, &current.dst_port)),
+                Some(is_same_list(&desired.dst_port, &current.dst_port)),
                 Some(desired.protocol == current.protocol),
-                is_same_if_set(config.pfwd_interface.as_deref(), Some(&current.interface)),
-                is_same_if_set(desired.src.as_deref(), current.src.as_deref()),
+                config.pfwd_interface.as_ref().map(|interface| *interface == current.interface),
+                if_set(desired.src.as_deref(), current.src.as_deref(), is_same_list),
             ]);
             (desired.name == current.name).then(|| fit.likely(describes_port_forward(current)))
         },
