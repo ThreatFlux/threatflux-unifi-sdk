@@ -98,6 +98,8 @@ This file records changes that need more context than a commit subject.
   signs the Docker Hub reference keylessly with the same identity as GHCR.
   The README's "Container image" section describes how to turn Docker Hub
   publishing back on.
+- Until 1.0.0, Auto Release proposes the next minor version for a breaking
+  change, not a new major one.
 
 ### Fixed
 
