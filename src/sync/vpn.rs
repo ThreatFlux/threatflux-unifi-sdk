@@ -3,12 +3,12 @@
 use crate::config::{SiteToSiteConfig, WireGuardConfig};
 use crate::error::{Result, UnifiError};
 use crate::models::vpn::VpnRecord;
-use crate::models::{DHCP_DNS_FIELDS, SiteVpn, WireGuardServer};
+use crate::models::{DHCP_DNS_FIELDS, SiteVpn, WireGuardPeer, WireGuardServer};
 use crate::services::VpnService;
 use crate::types::OpenEnum;
 
 use super::compare::Desired;
-use super::pairing::{closeness, match_records};
+use super::pairing::{Fit, match_records};
 use super::references::References;
 use super::{Run, list_if_wanted, record_id};
 
@@ -57,13 +57,15 @@ pub(super) async fn sync_site_vpns(
         |vpn| vpn.id.clone(),
         |(config, desired), current| {
             let same_type = desired.vpn_type == current.vpn_type;
-            // A type that the config doesn't name says less than an address.
-            let common = [
+            // A type that the config doesn't name is only a guess.
+            let fit = Fit::named([
                 config.vpn_type.is_some() && same_type,
                 config.remote_ip.is_some() && desired.remote_host == current.remote_host,
-                same_type,
-            ];
-            closeness(desired.name == current.name, &common)
+                !config.remote_subnets.is_empty()
+                    && desired.remote_subnets == current.remote_subnets,
+                config.psk.is_some() && desired.psk == current.psk,
+            ]);
+            (desired.name == current.name).then(|| fit.likely(same_type))
         },
         |(config, desired), current| updated_site_vpn(config, desired, current),
     )?;
@@ -151,6 +153,14 @@ async fn sync_wireguard_server(
     Ok(Some(id))
 }
 
+/// How a peer on the controller fits one of the config. Names need not be unique,
+/// but the key is.
+fn peer_fit(desired: &WireGuardPeer, current: &WireGuardPeer) -> Option<Fit> {
+    let same_ip = desired.interface_ip.is_some() && desired.interface_ip == current.interface_ip;
+    let fit = Fit::named([desired.public_key == current.public_key, same_ip]);
+    (desired.name == current.name).then_some(fit)
+}
+
 async fn sync_wireguard_peers(
     run: &mut Run<'_>,
     wireguard: &WireGuardConfig,
@@ -183,10 +193,7 @@ async fn sync_wireguard_peers(
         existing,
         run.deletes(|_| true),
         |_| None,
-        // Names need not be unique, but the key is.
-        |(_, desired), current| {
-            closeness(desired.name == current.name, &[desired.public_key == current.public_key])
-        },
+        |(_, desired), current| peer_fit(desired, current),
         |(config, desired), current| {
             let unmanaged: &[&str] =
                 if config.allowed_ips.is_empty() { &["allowed_ips"] } else { &[] };

@@ -10,13 +10,13 @@ use crate::services::DnsService;
 use crate::types::OpenEnum;
 
 use super::compare::Desired;
-use super::pairing::match_records;
+use super::pairing::{Fit, match_records};
 use super::rollback::{is_missing, undo_payload};
 use super::{ResourceKind, RollbackAction, Run, SyncAction, SyncChange, change, list_if_wanted};
 
-/// How well a record on the controller fits one of the config. A name can have
-/// several records of one type.
-fn dns_match(desired: &DnsRecord, current: &DnsRecord) -> u8 {
+/// How a record on the controller fits one of the config. A name can have several
+/// records of one type.
+fn dns_fit(desired: &DnsRecord, current: &DnsRecord) -> Option<Fit> {
     // Controllers send 0 for what a record type doesn't have.
     let details = |record: &DnsRecord| {
         (
@@ -25,15 +25,9 @@ fn dns_match(desired: &DnsRecord, current: &DnsRecord) -> u8 {
             record.weight.unwrap_or_default(),
         )
     };
-    if desired.key != current.key || desired.record_type != current.record_type {
-        0
-    } else if desired.value != current.value {
-        1
-    } else if details(desired) != details(current) {
-        2
-    } else {
-        3
-    }
+    let is_match = desired.key == current.key && desired.record_type == current.record_type;
+    is_match
+        .then(|| Fit::named([desired.value == current.value, details(desired) == details(current)]))
 }
 
 pub(super) async fn sync_dns(run: &mut Run<'_>) -> Result<()> {
@@ -49,7 +43,7 @@ pub(super) async fn sync_dns(run: &mut Run<'_>) -> Result<()> {
         existing,
         &deletes,
         |_| None,
-        |(_, desired), current| dns_match(desired, current),
+        |(_, desired), current| dns_fit(desired, current),
         // Config records have no switch, so a disabled record stays so.
         |(_, desired), current| Desired::new(desired)?.without(&["enabled"]).update(current),
     )?;

@@ -12,7 +12,7 @@ use crate::models::DhcpReservation;
 use crate::services::{ClientService, DhcpService};
 
 use super::compare::Desired;
-use super::pairing::{Found, match_records};
+use super::pairing::{Fit, Found, match_records};
 use super::records::Record;
 use super::references::References;
 use super::rollback::{collect_references, undo_payload};
@@ -33,7 +33,8 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &Referen
         &deletes,
         |_| None,
         |(_, desired), current| {
-            u8::from(desired.mac_address.eq_ignore_ascii_case(&current.mac_address))
+            let is_match = desired.mac_address.eq_ignore_ascii_case(&current.mac_address);
+            is_match.then(Fit::default)
         },
         |(_, desired), current| Desired::new(desired)?.without(&["mac"]).update(current),
     )?;
@@ -196,7 +197,7 @@ pub(super) async fn sync_client_groups(run: &mut Run<'_>) -> Result<()> {
         existing,
         run.deletes(|_| true),
         |group| group.id.clone(),
-        |(_, desired), current| u8::from(desired.name == current.name),
+        |(_, desired), current| (desired.name == current.name).then(Fit::default),
         |(_, desired), current| Desired::new(desired)?.update(current),
     )?;
     run.write(&models, found).await?;

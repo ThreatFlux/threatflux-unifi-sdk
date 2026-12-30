@@ -8,7 +8,7 @@ use crate::types::NetworkPurpose;
 
 use super::Run;
 use super::compare::Desired;
-use super::pairing::{closeness, match_records};
+use super::pairing::{Fit, match_records};
 use super::references::References;
 
 /// Whether a network is a LAN, the only kind that sync deletes. VPN and WAN
@@ -98,14 +98,15 @@ pub(super) async fn sync_networks(run: &mut Run<'_>) -> Result<(References, Vec<
         existing,
         &deletes,
         |network| network.id.clone(),
-        |(_, desired), current| {
+        |(config, desired), current| {
             let is_wan = |network: &Network| network.purpose == NetworkPurpose::Wan;
-            let common = [
+            let fit = Fit::named([
                 desired.vlan.is_some() && desired.vlan == current.vlan,
                 desired.subnet.is_some() && desired.subnet == current.subnet,
-            ];
+                config.networkgroup.is_some() && desired.networkgroup == current.networkgroup,
+            ]);
             let same = desired.name == current.name && is_wan(desired) == is_wan(current);
-            closeness(same, &common)
+            same.then_some(fit)
         },
         |(config, desired), current| desired_network(config, desired, current)?.update(current),
     )?;

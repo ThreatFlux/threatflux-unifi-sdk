@@ -173,6 +173,21 @@ async fn of_several_tunnels_of_one_name_the_address_decides() {
             let writes = write(site.clone(), offices(&[&address]), APPLY).await;
             let paths: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
             assert_eq!(paths, ["PUT rest/networkconf/s2"]);
+
+            // Nor does another one get them because a record without an address
+            // fits as it is.
+            let off = json!({ "enabled": false });
+            for config in [[&off, &address], [&address, &off]] {
+                let writes = write(site.clone(), offices(&config), APPLY).await;
+                assert_eq!(writes.len(), 2);
+                for (path, body) in writes {
+                    let is_first = path == "PUT rest/networkconf/s1";
+                    let address = if is_first { "203.0.113.1" } else { "203.0.113.2" };
+                    assert_eq!(body["ipsec_peer_ip"], address);
+                    assert_eq!(body["enabled"], !is_first);
+                    assert_eq!(body["x_ipsec_pre_shared_key"] == "new", !is_first);
+                }
+            }
         }
     }
 }

@@ -470,3 +470,28 @@ async fn it_does_not_matter_which_of_two_equal_rules_is_changed() {
         assert_eq!(write(site.clone(), config, options).await.len(), writes);
     }
 }
+
+#[tokio::test]
+async fn a_named_network_goes_before_one_that_fits_as_it_is() {
+    let network = |id: &str, vlan: u16| {
+        json!({ "_id": id, "name": "IoT", "purpose": "corporate", "vlan_enabled": true,
+                "vlan": vlan, "igmp_snooping": vlan == 30 })
+    };
+    let any = json!({ "name": "IoT", "purpose": "corporate", "igmp_snooping": true });
+    let named = json!({ "name": "IoT", "purpose": "corporate", "vlan": 30 });
+    let (first, second) = (network("a", 20), network("b", 30));
+    for networks in [[&first, &second], [&second, &first]] {
+        for config in [[&any, &named], [&named, &any]] {
+            let site = json!({ "networkconf": networks });
+            let writes = write(site, json!({ "networks": config }), APPLY).await;
+            assert_eq!(writes.len(), 2);
+            for (path, body) in writes {
+                let vlan = if path == "PUT rest/networkconf/a" { 20 } else { 30 };
+                assert_eq!(
+                    (&body["vlan"], &body["igmp_snooping"]),
+                    (&json!(vlan), &json!(vlan == 20))
+                );
+            }
+        }
+    }
+}

@@ -16,22 +16,36 @@ pub enum Found<T> {
     Changed { current: T, update: T },
 }
 
-/// The closeness of two records: 0 if they are no match. Of what else they have
-/// in common, the first counts more than all that follow.
-pub fn closeness(is_match: bool, common: &[bool]) -> u8 {
-    if !is_match {
-        return 0;
+/// How a record on the controller fits one of the config that it may be.
+#[derive(Clone, Copy, Default)]
+pub struct Fit {
+    /// What the config says about which record it means, and whether it is so. The
+    /// first counts more than all that follow.
+    named: [bool; NAMED],
+    /// Whether it is the better guess if nothing else decides.
+    likely: bool,
+}
+
+const NAMED: usize = 4;
+
+impl Fit {
+    pub fn named<const N: usize>(is_so: [bool; N]) -> Self {
+        let named = std::array::from_fn(|index| is_so.get(index).is_some_and(|is_so| *is_so));
+        Self { named, likely: false }
     }
-    common.iter().fold(1, |closeness, same| 2 * closeness + u8::from(*same))
+
+    pub const fn likely(self, likely: bool) -> Self {
+        Self { likely, ..self }
+    }
 }
 
 /// Pair the records of a config with those on the controller, one to one.
 ///
-/// `closeness` is 0 for two records that are no match, and higher for a better
-/// one, so what identifies a record belongs there. Names need not be unique, so of
-/// all ways to pair the records, this takes the one that is best as a whole: with
-/// the most pairs, then the most that need no update, then the closest, then the
-/// fewest whose update fails, and then the fewest changed fields.
+/// `fit` is `None` for two records that are no match. Names need not be unique, so
+/// of all ways to pair the records, this takes the one that is best as a whole:
+/// with the most pairs, then the most in which the record is the one that the
+/// config names, then the most that need no update, then the most that are likely,
+/// then the fewest whose update fails, and then the fewest changed fields.
 ///
 /// Fails if the update of a pair does, or if another way is as good but would
 /// leave the controller with other records. The second list holds the
@@ -43,7 +57,7 @@ pub fn match_records<D: Serialize, T: Serialize>(
     current: Vec<T>,
     deletes: impl Fn(&T) -> bool,
     reference: impl Fn(&T) -> Option<String>,
-    closeness: impl Fn(&D, &T) -> u8,
+    fit: impl Fn(&D, &T) -> Option<Fit>,
     update: impl Fn(&D, &T) -> Result<Option<T>>,
 ) -> Result<(Vec<Found<T>>, Vec<T>)> {
     let mut updates = Vec::new();
@@ -52,10 +66,9 @@ pub fn match_records<D: Serialize, T: Serialize>(
         let created = record_hash(None, desired)?;
         let mut candidates = Vec::new();
         for (column, current) in current.iter().enumerate() {
-            let closeness = closeness(desired, current);
-            if closeness > 0 {
+            if let Some(fit) = fit(desired, current) {
                 let update = update(desired, current);
-                let mut weight = weight(closeness, current, &update)?;
+                let mut weight = weight(fit, current, &update)?;
                 weight[OUTCOME] =
                     outcome(current, reference(current).as_deref(), &update, deletes(current))?
                         - created;
@@ -150,17 +163,20 @@ fn changed_fields<T: Serialize>(current: &T, update: &T) -> Result<i64> {
 
 /// How good a pair is. The first number counts most. The last one is the pair's
 /// [`outcome`], which only tells pairs apart that are as good.
-type Weight = [i64; 6];
+type Weight = [i64; NAMED + 6];
 
-const OUTCOME: usize = 5;
+const NOTHING: Weight = [0; NAMED + 6];
+const OUTCOME: usize = NAMED + 5;
 
-fn weight<T: Serialize>(closeness: u8, current: &T, update: &Result<Option<T>>) -> Result<Weight> {
+fn weight<T: Serialize>(fit: Fit, current: &T, update: &Result<Option<T>>) -> Result<Weight> {
     let changes = match update {
         Ok(Some(update)) => changed_fields(current, update)?,
         _ => 0,
     };
     let same = matches!(update, Ok(None));
-    Ok([1, same.into(), closeness.into(), update.is_ok().into(), -changes, 0])
+    let [first, second, third, fourth] = fit.named.map(i64::from);
+    let (likely, valid) = (fit.likely.into(), update.is_ok().into());
+    Ok([1, first, second, third, fourth, same.into(), likely, valid, -changes, 0])
 }
 
 /// The weight after one pair is given up for another.
@@ -238,7 +254,7 @@ impl Pairing {
 
     /// The weight of the pair that a row has.
     fn weight(&self, row: usize) -> Weight {
-        self.chosen[row].map_or([0; 6], |chosen| self.candidates[row][chosen].weight)
+        self.chosen[row].map_or(NOTHING, |chosen| self.candidates[row][chosen].weight)
     }
 
     /// Add a row. Others move to another column or give theirs up if that makes
@@ -250,7 +266,7 @@ impl Pairing {
 
         // The best way to each column, as in a search for the longest path.
         let mut steps: Vec<Option<Step>> = vec![None; self.holders.len()];
-        let mut open = VecDeque::from([(new, [0; 6])]);
+        let mut open = VecDeque::from([(new, NOTHING)]);
         while let Some((row, before)) = open.pop_front() {
             let given_up = self.weight(row);
             for (candidate, to) in self.candidates[row].iter().enumerate() {
@@ -267,13 +283,13 @@ impl Pairing {
         let mut best = None;
         for (column, step) in steps.iter().enumerate() {
             let Some(step) = step else { continue };
-            let lost = self.holders[column].map_or([0; 6], |holder| self.weight(holder));
-            let gain = exchange(step.gain, lost, [0; 6]);
+            let lost = self.holders[column].map_or(NOTHING, |holder| self.weight(holder));
+            let gain = exchange(step.gain, lost, NOTHING);
             if best.is_none_or(|(_, best)| best < gain) {
                 best = Some((column, gain));
             }
         }
-        let Some((column, _)) = best.filter(|(_, gain)| *gain > [0; 6]) else { return };
+        let Some((column, _)) = best.filter(|(_, gain)| *gain > NOTHING) else { return };
         if let Some(holder) = self.holders[column] {
             self.chosen[holder] = None;
         }
@@ -302,7 +318,7 @@ mod tests {
                 current.to_vec(),
                 |_| false,
                 |_| None,
-                |desired, current| u8::from(desired.0 == current.0),
+                |desired, current| (desired.0 == current.0).then(Fit::default),
                 |desired, current| Ok((desired.1 != current.1).then_some((current.0, desired.1))),
             )
             .unwrap();
@@ -336,7 +352,7 @@ mod tests {
                 current.chars().collect(),
                 |_| false,
                 |_| None,
-                |_, _| 1,
+                |_, _| Some(Fit::default()),
                 |[same, changed], current| {
                     if same.contains(*current) {
                         Ok(None)
@@ -380,7 +396,7 @@ mod tests {
     /// How records of the config compare with those on the controller, each of
     /// which is a number below 4.
     struct Tables {
-        closeness: [u8; 16],
+        fit: [Option<Fit>; 16],
         /// What an update makes of the record, or 4 if it fails.
         updated: [u8; 16],
         is_deleted: [bool; 4],
@@ -393,7 +409,13 @@ mod tests {
     impl Tables {
         fn random(random: &mut Random) -> Self {
             Self {
-                closeness: std::array::from_fn(|_| [0, 1, 1, 2][usize::from(random.below(4))]),
+                fit: std::array::from_fn(|_| match random.below(8) {
+                    0 | 1 => None,
+                    2 => Some(Fit::named([true])),
+                    3 => Some(Fit::named([false, true])),
+                    4 => Some(Fit::default().likely(true)),
+                    _ => Some(Fit::default()),
+                }),
                 updated: std::array::from_fn(|_| random.below(5)),
                 is_deleted: std::array::from_fn(|_| random.below(2) == 0),
                 have_references: random.below(2) == 0,
@@ -407,26 +429,27 @@ mod tests {
                 let mut kept = current.to_vec();
                 kept.retain(|(_, record)| !self.is_deleted[usize::from(*record)]);
                 kept.sort_unstable();
-                return ([0; 6], HashSet::from([kept]));
+                return (NOTHING, HashSet::from([kept]));
             };
             // Nothing is paired with the first one, so it is created.
-            let mut ways = vec![([0; 6], (0, 10 + first), self.best(others, current))];
+            let mut ways = vec![(NOTHING, (0, 10 + first), self.best(others, current))];
             for (column, (id, record)) in current.iter().enumerate() {
                 let index = usize::from(4 * first + record);
-                if self.closeness[index] > 0 {
+                if let Some(fit) = self.fit[index] {
                     let updated = self.updated[index];
                     let (same, valid) = (updated == *record, updated < 4);
                     let changes = if valid { (updated ^ record).count_ones().into() } else { 0 };
-                    let closeness = self.closeness[index].into();
-                    let weight = [1, same.into(), closeness, valid.into(), -changes, 0];
+                    let [one, two, ..] = fit.named.map(i64::from);
+                    let (same, likely, valid) = (same.into(), fit.likely.into(), valid.into());
+                    let weight = [1, one, two, 0, 0, same, likely, valid, -changes, 0];
                     let mut rest = current.to_vec();
                     rest.remove(column);
                     ways.push((weight, (*id, updated), self.best(others, &rest)));
                 }
             }
-            let mut best = ([-1; 6], HashSet::new());
+            let mut best = ([-1; NAMED + 6], HashSet::new());
             for (weight, record, (total, outcomes)) in ways {
-                let total = exchange(total, [0; 6], weight);
+                let total = exchange(total, NOTHING, weight);
                 if total > best.0 {
                     best = (total, HashSet::new());
                 }
@@ -456,7 +479,7 @@ mod tests {
                 current.iter().map(|(id, number)| record(*id, *number)).collect(),
                 is_deleted,
                 |record| self.have_references.then(|| record["id"].to_string()),
-                |desired, current| self.closeness[index(desired, current)],
+                |desired, current| self.fit[index(desired, current)],
                 |desired, current| match self.updated[index(desired, current)] {
                     4 => Err(UnifiError::InvalidInput("fails".to_string())),
                     updated => {
@@ -488,7 +511,7 @@ mod tests {
             let current: Vec<Kept> = ids.zip(current).collect();
             let (weight, outcomes) = tables.best(&desired, &current);
             let result = tables.sync(&desired, &current).map_err(|error| error.to_string());
-            if weight[0] > weight[3] {
+            if weight[0] > weight[7] {
                 assert!(result.unwrap_err().contains("fails"));
             } else if outcomes.len() > 1 {
                 assert!(result.unwrap_err().contains("is meant"));
