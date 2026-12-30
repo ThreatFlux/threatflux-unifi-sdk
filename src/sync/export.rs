@@ -182,7 +182,7 @@ fn export_firewall_groups(
 }
 
 /// Whether a field of a record that the model doesn't know has a value.
-fn is_set(value: Option<&Value>) -> bool {
+pub(super) fn is_set(value: Option<&Value>) -> bool {
     !matches!(value, None | Some(Value::Null | Value::Bool(false)))
         && value.and_then(Value::as_str) != Some("")
 }

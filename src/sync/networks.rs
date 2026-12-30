@@ -102,7 +102,10 @@ pub(super) async fn sync_networks(run: &mut Run<'_>) -> Result<(References, Vec<
         |(config, desired), current| {
             let is_wan = |network: &Network| network.purpose == NetworkPurpose::Wan;
             let fit = Fit::named([
-                desired.vlan.map(|_| desired.vlan == current.vlan),
+                // One that is stored may be switched off.
+                desired.vlan.map(|_| {
+                    (desired.vlan, desired.vlan_enabled) == (current.vlan, current.vlan_enabled)
+                }),
                 if_set(desired.subnet.as_deref(), current.subnet.as_deref(), is_same_host),
                 config.networkgroup.as_ref().map(|group| *group == current.networkgroup),
             ]);

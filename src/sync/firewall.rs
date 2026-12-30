@@ -11,7 +11,7 @@ use crate::types::{FirewallRuleset, OpenEnum};
 
 use super::compare::Desired;
 use super::export::{
-    describes_port_forward, describes_rule, describes_traffic_rule, limits_by_address,
+    describes_port_forward, describes_rule, describes_traffic_rule, is_set, limits_by_address,
 };
 use super::pairing::{Fit, Found, match_records};
 use super::references::References;
@@ -193,7 +193,7 @@ async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
                 Some(is_same_list(&desired.dst_port, &current.dst_port)),
                 Some(desired.protocol == current.protocol),
                 config.pfwd_interface.as_ref().map(|interface| *interface == current.interface),
-                if_set(desired.src.as_deref(), current.src.as_deref(), is_same_list),
+                if_set(desired.src.as_deref(), source_in_force(current), is_same_list),
             ]);
             (desired.name == current.name).then(|| fit.likely(describes_port_forward(current)))
         },
@@ -208,6 +208,21 @@ async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
 
     run.spare(&mut rest, &deletes)?;
     run.prune(rest).await
+}
+
+/// The source that a port forward takes connections from, as a config has it, or
+/// `None` if a firewall group limits it. What is stored may not be in force.
+fn source_in_force(forward: &PortForward) -> Option<&str> {
+    let field = |name| forward.extra.get(name);
+    if field("src_limiting_enabled").is_some_and(|enabled| enabled == false) {
+        return Some("any");
+    }
+    let has_type = is_set(field("src_limiting_type"));
+    let has_group = is_set(field("src_firewallgroup_id"));
+    if !limits_by_address(forward) || (has_group && !has_type) {
+        return None;
+    }
+    forward.src.as_deref().filter(|source| !source.is_empty()).or(Some("any"))
 }
 
 /// Set the switches that newer controllers have beside the source, so that they
