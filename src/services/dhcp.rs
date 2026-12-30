@@ -25,24 +25,17 @@ impl<'a> DhcpService<'a> {
     /// List all DHCP reservations (fixed IP assignments).
     #[instrument(skip(self))]
     pub async fn list_reservations(&self) -> Result<Vec<DhcpReservation>> {
-        let clients = self.reservation_records().await?;
+        let clients = self.client_records().await?;
         clients
             .into_iter()
+            .filter(has_reservation)
             .map(|client| serde_json::from_value(client).map_err(UnifiError::from))
             .collect()
     }
 
-    /// The records of the clients that have a reservation, with all fields.
-    pub(crate) async fn reservation_records(&self) -> Result<Vec<Value>> {
-        // The collection holds every known client, most without a fixed IP.
-        let mut clients: Vec<Value> = self.client.get("rest/user").await?;
-        clients.retain(|client| {
-            // One without an address reserves nothing. Any other value than a
-            // text is an error once the record is read as a reservation.
-            let address = &client["fixed_ip"];
-            client["use_fixedip"] == true && !address.is_null() && address != ""
-        });
-        Ok(clients)
+    /// The records of all known clients, most of which have no reservation.
+    pub(crate) async fn client_records(&self) -> Result<Vec<Value>> {
+        self.client.get("rest/user").await
     }
 
     /// Get reservations for a specific network.
@@ -171,6 +164,14 @@ impl<'a> DhcpService<'a> {
         let leases = self.list_leases().await?;
         Ok(leases.into_iter().find(|l| l.ip_address == ip))
     }
+}
+
+/// Whether the record of a client holds a reservation.
+pub(crate) fn has_reservation(client: &Value) -> bool {
+    // One without an address reserves nothing. Any other value than a text is an
+    // error once the record is read as a reservation.
+    let address = &client["fixed_ip"];
+    client["use_fixedip"] == true && !address.is_null() && address != ""
 }
 
 fn has_text(record: &Value, field: &str) -> bool {

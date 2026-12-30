@@ -232,3 +232,34 @@ async fn a_reservation_with_a_mac_address_in_another_spelling_is_the_same_one() 
         assert_eq!(write(protected, sections, PRUNE).await, []);
     }
 }
+
+#[tokio::test]
+async fn a_client_that_the_controller_has_twice_is_not_changed() {
+    let client =
+        |id: &str, mac: &str, fields: Value| with(json!({ "_id": id, "mac": mac }), &fields);
+    let fixed = |ip: &str| json!({ "use_fixedip": true, "fixed_ip": ip });
+    let kept = client("u1", MAC, fixed("192.0.2.4"));
+    let other = "AA-BB-CC-DD-EE-FF";
+    let wanted = |ip: &str| json!({ "dhcp_reservations": [{ "mac": MAC, "ip": ip }] });
+    // The second record may have a reservation of its own, or none.
+    for second in [client("u2", other, fixed("192.0.2.5")), client("u2", other, json!({}))] {
+        for user in [[&kept, &second], [&second, &kept]] {
+            let site = json!({ "user": user });
+            for (sections, options) in
+                [(wanted("192.0.2.4"), PRUNE), (wanted("192.0.2.6"), APPLY), (json!({}), PRUNE)]
+            {
+                let error = refuse_with(site.clone(), sections, options).await;
+                assert!(error.contains("more than one client"), "{error}");
+            }
+            // It is of no concern to a sync that leaves it alone.
+            let new = json!({ "mac": "aa:bb:cc:00:00:01", "ip": "192.0.2.7" });
+            let writes = write(site, json!({ "dhcp_reservations": [new] }), APPLY).await;
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].0, "POST rest/user");
+        }
+    }
+    let protected = |client: &Value| with(client.clone(), &json!({ "attr_no_delete": true }));
+    let second = client("u2", other, json!({}));
+    let site = json!({ "user": [protected(&kept), second] });
+    assert_eq!(write(site, json!({}), PRUNE).await, []);
+}

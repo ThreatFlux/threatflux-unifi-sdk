@@ -9,6 +9,7 @@ use crate::config::convert::{checked_mac, is_same_mac, normal_mac};
 use crate::config::schema::DhcpReservationConfig;
 use crate::error::{Result, UnifiError};
 use crate::models::DhcpReservation;
+use crate::services::dhcp::has_reservation;
 use crate::services::{ClientService, DhcpService};
 
 use super::compare::Desired;
@@ -23,8 +24,10 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &Referen
     if reservations.is_empty() && !run.options.prune {
         return Ok(());
     }
-    let (existing, protected) = existing_reservations(run.client).await?;
+    let existing = existing_reservations(run.client).await?;
     let models = reservation_models(reservations, networks)?;
+    existing.check_shared(&models, run.options.prune)?;
+    let Existing { reservations: existing, protected, .. } = existing;
     let deletes =
         run.deletes(|reservation: &DhcpReservation| !protected.contains(&reservation.name()));
     let (found, mut rest) = match_records(
@@ -38,36 +41,60 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &Referen
         |(_, desired), current| Desired::new(desired)?.without(&["mac"]).update(current),
     )?;
     for ((_, desired), found) in models.into_iter().zip(found) {
-        match found {
-            Found::Unchanged(current) => {
-                collect_references(current.to_stored()?, &mut run.in_use);
-            }
-            Found::Changed { current, update } => {
-                update_reservation(run, current.to_stored()?, &update).await?;
-            }
-            Found::Missing => create_reservation(run, desired).await?,
-        }
+        sync_reservation(run, desired, found).await?;
     }
     run.spare(&mut rest, &deletes)?;
     run.prune(rest).await
 }
 
-/// The reservations, and the MAC addresses of those that the controller marks
-/// as not deletable.
-async fn existing_reservations(
-    client: &UnifiClient,
-) -> Result<(Vec<DhcpReservation>, HashSet<String>)> {
-    let mut existing = Vec::new();
-    let mut protected = HashSet::new();
-    for record in DhcpService::new(client).reservation_records().await? {
+/// What the controller has.
+#[derive(Default)]
+struct Existing {
+    reservations: Vec<DhcpReservation>,
+    /// The MAC addresses of reservations that are marked as not deletable.
+    protected: HashSet<String>,
+    /// The MAC addresses that several clients have, with a reservation or not.
+    /// A write finds a client by its address, so it could change the wrong one.
+    shared: HashSet<String>,
+}
+
+impl Existing {
+    /// Fail if a sync may change the reservation of a client that is there more
+    /// than once.
+    fn check_shared<C>(&self, models: &[(C, DhcpReservation)], prune: bool) -> Result<()> {
+        let wanted = models.iter().map(|(_, model)| model.name());
+        let pruned = self.reservations.iter().filter(|_| prune).map(Record::name);
+        let mut changed = wanted.chain(pruned.filter(|mac| !self.protected.contains(mac)));
+        changed.find(|mac| self.shared.contains(mac)).map_or(Ok(()), |mac| {
+            Err(UnifiError::InvalidInput(format!(
+                "more than one client on the controller has the MAC address {mac}, so its \
+                 reservation can't be changed safely; remove the others there first"
+            )))
+        })
+    }
+}
+
+async fn existing_reservations(client: &UnifiClient) -> Result<Existing> {
+    let mut existing = Existing::default();
+    let mut macs = HashSet::new();
+    for record in DhcpService::new(client).client_records().await? {
+        if let Some(mac) = record["mac"].as_str() {
+            let mac = normal_mac(mac).unwrap_or_else(|| mac.to_lowercase());
+            if let Some(mac) = macs.replace(mac) {
+                existing.shared.insert(mac);
+            }
+        }
+        if !has_reservation(&record) {
+            continue;
+        }
         let is_protected = record["attr_no_delete"] == true;
         let reservation: DhcpReservation = serde_json::from_value(record)?;
         if is_protected {
-            protected.insert(reservation.name());
+            existing.protected.insert(reservation.name());
         }
-        existing.push(reservation);
+        existing.reservations.push(reservation);
     }
-    Ok((existing, protected))
+    Ok(existing)
 }
 
 fn reservation_models<'a>(
@@ -91,6 +118,23 @@ fn reservation_models<'a>(
         models.push((desired, model));
     }
     Ok(models)
+}
+
+async fn sync_reservation(
+    run: &mut Run<'_>,
+    desired: DhcpReservation,
+    found: Found<DhcpReservation>,
+) -> Result<()> {
+    match found {
+        Found::Unchanged(current) => {
+            collect_references(current.to_stored()?, &mut run.in_use);
+            Ok(())
+        }
+        Found::Changed { current, update } => {
+            update_reservation(run, current.to_stored()?, &update).await
+        }
+        Found::Missing => create_reservation(run, desired).await,
+    }
 }
 
 async fn update_reservation(
