@@ -271,11 +271,21 @@ async fn a_direct_change_of_a_client_that_is_there_twice_is_refused() {
     let client = |id: &str, mac: &str, ip: &str| json!({ "_id": id, "mac": mac, "use_fixedip": true, "fixed_ip": ip });
     let (first, second) = (client("u1", mac, "192.0.2.4"), client("u2", other, "192.0.2.5"));
     for user in [[&first, &second], [&second, &first]] {
-        for is_found_by_address in [true, false] {
-            let site = Site::new(json!({ "user": user })).await;
-            if is_found_by_address {
+        // What the list has, and what the controller finds by the address. One
+        // of the two is enough to see that there are two.
+        for (listed, found) in [
+            (json!(user), Some(json!([first]))),
+            (json!(user), Some(json!([]))),
+            (json!(user), None),
+            (json!([first]), Some(json!(user))),
+            (json!([second]), Some(json!(user))),
+            (json!([]), Some(json!(user))),
+            (json!([second]), Some(json!([first]))),
+        ] {
+            let site = Site::new(json!({ "user": listed })).await;
+            if let Some(found) = found {
                 let path = format!("{SITE}/stat/user/{mac}");
-                reply(&site.server, GET, path, envelope(json!([first]))).await;
+                reply(&site.server, GET, path, envelope(found)).await;
             }
             let connected = connect(&site.server).await;
             let (dhcp, clients) = (DhcpService::new(&connected), ClientService::new(&connected));

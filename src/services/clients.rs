@@ -57,25 +57,28 @@ impl<'a> ClientService<'a> {
 
     /// Look up a known client by MAC address.
     async fn find<T: DeserializeOwned>(&self, mac: &str) -> Result<Option<T>> {
+        let mut found = self.look_up(mac).await?;
+        if found.is_empty() {
+            // One that is stored in another spelling may not be found.
+            found = self.list_with(mac).await?;
+        }
+        Ok(found.into_iter().next().map(serde_json::from_value).transpose()?)
+    }
+
+    /// The records that the controller finds by a MAC address.
+    async fn look_up(&self, mac: &str) -> Result<Vec<Value>> {
         // Controllers store MAC addresses in lower case and with colons.
         let usual = normal_mac(mac).unwrap_or_else(|| mac.to_lowercase());
         let path = format!("stat/user/{}", path_segment(&usual)?);
-        let found = match self.client.get::<Vec<T>>(&path).await {
-            Ok(clients) => clients.into_iter().next(),
-            Err(UnifiError::NotFound(_)) => None,
+        match self.client.get(&path).await {
+            Err(UnifiError::NotFound(_)) => Ok(Vec::new()),
             Err(UnifiError::ApiError { message, .. })
                 if message.contains("api.err.UnknownUser") =>
             {
-                None
+                Ok(Vec::new())
             }
-            Err(error) => return Err(error),
-        };
-        if found.is_some() {
-            return Ok(found);
+            clients => clients,
         }
-        // One that is stored in another spelling may not be found by this one.
-        let client = self.list_with(mac).await?.into_iter().next();
-        Ok(client.map(serde_json::from_value).transpose()?)
     }
 
     /// The records that have a MAC address, in whatever spelling.
@@ -92,13 +95,12 @@ impl<'a> ClientService<'a> {
     /// Look up a known client to change it. Fails if several records have its MAC
     /// address, because the change could reach the wrong one.
     pub(crate) async fn find_to_change(&self, mac: &str) -> Result<Option<Value>> {
-        let found: Option<Value> = self.find(mac).await?;
-        if let Some(found) = &found
-            && self.list_with(mac).await?.iter().any(|other| other["_id"] != found["_id"])
-        {
+        let mut found = self.look_up(mac).await?;
+        found.extend(self.list_with(mac).await?);
+        if found.iter().any(|client| client["_id"] != found[0]["_id"]) {
             return Err(shared_mac(mac));
         }
-        Ok(found)
+        Ok(found.into_iter().next())
     }
 
     /// Change some fields of a known client.
