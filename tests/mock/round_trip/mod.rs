@@ -13,6 +13,7 @@ mod applying;
 mod exports;
 mod reservations;
 mod undo;
+mod vpns;
 
 const APPLY: SyncOptions = SyncOptions { dry_run: false, prune: false };
 const PRUNE: SyncOptions = SyncOptions { dry_run: false, prune: true };

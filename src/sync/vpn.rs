@@ -7,7 +7,8 @@ use crate::models::{DHCP_DNS_FIELDS, SiteVpn, WireGuardServer};
 use crate::services::VpnService;
 use crate::types::OpenEnum;
 
-use super::compare::{Desired, match_records};
+use super::compare::Desired;
+use super::pairing::match_records;
 use super::references::References;
 use super::{Run, deletable, list_if_wanted, record_id};
 
@@ -171,7 +172,11 @@ async fn sync_wireguard_peers(
     let (found, rest) = match_records(
         &models,
         existing,
-        |(_, desired), current| u8::from(desired.name == current.name),
+        // Names need not be unique, but the key is.
+        |(_, desired), current| {
+            let same_key = u8::from(desired.public_key == current.public_key);
+            if desired.name == current.name { 1 + same_key } else { 0 }
+        },
         |(config, desired), current| {
             let unmanaged: &[&str] =
                 if config.allowed_ips.is_empty() { &["allowed_ips"] } else { &[] };

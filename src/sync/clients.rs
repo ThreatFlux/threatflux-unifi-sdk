@@ -11,7 +11,8 @@ use crate::error::{Result, UnifiError};
 use crate::models::DhcpReservation;
 use crate::services::{ClientService, DhcpService};
 
-use super::compare::{Desired, Found, match_records};
+use super::compare::Desired;
+use super::pairing::{Found, match_records};
 use super::records::Record;
 use super::references::References;
 use super::rollback::{collect_references, undo_payload};

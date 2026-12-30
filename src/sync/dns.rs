@@ -9,7 +9,8 @@ use crate::models::DnsRecord;
 use crate::services::DnsService;
 use crate::types::OpenEnum;
 
-use super::compare::{Desired, match_records};
+use super::compare::Desired;
+use super::pairing::match_records;
 use super::rollback::{is_missing, undo_payload};
 use super::{ResourceKind, RollbackAction, Run, SyncAction, SyncChange, change, list_if_wanted};
 

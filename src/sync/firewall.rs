@@ -8,10 +8,11 @@ use crate::services::firewall::current_rule_index;
 use crate::services::{FirewallService, PortForwardService, TrafficService};
 use crate::types::{FirewallRuleset, OpenEnum};
 
-use super::compare::{Desired, Found, match_records};
+use super::compare::Desired;
 use super::export::{
     describes_port_forward, describes_rule, describes_traffic_rule, limits_by_address,
 };
+use super::pairing::{Found, match_records};
 use super::references::References;
 use super::{Run, deletable, list_if_wanted};
 

@@ -6,7 +6,8 @@ use crate::models::{DHCP_DNS_FIELDS, Network};
 use crate::services::NetworkService;
 use crate::types::NetworkPurpose;
 
-use super::compare::{Desired, match_records};
+use super::compare::Desired;
+use super::pairing::match_records;
 use super::references::References;
 use super::{Run, deletable};
 
