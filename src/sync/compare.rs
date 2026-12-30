@@ -79,8 +79,8 @@ pub enum Found<T> {
 ///
 /// Names need not be unique, so records that already match are paired first.
 /// `closeness` ranks the others: a higher number is a better match, and 0 is
-/// none. Fails if `update` does for a record that is the best match. The second
-/// list holds the controller's records that are left over.
+/// none. Among equal matches, one that can be updated is preferred, and it fails
+/// if none can. The second list holds the controller's records that are left over.
 pub fn match_records<D, T>(
     desired: &[D],
     current: Vec<T>,
@@ -93,17 +93,17 @@ pub fn match_records<D, T>(
             let closeness = closeness(desired, current);
             if closeness > 0 {
                 let update = update(desired, current);
-                let same = matches!(update, Ok(None));
-                candidates.push((same, closeness, row, column, update));
+                let rank = (matches!(update, Ok(None)), closeness, update.is_ok());
+                candidates.push((rank, row, column, update));
             }
         }
     }
     // The sort is stable, so equal matches keep the order of both lists.
-    candidates.sort_by_key(|(same, closeness, ..)| std::cmp::Reverse((*same, *closeness)));
+    candidates.sort_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
 
     let mut current: Vec<Option<T>> = current.into_iter().map(Some).collect();
     let mut found: Vec<Found<T>> = desired.iter().map(|_| Found::Missing).collect();
-    for (_, _, row, column, update) in candidates {
+    for (_, row, column, update) in candidates {
         if matches!(found[row], Found::Missing)
             && let Some(current) = current[column].take()
         {

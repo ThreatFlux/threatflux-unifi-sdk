@@ -77,15 +77,6 @@ async fn exported_wireguard_peers_apply_without_a_change() {
         round_trip(label, json!({ "networkconf": [server], "wireguard/users": [peer] })).await;
     }
 
-    let peer = |id: &str, fields: Value| {
-        let peer = json!({ "_id": id, "name": id, "public_key": id, "networkId": "wg",
-                           "interface_ip": "10.9.0.2", "allowed_ips": [] });
-        with(peer, &fields)
-    };
-    let peers = [peer("p1", json!({ "enabled": false })), peer("p2", json!({}))];
-    let site = json!({ "networkconf": [server], "wireguard/users": peers });
-    round_trip("a peer without the switch that another has", site).await;
-
     // A listed peer belongs to the server unless it names another one.
     let peers = [json!({}), json!({ "networkId": "" }), json!({ "networkId": "wg2" })];
     let peers: Vec<Value> = (0..)
@@ -102,6 +93,39 @@ async fn exported_wireguard_peers_apply_without_a_change() {
     let clients = config.vpn.unwrap().wireguard.unwrap().clients;
     let names: Vec<&str> = clients.iter().map(|client| client.name.as_str()).collect();
     assert_eq!(names, ["peer 0", "peer 1"]);
+}
+
+#[tokio::test]
+async fn a_peer_may_have_no_switch_where_another_has() {
+    let server = json!({ "_id": "wg", "name": "VPN", "enabled": true, "purpose": "remote-user-vpn",
+                         "vpn_type": "wireguard-server", "ip_subnet": "10.9.0.1/24" });
+    let peer = |id: &str, fields: Value| {
+        let peer = json!({ "_id": id, "name": id, "public_key": id, "networkId": "wg",
+                           "interface_ip": "10.9.0.2", "allowed_ips": [] });
+        with(peer, &fields)
+    };
+    let peers = [peer("p1", json!({ "enabled": false })), peer("p2", json!({}))];
+    let site = json!({ "networkconf": [server], "wireguard/users": peers });
+    round_trip("a peer without the switch that another has", site.clone()).await;
+    // Turning it off is refused, and turning the other one on is not.
+    let site = Site::new(site).await;
+    let client = connect(&site.server).await;
+    let (config, _) = export_with_warnings(&client).await.unwrap();
+    let with_enabled = |enabled: [bool; 2]| {
+        let mut config = config.clone();
+        let clients = &mut config.vpn.as_mut().unwrap().wireguard.as_mut().unwrap().clients;
+        for (client, enabled) in clients.iter_mut().zip(enabled) {
+            client.enabled = enabled;
+        }
+        config
+    };
+    let error = apply(&client, &with_enabled([false, false]), PRUNE).await.unwrap_err();
+    assert!(matches!(error, UnifiError::NotSupported(_)), "{error}");
+    assert_eq!(site.writes(), []);
+    apply(&client, &with_enabled([true, true]), PRUNE).await.unwrap();
+    let writes = site.writes();
+    let [(_, body)] = writes.as_slice() else { panic!("{writes:?}") };
+    assert_eq!((&body[0]["_id"], &body[0]["enabled"]), (&json!("p1"), &json!(true)));
 }
 
 #[tokio::test]

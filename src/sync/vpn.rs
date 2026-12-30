@@ -183,8 +183,9 @@ async fn sync_wireguard_peers(
             if desired.interface_ip.is_none() {
                 desired.interface_ip.clone_from(&current.interface_ip);
             }
-            // A peer without the switch is on, even if others have one.
-            if desired.enabled && !current.extra.contains_key("enabled") {
+            // A peer without the switch is on and can't be disabled, even if
+            // others have one.
+            if !current.extra.contains_key("enabled") {
                 desired.extra.remove("enabled");
             }
             updated_vpn(&desired, current, unmanaged)

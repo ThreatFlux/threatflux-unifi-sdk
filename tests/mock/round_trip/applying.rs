@@ -494,11 +494,15 @@ async fn an_openvpn_tunnel_takes_no_ipsec_settings() {
     let [ipsec, mut openvpn] =
         ["ipsec-vpn", "openvpn-vpn"].map(|vpn_type| site(vpn_type)["networkconf"][0].clone());
     openvpn["_id"] = "s0".into();
-    let both = json!({ "networkconf": [openvpn, ipsec] });
-    let writes = write(both.clone(), config(&address), APPLY).await;
-    let paths: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
-    assert_eq!(paths, ["PUT rest/networkconf/s1"]);
-    round_trip("two types of one name", both).await;
+    for both in [[&openvpn, &ipsec], [&ipsec, &openvpn]] {
+        let both = json!({ "networkconf": both });
+        for fields in [&address, &key] {
+            let writes = write(both.clone(), config(fields), APPLY).await;
+            let paths: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
+            assert_eq!(paths, ["PUT rest/networkconf/s1"], "{fields}");
+        }
+        round_trip("two types of one name", both).await;
+    }
 
     for (vpn_type, fields, field, value) in [
         ("openvpn-vpn", &json!({ "enabled": false }), "enabled", json!(false)),
