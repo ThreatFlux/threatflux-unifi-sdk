@@ -1,7 +1,7 @@
 //! The firewall groups, firewall rules, port forwards and traffic rules sections.
 
 use crate::config::convert::normal_mac;
-use crate::config::{FirewallRuleConfig, TrafficRuleConfig};
+use crate::config::{FirewallRuleConfig, PortForwardConfig, TrafficRuleConfig};
 use crate::error::{Result, UnifiError};
 use crate::models::traffic::TrafficSchedule;
 use crate::models::{FirewallGroup, FirewallRule, PortForward, TrafficRule};
@@ -111,6 +111,24 @@ fn desired_rule(
     ]))
 }
 
+/// Fails if the rule would keep a condition that a config can't hold, because it
+/// would match less than the config says.
+fn updated_rule(
+    config: &FirewallRuleConfig,
+    desired: &FirewallRule,
+    current: &FirewallRule,
+) -> Result<Option<FirewallRule>> {
+    let update = desired_rule(config, desired.clone(), current)?.update(current)?;
+    if describes_conditions(update.as_ref().unwrap_or(current)) {
+        return Ok(update);
+    }
+    Err(UnifiError::InvalidInput(format!(
+        "firewall rule {:?} has a condition on the controller that a config can't hold, such as an \
+         ICMP type, IPsec or a gateway address; remove it there or use another name",
+        config.name
+    )))
+}
+
 async fn sync_firewall_rules(
     run: &mut Run<'_>,
     networks: &References,
@@ -148,9 +166,7 @@ async fn sync_firewall_rules(
             let fit = Fit::named([same_index, same_source, Some(same_traffic)]);
             same.then(|| fit.likely(describes_rule(current)))
         },
-        |(config, desired), current| {
-            desired_rule(config, desired.clone(), current)?.update(current)
-        },
+        |(config, desired), current| updated_rule(config, desired, current),
     )?;
     run.write(&models, found).await?;
 
@@ -224,17 +240,33 @@ async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
             ]);
             (desired.name == current.name).then(|| fit.likely(describes_port_forward(current)))
         },
-        |(config, desired), current| {
-            let unmanaged: &[&str] =
-                if config.pfwd_interface.is_none() { &["pfwd_interface"] } else { &[] };
-            let desired = with_source_limit(desired.clone(), current);
-            Desired::new(&desired)?.without(unmanaged).update(current)
-        },
+        |(config, desired), current| updated_port_forward(config, desired, current),
     )?;
     run.write(&models, found).await?;
 
     run.spare(&mut rest, &deletes)?;
     run.prune(rest).await
+}
+
+/// Fails if the source that the config names would not be in force.
+fn updated_port_forward(
+    config: &PortForwardConfig,
+    desired: &PortForward,
+    current: &PortForward,
+) -> Result<Option<PortForward>> {
+    let unmanaged: &[&str] =
+        if config.pfwd_interface.is_none() { &["pfwd_interface"] } else { &[] };
+    let desired = with_source_limit(desired.clone(), current);
+    let update = Desired::new(&desired)?.without(unmanaged).update(current)?;
+    let source = source_in_force(update.as_ref().unwrap_or(current));
+    if if_set(desired.src.as_deref(), source, is_same_list) == Some(false) {
+        return Err(UnifiError::InvalidInput(format!(
+            "port forward {:?} has a firewall group as its source, which this API can't take away; \
+             remove it on the controller first",
+            config.name
+        )));
+    }
+    Ok(update)
 }
 
 /// The source that a port forward takes connections from, as a config has it, or

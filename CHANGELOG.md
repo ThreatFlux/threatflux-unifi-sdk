@@ -135,8 +135,10 @@ This file records changes that need more context than a commit subject.
   pruned, nor are records that the controller marks as not deletable.
 - A name that several networks or groups share is refused in a config file
   instead of being resolved to one of them. An export then writes the ID.
-- `sync` no longer turns a VPN of the same name into a LAN, or a rule for a
-  gateway address into one for its network.
+- `sync` no longer turns a VPN of the same name into a LAN.
+- `sync` refuses to change a firewall rule with a condition that a config can't
+  hold, such as an ICMP type or a gateway address, and a port forward whose
+  source is a firewall group that it can't take away.
 - Port forwards that are limited to nothing or to a firewall group, and rate
   limits without a rate, are refused. They were created without a limit.
 - MAC addresses with dashes or capitals match in config files.

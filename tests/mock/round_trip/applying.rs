@@ -82,25 +82,39 @@ async fn a_network_is_not_matched_with_a_vpn_or_a_wan() {
 }
 
 #[tokio::test]
-async fn a_rule_for_a_gateway_address_stays_one() {
-    let site = json!({
-        "networkconf": [lan(), { "_id": "iot", "name": "IoT", "purpose": "corporate" }],
-        "firewallrule": [rule(json!({
-            "src_networkconf_id": "lan", "src_networkconf_type": "ADDRv4",
-            "dst_networkconf_id": "lan", "dst_networkconf_type": "ADDRv4"
-        }))]
-    });
-    let sections = json!({ "firewall": { "lan_in": [{
-        "name": "r", "enabled": true, "logging": true, "src_network": "LAN", "dst_network": "IoT"
-    }] } });
-    let writes = write(site, sections, APPLY).await;
+async fn a_rule_with_a_condition_that_a_config_cannot_hold_is_not_changed() {
+    let gateway = json!({ "src_networkconf_id": "lan", "src_networkconf_type": "ADDRv4" });
+    let site = |fields: &Value| {
+        json!({
+            "networkconf": [lan(), { "_id": "iot", "name": "IoT", "purpose": "corporate" }],
+            "firewallrule": [rule(with(json!({ "protocol": "icmp" }), fields))]
+        })
+    };
+    let config = |network: &str, logging: bool| {
+        json!({ "firewall": { "lan_in": [{ "name": "r", "enabled": true, "logging": logging,
+            "action": "accept", "protocol": "icmp", "src_network": network }] } })
+    };
+    let whole = json!({ "src_networkconf_id": "lan", "src_networkconf_type": "NETv4" });
+    for fields in [
+        gateway.clone(),
+        with(whole.clone(), &json!({ "icmp_typename": "echo-request" })),
+        with(whole.clone(), &json!({ "ipsec": "match-ipsec" })),
+    ] {
+        // It matches less than the config says, also if nothing else differs.
+        for logging in [false, true] {
+            let error = refuse_with(site(&fields), config("LAN", logging), APPLY).await;
+            assert!(error.contains("can't hold"), "{error}");
+        }
+        // Nothing is said about it here.
+        assert_eq!(write(site(&fields), json!({}), APPLY).await, []);
+    }
+    assert_eq!(write(site(&whole), config("LAN", false), APPLY).await, []);
+
+    // Another network replaces the gateway address.
+    let writes = write(site(&gateway), config("IoT", false), APPLY).await;
     let body = &writes[0].1;
     assert_eq!(
         (&body["src_networkconf_id"], &body["src_networkconf_type"]),
-        (&json!("lan"), &json!("ADDRv4"))
-    );
-    assert_eq!(
-        (&body["dst_networkconf_id"], &body["dst_networkconf_type"]),
         (&json!("iot"), &json!("NETv4"))
     );
 }
@@ -374,6 +388,38 @@ async fn a_new_source_of_a_port_forward_is_in_force() {
     // Controllers without the switches are not sent any.
     let writes = write(forward(json!({ "src": "any" })), config(limited), APPLY).await;
     assert_eq!(writes[0].1.get("src_limiting_enabled"), None);
+}
+
+#[tokio::test]
+async fn a_firewall_group_that_would_still_limit_a_port_forward_is_refused() {
+    let limited = json!({ "limited": { "src_ip": "192.0.2.1" } });
+    for source in ["any", "192.0.2.1", ""] {
+        for (switches, sources) in [
+            (json!({}), vec![json!("any"), limited.clone()]),
+            // The type can be changed, but only to an address.
+            (json!({ "src_limiting_type": "firewall_group" }), vec![json!("any")]),
+        ] {
+            let forward = json!({ "_id": "f1", "name": "web", "enabled": true, "dst_port": "80",
+                "fwd": "10.0.0.2", "fwd_port": "80", "proto": "tcp", "pfwd_interface": "wan",
+                "src": source, "src_firewallgroup_id": "g1" });
+            let site = json!({ "portforward": [with(forward, &switches)] });
+            let config = |fields: Value| {
+                let forward = json!({ "name": "web", "enabled": true, "dst_port": "80",
+                    "fwd": "10.0.0.2", "fwd_port": "80", "proto": "tcp" });
+                json!({ "port_forward": [with(forward, &fields)] })
+            };
+            for wanted in sources {
+                let config = config(json!({ "src": wanted }));
+                let error = refuse_with(site.clone(), config, APPLY).await;
+                assert!(error.contains("firewall group"), "{error}");
+            }
+            // Without a source in the config, the group stays.
+            assert_eq!(write(site.clone(), config(json!({})), APPLY).await, []);
+            let writes = write(site, config(json!({ "log": true })), APPLY).await;
+            assert_eq!(writes[0].1["src_firewallgroup_id"], "g1");
+            assert_eq!(writes[0].1["src"], source);
+        }
+    }
 }
 
 /// A site-to-site VPN with a firewall rule for it.

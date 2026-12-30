@@ -187,6 +187,9 @@ A sync changes only settings that the file contains, with these rules:
 - If several rules or other records on the controller share a name, an entry
   updates the one that it matches as it is, or by what identifies it, such as a
   rule's index, ports or targets. A sync that would have to guess is refused.
+- An entry can't take over a firewall rule with a condition that the file can't
+  hold, which are an ICMP type, IPsec and a gateway address, nor set the `src` of
+  a port forward that a firewall group still limits. Such a sync is refused.
 - `networks` changes only LAN and WAN networks, never a VPN with the same name.
 - A network is tagged if `vlan` is set, unless `vlan_enabled` is `false`.
 - `dhcp.dns` takes up to four servers and replaces the whole list.
