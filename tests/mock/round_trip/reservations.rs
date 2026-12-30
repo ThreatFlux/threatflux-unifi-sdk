@@ -312,3 +312,69 @@ async fn a_direct_change_of_a_client_that_is_there_twice_is_refused() {
     let release = json!({ "use_fixedip": false });
     assert_eq!(site.writes(), [("PUT rest/user/u2".to_string(), release)]);
 }
+
+#[tokio::test]
+async fn an_undo_restores_what_only_one_record_of_a_client_has() {
+    let mac = "aa:bb:cc:00:00:01";
+    let network = |id: &str| json!({ "_id": id, "name": id, "purpose": "corporate" });
+    let bare = json!({ "_id": "u1", "mac": mac });
+    let named = with(bare.clone(), &json!({ "name": "Printer", "network_id": "LAN" }));
+    let fixed = json!({ "use_fixedip": true, "fixed_ip": "10.0.0.9" });
+    let reservation = json!({ "mac": mac, "ip": "10.0.0.4", "name": "New", "network": "Other" });
+    // The group after the reservation gets a reply that can't be read.
+    let sections = json!({ "dhcp_reservations": [reservation],
+                           "clients": { "groups": [{ "name": "garbled" }] } });
+    // The client has no reservation, or one that the list knows of.
+    for (listed, found, prior) in [
+        (named.clone(), bare.clone(), json!({ "use_fixedip": false })),
+        (bare.clone(), named.clone(), json!({ "use_fixedip": false })),
+        (with(named.clone(), &fixed), bare.clone(), fixed.clone()),
+        (with(bare, &fixed), named.clone(), fixed),
+    ] {
+        let collections =
+            json!({ "networkconf": [network("LAN"), network("Other")], "user": [listed] });
+        let site = Site::new(collections).await;
+        let path = format!("{SITE}/stat/user/{mac}");
+        reply(&site.server, GET, path, envelope(json!([found]))).await;
+        let client = connect(&site.server).await;
+        let mut report = SyncReport::default();
+        let config = load(sections.clone()).unwrap();
+        apply_into(&client, &config, APPLY, &mut report).await.unwrap_err();
+        let writes = site.writes();
+        assert_eq!((&*writes[0].0, &writes[0].1["name"]), ("PUT rest/user/u1", &json!("New")));
+
+        let _ = report.rollback(&client).await;
+        let writes = site.writes();
+        let (_, undo) = writes.iter().find(|(path, _)| path == "PUT rest/user/u1").unwrap();
+        assert_eq!((&undo["name"], &undo["network_id"]), (&json!("Printer"), &json!("LAN")));
+        for (field, value) in prior.as_object().unwrap() {
+            assert_eq!(&undo[field], value);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_client_whose_records_differ_is_not_changed() {
+    let mac = "aa:bb:cc:00:00:01";
+    let record = |fields: &Value| with(json!({ "_id": "u1", "mac": mac }), fields);
+    for (field, first, second) in [
+        ("name", json!("Printer"), json!("Scanner")),
+        ("name", json!("Printer"), json!("")),
+        ("network_id", json!("a"), json!("b")),
+        ("use_fixedip", json!(false), json!(true)),
+        ("fixed_ip", json!("10.0.0.8"), json!("10.0.0.9")),
+    ] {
+        for (listed, found) in [(&first, &second), (&second, &first)] {
+            let site = Site::new(json!({ "user": [record(&json!({ field: listed }))] })).await;
+            let path = format!("{SITE}/stat/user/{mac}");
+            let found = envelope(json!([record(&json!({ field: found }))]));
+            reply(&site.server, GET, path, found).await;
+            let client = connect(&site.server).await;
+            let reservation = json!({ "mac": mac, "ip": "10.0.0.4", "name": "New" });
+            let config = load(json!({ "dhcp_reservations": [reservation] })).unwrap();
+            let error = apply(&client, &config, APPLY).await.unwrap_err().to_string();
+            assert!(error.contains(&format!("more than one {field}")), "{error}");
+            assert_eq!(site.writes(), []);
+        }
+    }
+}

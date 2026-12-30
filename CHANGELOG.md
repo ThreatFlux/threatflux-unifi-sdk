@@ -145,6 +145,8 @@ This file records changes that need more context than a commit subject.
   an empty list of domains, addresses or regions are refused.
 - MAC addresses with dashes or capitals match, in config files and on the
   controller. A client that the controller has twice is not changed.
+- An undo of a DHCP reservation gives the client its earlier name and network
+  back, also if only one of the controller's two lookups returns them.
 - DNS settings are written only if they differ, and are planned, reported and
   rolled back.
 - A rollback refers to records that it creates again by their new ID, empties

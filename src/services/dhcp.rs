@@ -72,7 +72,7 @@ impl<'a> DhcpService<'a> {
     ) -> Result<DhcpReservation> {
         let clients = ClientService::new(self.client);
         let known = clients.find_to_change(&reservation.mac_address).await?;
-        let id = known.as_ref().map(client_id).transpose()?;
+        let id = known.first().map(client_id).transpose()?;
         self.write_reservation(reservation, id.as_deref()).await
     }
 

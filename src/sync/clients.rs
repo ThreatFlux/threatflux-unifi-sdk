@@ -17,7 +17,7 @@ use super::compare::Desired;
 use super::pairing::{Fit, Found, match_records};
 use super::records::Record;
 use super::references::References;
-use super::rollback::{collect_references, undo_payload};
+use super::rollback::collect_references;
 use super::{ResourceKind, RollbackAction, Run, SyncAction, change, record_change};
 
 pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &References) -> Result<()> {
@@ -127,45 +127,65 @@ async fn sync_reservation(
             collect_references(current.to_stored()?, &mut run.in_use);
             Ok(())
         }
-        Found::Changed { current, update } => {
-            update_reservation(run, current.to_stored()?, &update).await
-        }
-        Found::Missing => create_reservation(run, desired).await,
+        Found::Changed { update, .. } => change_client(run, SyncAction::Update, update).await,
+        Found::Missing => change_client(run, SyncAction::Create, desired).await,
     }
 }
 
-async fn update_reservation(
-    run: &mut Run<'_>,
-    current: Value,
-    update: &DhcpReservation,
-) -> Result<()> {
-    let id = client_id(&current)?;
-    let undo = undo_payload(current, update.to_stored()?);
-    write_reservation(run, SyncAction::Update, update, Some(id), Some(undo)).await
-}
-
-/// Reserve an address for a client that has none.
+/// Reserve an address for a client, or change the reservation it has.
 ///
-/// The client's record is read once. The write, its undo and the network that a
+/// The client's records are read once. The write, its undo and the network that a
 /// prune spares all follow from that, whatever happens to the client meanwhile.
-async fn create_reservation(run: &mut Run<'_>, mut desired: DhcpReservation) -> Result<()> {
-    let known = ClientService::new(run.client).find_to_change(&desired.mac_address).await?;
-    let id = known.as_ref().map(client_id).transpose()?;
+async fn change_client(
+    run: &mut Run<'_>,
+    action: SyncAction,
+    mut desired: DhcpReservation,
+) -> Result<()> {
+    let records = ClientService::new(run.client).find_to_change(&desired.mac_address).await?;
+    let Some(record) = records.first() else {
+        return write_reservation(run, action, &desired, None, None).await;
+    };
+    let id = client_id(record)?;
+    let known = known_fields(&desired, &records)?;
     if desired.network_id.is_none() {
         // Sent although it stays the same, so that it is the one spared.
-        let network = known.as_ref().and_then(|known| known["network_id"].as_str());
-        desired.network_id = network.filter(|id| !id.is_empty()).map(ToString::to_string);
+        let network = known["network_id"].as_str().filter(|id| !id.is_empty());
+        desired.network_id = network.map(ToString::to_string);
     }
-    let undo = known.map(|known| without_reservation(&desired, &known));
-    write_reservation(run, SyncAction::Create, &desired, id, undo).await
+    let undo = previous_fields(&desired, &known);
+    write_reservation(run, action, &desired, Some(id), Some(undo)).await
 }
 
-/// The fields that give a known client back what a new reservation changes.
-fn without_reservation(desired: &DhcpReservation, known: &Value) -> Value {
+/// What a client has in the fields that a reservation changes.
+///
+/// The controller may leave a field out of one record and not of another. Fails
+/// if two records differ, because an undo could then set the wrong value.
+fn known_fields(desired: &DhcpReservation, records: &[Value]) -> Result<Value> {
+    let mut known = json!({});
+    for field in ["name", "network_id", "use_fixedip", "fixed_ip"] {
+        if field == "name" && desired.name.is_none() {
+            continue;
+        }
+        let mut values = records.iter().map(|record| &record[field]).filter(|it| !it.is_null());
+        let Some(value) = values.next() else {
+            continue;
+        };
+        if values.any(|other| other != value) {
+            return Err(UnifiError::InvalidInput(format!(
+                "the controller gives more than one {field} for the client {}, so a change to it \
+                 couldn't be undone safely",
+                desired.name()
+            )));
+        }
+        known[field] = value.clone();
+    }
+    Ok(known)
+}
+
+/// The fields that give a known client back what a reservation changes.
+fn previous_fields(desired: &DhcpReservation, known: &Value) -> Value {
     // It may have got a reservation since the list was read.
-    let reserved =
-        known["use_fixedip"] == true && known["fixed_ip"].as_str().is_some_and(|ip| !ip.is_empty());
-    let mut fields = json!({ "mac": desired.name(), "use_fixedip": reserved });
+    let mut fields = json!({ "mac": desired.name(), "use_fixedip": has_reservation(known) });
     for (field, changes) in
         [("name", desired.name.is_some()), ("network_id", desired.network_id.is_some())]
     {

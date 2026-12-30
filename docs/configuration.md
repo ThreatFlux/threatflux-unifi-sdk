@@ -194,6 +194,8 @@ A sync changes only settings that the file contains, with these rules:
 - A network is tagged if `vlan` is set, unless `vlan_enabled` is `false`.
 - `dhcp.dns` takes up to four servers and replaces the whole list.
 - MAC addresses may use `:` or `-`.
+- A reservation can't be set for a client that the controller has more than once,
+  or whose name, network or address the controller gives in two ways.
 - A port forward's `limited` source needs `src_ip`. `src_firewallgroup` is
   refused, because no field of the controller is known for it.
 - `action: limit` needs `download_kbps`, `upload_kbps` or both.
