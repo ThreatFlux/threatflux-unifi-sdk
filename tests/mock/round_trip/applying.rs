@@ -459,3 +459,14 @@ async fn of_several_records_of_one_name_the_one_that_is_meant_is_updated() {
     ] } });
     changes_the_second("firewallrule", "rest/firewallrule", rules, config).await;
 }
+
+#[tokio::test]
+async fn it_does_not_matter_which_of_two_equal_rules_is_changed() {
+    let rules = ["a", "b"].map(|id| rule(json!({ "_id": id, "rule_index": 20_000 })));
+    let site = json!({ "firewallrule": rules });
+    for (enabled, options, writes) in [(false, APPLY, 1), (false, PRUNE, 2), (true, PRUNE, 1)] {
+        let rule = json!({ "name": "r", "action": "accept", "enabled": enabled });
+        let config = json!({ "firewall": { "lan_in": [rule] } });
+        assert_eq!(write(site.clone(), config, options).await.len(), writes);
+    }
+}

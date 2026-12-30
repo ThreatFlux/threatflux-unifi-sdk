@@ -8,7 +8,7 @@ use crate::client::UnifiClient;
 use crate::config::convert::{checked_mac, normal_mac};
 use crate::config::schema::DhcpReservationConfig;
 use crate::error::{Result, UnifiError};
-use crate::models::{ClientGroup, DhcpReservation};
+use crate::models::DhcpReservation;
 use crate::services::{ClientService, DhcpService};
 
 use super::compare::Desired;
@@ -31,6 +31,7 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &Referen
         &models,
         existing,
         &deletes,
+        |_| None,
         |(_, desired), current| {
             u8::from(desired.mac_address.eq_ignore_ascii_case(&current.mac_address))
         },
@@ -190,11 +191,11 @@ pub(super) async fn sync_client_groups(run: &mut Run<'_>) -> Result<()> {
     };
     let existing = ClientService::new(run.client).list_groups().await?;
     let models: Vec<_> = clients.groups.iter().map(|group| (group, group.to_model())).collect();
-    let deletes = run.deletes(|_: &ClientGroup| true);
     let (found, rest) = match_records(
         &models,
         existing,
-        &deletes,
+        run.deletes(|_| true),
+        |group| group.id.clone(),
         |(_, desired), current| u8::from(desired.name == current.name),
         |(_, desired), current| Desired::new(desired)?.update(current),
     )?;

@@ -40,6 +40,7 @@ async fn sync_firewall_groups(run: &mut Run<'_>) -> Result<(References, Vec<Fire
         &models,
         existing,
         &deletes,
+        |group| group.id.clone(),
         |(_, desired), current| {
             closeness(desired.name == current.name, &[desired.group_type == current.group_type])
         },
@@ -130,6 +131,7 @@ async fn sync_firewall_rules(
         &models,
         existing,
         &deletes,
+        |_| None,
         // An export leaves out what a config can't describe, so the others are
         // the better match here and below.
         |(config, desired), current| {
@@ -180,6 +182,7 @@ async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
         &models,
         existing,
         &deletes,
+        |_| None,
         |(_, desired), current| {
             let common = [
                 describes_port_forward(current),
@@ -233,6 +236,7 @@ async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References) -> Result<
         &models,
         existing,
         &deletes,
+        |_| None,
         |(_, desired), current| {
             let common = [
                 describes_traffic_rule(current),

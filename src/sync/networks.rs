@@ -97,6 +97,7 @@ pub(super) async fn sync_networks(run: &mut Run<'_>) -> Result<(References, Vec<
         &models,
         existing,
         &deletes,
+        |network| network.id.clone(),
         |(_, desired), current| {
             let is_wan = |network: &Network| network.purpose == NetworkPurpose::Wan;
             let common = [

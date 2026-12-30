@@ -185,9 +185,12 @@ async fn a_name_that_could_mean_several_tunnels_is_refused() {
     let [one, same, other] =
         [("s1", 1), ("s2", 1), ("s3", 2)].map(|(id, host)| vpn(id, &format!("203.0.113.{host}")));
     let (key, nothing) = (json!({ "psk": "new" }), json!({}));
+    // Two that are the same differ in the ID that others may refer to.
     let sites = [
         vec![&one, &other],
         vec![&other, &one],
+        vec![&one, &same],
+        vec![&same, &one],
         vec![&one, &same, &other],
         vec![&one, &other, &same],
         vec![&other, &one, &same],
@@ -205,11 +208,29 @@ async fn a_name_that_could_mean_several_tunnels_is_refused() {
         // Without prune, all stay as they are.
         assert_eq!(write(site, offices(&[&nothing]), APPLY).await, []);
     }
-    // It doesn't matter which one it is if they are the same.
-    let site = json!({ "networkconf": [one, same] });
-    for (config, options, writes) in
-        [(&key, APPLY, 1), (&key, PRUNE, 2), (&nothing, PRUNE, 1), (&nothing, APPLY, 0)]
-    {
-        assert_eq!(write(site.clone(), offices(&[config]), options).await.len(), writes);
+}
+
+#[tokio::test]
+async fn a_tunnel_that_a_rule_may_refer_to_is_not_replaced() {
+    let vpn = |id: &str, address: &str| {
+        with(office(id, "ipsec-vpn"), &json!({ "ipsec_peer_ip": address, "enabled": true }))
+    };
+    let [first, second] = [vpn("s1", "203.0.113.1"), vpn("s2", "203.0.113.2")];
+    let config = |address: &str, network: &str| {
+        let mut config = offices(&[&json!({ "remote_ip": address })]);
+        let rule = json!({ "name": "r", "action": "accept", "src_network": network });
+        config["firewall"] = json!({ "lan_in": [rule] });
+        config
+    };
+    for vpns in [[&first, &second], [&second, &first]] {
+        let site = json!({ "networkconf": vpns, "firewallrule": [] });
+        // Either could get the new address, and the other would be deleted.
+        for network in ["s1", "s2"] {
+            let error = refuse(site.clone(), config("203.0.113.3", network)).await;
+            assert!(error.contains("which one on the controller is meant"), "{error}");
+        }
+        let writes = write(site, config("203.0.113.2", "s2"), PRUNE).await;
+        let paths: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["POST rest/firewallrule", "DELETE rest/networkconf/s1"]);
     }
 }

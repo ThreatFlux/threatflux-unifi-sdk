@@ -3,7 +3,7 @@
 use crate::config::{SiteToSiteConfig, WireGuardConfig};
 use crate::error::{Result, UnifiError};
 use crate::models::vpn::VpnRecord;
-use crate::models::{DHCP_DNS_FIELDS, SiteVpn, WireGuardPeer, WireGuardServer};
+use crate::models::{DHCP_DNS_FIELDS, SiteVpn, WireGuardServer};
 use crate::services::VpnService;
 use crate::types::OpenEnum;
 
@@ -54,6 +54,7 @@ pub(super) async fn sync_site_vpns(
         &models,
         existing,
         &deletes,
+        |vpn| vpn.id.clone(),
         |(config, desired), current| {
             let same_type = desired.vpn_type == current.vpn_type;
             // A type that the config doesn't name says less than an address.
@@ -177,11 +178,11 @@ async fn sync_wireguard_peers(
         // Reject what the controller can't store before anything is written.
         peer.to_record()?;
     }
-    let deletes = run.deletes(|_: &WireGuardPeer| true);
     let (found, rest) = match_records(
         &models,
         existing,
-        &deletes,
+        run.deletes(|_| true),
+        |_| None,
         // Names need not be unique, but the key is.
         |(_, desired), current| {
             closeness(desired.name == current.name, &[desired.public_key == current.public_key])

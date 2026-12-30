@@ -36,25 +36,29 @@ pub fn closeness(is_match: bool, common: &[bool]) -> u8 {
 /// Fails if the update of a pair does, or if another way is as good but would
 /// leave the controller with other records. The second list holds the
 /// controller's records that are left over, of which the sync deletes those that
-/// `deletes` picks.
+/// `deletes` picks. `reference` is the ID that other records may refer to a record
+/// by, so it matters which of two that are the same has it.
 pub fn match_records<D: Serialize, T: Serialize>(
     desired: &[D],
     current: Vec<T>,
     deletes: impl Fn(&T) -> bool,
+    reference: impl Fn(&T) -> Option<String>,
     closeness: impl Fn(&D, &T) -> u8,
     update: impl Fn(&D, &T) -> Result<Option<T>>,
 ) -> Result<(Vec<Found<T>>, Vec<T>)> {
     let mut updates = Vec::new();
     let mut rows = Vec::new();
     for desired in desired {
-        let created = content_hash(desired)?;
+        let created = record_hash(None, desired)?;
         let mut candidates = Vec::new();
         for (column, current) in current.iter().enumerate() {
             let closeness = closeness(desired, current);
             if closeness > 0 {
                 let update = update(desired, current);
                 let mut weight = weight(closeness, current, &update)?;
-                weight[OUTCOME] = outcome(current, &update, deletes(current))? - created;
+                weight[OUTCOME] =
+                    outcome(current, reference(current).as_deref(), &update, deletes(current))?
+                        - created;
                 candidates.push(Candidate { column, weight, update: updates.len() });
                 updates.push(Some(update));
             }
@@ -113,25 +117,27 @@ fn ambiguous<T: Serialize>(record: &T) -> Result<UnifiError> {
 /// with its hash.
 fn outcome<T: Serialize>(
     current: &T,
+    reference: Option<&str>,
     update: &Result<Option<T>>,
     is_deleted_without: bool,
 ) -> Result<i64> {
-    let without = if is_deleted_without { 0 } else { content_hash(current)? };
+    let without = if is_deleted_without { 0 } else { record_hash(reference, current)? };
     let kept = match update {
         Ok(Some(update)) => update,
         _ => current,
     };
-    Ok(content_hash(kept)? - without)
+    Ok(record_hash(reference, kept)? - without)
 }
 
-/// A hash of a record without its IDs, small enough to add up many.
-fn content_hash<T: Serialize>(record: &T) -> Result<i64> {
+/// A hash of a record, small enough to add up many. Of its IDs, only the one that
+/// others may refer to counts.
+fn record_hash<T: Serialize>(reference: Option<&str>, record: &T) -> Result<i64> {
     let mut record = serde_json::to_value(record)?;
     if let Some(fields) = record.as_object_mut() {
         fields.retain(|field, _| !IDENTITY_FIELDS.contains(&field.as_str()));
     }
     let mut hasher = DefaultHasher::new();
-    record.to_string().hash(&mut hasher);
+    (reference, record.to_string()).hash(&mut hasher);
     Ok((hasher.finish() >> 16).cast_signed())
 }
 
@@ -295,6 +301,7 @@ mod tests {
                 desired,
                 current.to_vec(),
                 |_| false,
+                |_| None,
                 |desired, current| u8::from(desired.0 == current.0),
                 |desired, current| Ok((desired.1 != current.1).then_some((current.0, desired.1))),
             )
@@ -328,6 +335,7 @@ mod tests {
                 rows,
                 current.chars().collect(),
                 |_| false,
+                |_| None,
                 |_, _| 1,
                 |[same, changed], current| {
                     if same.contains(*current) {
@@ -376,7 +384,11 @@ mod tests {
         /// What an update makes of the record, or 4 if it fails.
         updated: [u8; 16],
         is_deleted: [bool; 4],
+        have_references: bool,
     }
+
+    /// A record with the ID that others may refer to it by, or 0.
+    type Kept = (u64, u8);
 
     impl Tables {
         fn random(random: &mut Random) -> Self {
@@ -384,21 +396,22 @@ mod tests {
                 closeness: std::array::from_fn(|_| [0, 1, 1, 2][usize::from(random.below(4))]),
                 updated: std::array::from_fn(|_| random.below(5)),
                 is_deleted: std::array::from_fn(|_| random.below(2) == 0),
+                have_references: random.below(2) == 0,
             }
         }
 
         /// The best sum of the weights, and all that can be on the controller
         /// after a sync that has it. Tries every way to pair the records.
-        fn best(&self, desired: &[u8], current: &[u8]) -> (Weight, HashSet<Vec<u8>>) {
+        fn best(&self, desired: &[u8], current: &[Kept]) -> (Weight, HashSet<Vec<Kept>>) {
             let Some((first, others)) = desired.split_first() else {
                 let mut kept = current.to_vec();
-                kept.retain(|record| !self.is_deleted[usize::from(*record)]);
+                kept.retain(|(_, record)| !self.is_deleted[usize::from(*record)]);
                 kept.sort_unstable();
                 return ([0; 6], HashSet::from([kept]));
             };
             // Nothing is paired with the first one, so it is created.
-            let mut ways = vec![([0; 6], 10 + first, self.best(others, current))];
-            for (column, record) in current.iter().enumerate() {
+            let mut ways = vec![([0; 6], (0, 10 + first), self.best(others, current))];
+            for (column, (id, record)) in current.iter().enumerate() {
                 let index = usize::from(4 * first + record);
                 if self.closeness[index] > 0 {
                     let updated = self.updated[index];
@@ -408,7 +421,7 @@ mod tests {
                     let weight = [1, same.into(), closeness, valid.into(), -changes, 0];
                     let mut rest = current.to_vec();
                     rest.remove(column);
-                    ways.push((weight, updated, self.best(others, &rest)));
+                    ways.push((weight, (*id, updated), self.best(others, &rest)));
                 }
             }
             let mut best = ([-1; 6], HashSet::new());
@@ -429,26 +442,35 @@ mod tests {
         }
 
         /// What is on the controller after a sync.
-        fn sync(&self, desired: &[u8], current: &[u8]) -> Result<Vec<u8>> {
-            let record = |number: &u8| json!({ "one": number & 1, "two": number & 2 });
-            let number =
-                |record: &Value| u8::from(record["one"] == 1) + 2 * u8::from(record["two"] == 2);
-            let (found, rest) = match_records(
+        fn sync(&self, desired: &[u8], current: &[Kept]) -> Result<Vec<Kept>> {
+            let record =
+                |id: u64, number: u8| json!({ "id": id, "one": number & 1, "two": number & 2 });
+            let kept = |record: &Value| -> Kept {
+                let number = u8::from(record["one"] == 1) + 2 * u8::from(record["two"] == 2);
+                (record["id"].as_u64().unwrap(), number)
+            };
+            let is_deleted = |record: &Value| self.is_deleted[usize::from(kept(record).1)];
+            let index = |desired: &u8, record: &Value| usize::from(4 * desired + kept(record).1);
+            let (found, mut rest) = match_records(
                 desired,
-                current.iter().map(record).collect(),
-                |record| self.is_deleted[usize::from(number(record))],
-                |desired, current| self.closeness[usize::from(4 * desired + number(current))],
-                |desired, current| match self.updated[usize::from(4 * desired + number(current))] {
+                current.iter().map(|(id, number)| record(*id, *number)).collect(),
+                is_deleted,
+                |record| self.have_references.then(|| record["id"].to_string()),
+                |desired, current| self.closeness[index(desired, current)],
+                |desired, current| match self.updated[index(desired, current)] {
                     4 => Err(UnifiError::InvalidInput("fails".to_string())),
-                    updated => Ok((updated != number(current)).then(|| record(&updated))),
+                    updated => {
+                        let (id, number) = kept(current);
+                        Ok((updated != number).then(|| record(id, updated)))
+                    }
                 },
             )?;
-            let kept = rest.iter().map(number).filter(|rest| !self.is_deleted[usize::from(*rest)]);
+            rest.retain(|record| !is_deleted(record));
             let found = found.iter().zip(desired).map(|(found, desired)| match found {
-                Found::Missing => 10 + desired,
-                Found::Unchanged(record) | Found::Changed { update: record, .. } => number(record),
+                Found::Missing => (0, 10 + desired),
+                Found::Unchanged(record) | Found::Changed { update: record, .. } => kept(record),
             });
-            let mut outcome: Vec<u8> = kept.chain(found).collect();
+            let mut outcome: Vec<Kept> = rest.iter().map(kept).chain(found).collect();
             outcome.sort_unstable();
             Ok(outcome)
         }
@@ -462,6 +484,8 @@ mod tests {
             let tables = Tables::random(&mut random);
             let [desired, current]: [Vec<u8>; 2] =
                 std::array::from_fn(|_| (0..random.below(5)).map(|_| random.below(4)).collect());
+            let ids = (1..).map(|id| if tables.have_references { id } else { 0 });
+            let current: Vec<Kept> = ids.zip(current).collect();
             let (weight, outcomes) = tables.best(&desired, &current);
             let result = tables.sync(&desired, &current).map_err(|error| error.to_string());
             if weight[0] > weight[3] {
