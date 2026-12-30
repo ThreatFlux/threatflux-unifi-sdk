@@ -10,6 +10,21 @@ use crate::error::{Result, UnifiError};
 use crate::models::client::{Client, ClientGroup, ClientStats};
 use crate::types::Timeframe;
 
+/// The ID of a client's record.
+pub(crate) fn client_id(record: &Value) -> Result<String> {
+    record["_id"].as_str().map(ToString::to_string).ok_or_else(|| {
+        UnifiError::InvalidResponse(format!("client {} was returned without an ID", record["mac"]))
+    })
+}
+
+/// The error for a client that the controller has more than once.
+pub(crate) fn shared_mac(mac: &str) -> UnifiError {
+    UnifiError::InvalidInput(format!(
+        "more than one client on the controller has the MAC address {mac}, so it can't be changed \
+         safely; remove the others there first"
+    ))
+}
+
 /// Service for managing connected clients.
 pub struct ClientService<'a> {
     client: &'a UnifiClient,
@@ -41,7 +56,7 @@ impl<'a> ClientService<'a> {
     }
 
     /// Look up a known client by MAC address.
-    pub(crate) async fn find<T: DeserializeOwned>(&self, mac: &str) -> Result<Option<T>> {
+    async fn find<T: DeserializeOwned>(&self, mac: &str) -> Result<Option<T>> {
         // Controllers store MAC addresses in lower case and with colons.
         let usual = normal_mac(mac).unwrap_or_else(|| mac.to_lowercase());
         let path = format!("stat/user/{}", path_segment(&usual)?);
@@ -59,25 +74,43 @@ impl<'a> ClientService<'a> {
             return Ok(found);
         }
         // One that is stored in another spelling may not be found by this one.
-        let clients: Vec<Value> = match self.client.get("rest/user").await {
-            Err(UnifiError::NotFound(_)) => return Ok(None),
+        let client = self.list_with(mac).await?.into_iter().next();
+        Ok(client.map(serde_json::from_value).transpose()?)
+    }
+
+    /// The records that have a MAC address, in whatever spelling.
+    async fn list_with(&self, mac: &str) -> Result<Vec<Value>> {
+        let mut clients: Vec<Value> = match self.client.get("rest/user").await {
+            Err(UnifiError::NotFound(_)) => Vec::new(),
             clients => clients?,
         };
-        let is_same =
-            |client: &Value| client["mac"].as_str().is_some_and(|other| is_same_mac(other, mac));
-        let client = clients.into_iter().find(is_same);
-        Ok(client.map(serde_json::from_value).transpose()?)
+        clients
+            .retain(|client| client["mac"].as_str().is_some_and(|other| is_same_mac(other, mac)));
+        Ok(clients)
+    }
+
+    /// Look up a known client to change it. Fails if several records have its MAC
+    /// address, because the change could reach the wrong one.
+    pub(crate) async fn find_to_change(&self, mac: &str) -> Result<Option<Value>> {
+        let found: Option<Value> = self.find(mac).await?;
+        if let Some(found) = &found
+            && self.list_with(mac).await?.iter().any(|other| other["_id"] != found["_id"])
+        {
+            return Err(shared_mac(mac));
+        }
+        Ok(found)
     }
 
     /// Change some fields of a known client.
     ///
     /// Records are updated by ID; the controller has no path for a MAC address.
-    pub(crate) async fn update_fields(&self, mac: &str, fields: &serde_json::Value) -> Result<()> {
-        let id = self.get(mac).await?.id.ok_or_else(|| {
-            UnifiError::InvalidResponse(format!("client {mac} was returned without an ID"))
-        })?;
-        let path = format!("rest/user/{}", path_segment(&id)?);
-        let _: serde_json::Value = self.client.put(&path, fields).await?;
+    pub(crate) async fn update_fields(&self, mac: &str, fields: &Value) -> Result<()> {
+        let client = self
+            .find_to_change(mac)
+            .await?
+            .ok_or_else(|| UnifiError::NotFound(format!("Client {mac} not found")))?;
+        let path = format!("rest/user/{}", path_segment(&client_id(&client)?)?);
+        let _: Value = self.client.put(&path, fields).await?;
         Ok(())
     }
 

@@ -144,8 +144,7 @@ This file records changes that need more context than a commit subject.
 - A traffic rule's schedule without a day, which left the days as they were, and
   an empty list of domains, addresses or regions are refused.
 - MAC addresses with dashes or capitals match, in config files and on the
-  controller. The reservation of a client that the controller has twice is not
-  changed.
+  controller. A client that the controller has twice is not changed.
 - DNS settings are written only if they differ, and are planned, reported and
   rolled back.
 - A rollback refers to records that it creates again by their new ID, empties

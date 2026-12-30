@@ -6,9 +6,9 @@ use tracing::instrument;
 use crate::client::{UnifiClient, path_segment, written};
 use crate::config::convert::{is_same_mac, normal_mac};
 use crate::error::{Result, UnifiError};
-use crate::models::client::Client;
 use crate::models::dhcp::{DhcpLease, DhcpReservation};
 use crate::services::ClientService;
+use crate::services::clients::client_id;
 
 /// Service for managing DHCP reservations and leases.
 pub struct DhcpService<'a> {
@@ -71,8 +71,8 @@ impl<'a> DhcpService<'a> {
         reservation: &DhcpReservation,
     ) -> Result<DhcpReservation> {
         let clients = ClientService::new(self.client);
-        let known = clients.find::<Client>(&reservation.mac_address).await?;
-        let id = known.and_then(|client| client.id);
+        let known = clients.find_to_change(&reservation.mac_address).await?;
+        let id = known.as_ref().map(client_id).transpose()?;
         self.write_reservation(reservation, id.as_deref()).await
     }
 

@@ -9,6 +9,7 @@ use crate::config::convert::{checked_mac, is_same_mac, normal_mac};
 use crate::config::schema::DhcpReservationConfig;
 use crate::error::{Result, UnifiError};
 use crate::models::DhcpReservation;
+use crate::services::clients::{client_id, shared_mac};
 use crate::services::dhcp::has_reservation;
 use crate::services::{ClientService, DhcpService};
 
@@ -65,12 +66,8 @@ impl Existing {
         let wanted = models.iter().map(|(_, model)| model.name());
         let pruned = self.reservations.iter().filter(|_| prune).map(Record::name);
         let mut changed = wanted.chain(pruned.filter(|mac| !self.protected.contains(mac)));
-        changed.find(|mac| self.shared.contains(mac)).map_or(Ok(()), |mac| {
-            Err(UnifiError::InvalidInput(format!(
-                "more than one client on the controller has the MAC address {mac}, so its \
-                 reservation can't be changed safely; remove the others there first"
-            )))
-        })
+        let shared = changed.find(|mac| self.shared.contains(mac));
+        shared.map_or(Ok(()), |mac| Err(shared_mac(&mac)))
     }
 }
 
@@ -152,7 +149,7 @@ async fn update_reservation(
 /// The client's record is read once. The write, its undo and the network that a
 /// prune spares all follow from that, whatever happens to the client meanwhile.
 async fn create_reservation(run: &mut Run<'_>, mut desired: DhcpReservation) -> Result<()> {
-    let known = ClientService::new(run.client).find::<Value>(&desired.mac_address).await?;
+    let known = ClientService::new(run.client).find_to_change(&desired.mac_address).await?;
     let id = known.as_ref().map(client_id).transpose()?;
     if desired.network_id.is_none() {
         // Sent although it stays the same, so that it is the one spared.
@@ -161,12 +158,6 @@ async fn create_reservation(run: &mut Run<'_>, mut desired: DhcpReservation) -> 
     }
     let undo = known.map(|known| without_reservation(&desired, &known));
     write_reservation(run, SyncAction::Create, &desired, id, undo).await
-}
-
-fn client_id(record: &Value) -> Result<String> {
-    record["_id"].as_str().map(ToString::to_string).ok_or_else(|| {
-        UnifiError::InvalidResponse(format!("client {} was returned without an ID", record["mac"]))
-    })
 }
 
 /// The fields that give a known client back what a new reservation changes.

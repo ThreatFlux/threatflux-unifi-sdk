@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use threatflux_unifi_sdk::services::{ClientService, DhcpService};
 use threatflux_unifi_sdk::sync::RollbackAction;
 
 #[tokio::test]
@@ -262,4 +263,42 @@ async fn a_client_that_the_controller_has_twice_is_not_changed() {
     let second = client("u2", other, json!({}));
     let site = json!({ "user": [protected(&kept), second] });
     assert_eq!(write(site, json!({}), PRUNE).await, []);
+}
+
+#[tokio::test]
+async fn a_direct_change_of_a_client_that_is_there_twice_is_refused() {
+    let (mac, other) = ("aa:bb:cc:00:00:01", "aa-bb-cc-00-00-01");
+    let client = |id: &str, mac: &str, ip: &str| json!({ "_id": id, "mac": mac, "use_fixedip": true, "fixed_ip": ip });
+    let (first, second) = (client("u1", mac, "192.0.2.4"), client("u2", other, "192.0.2.5"));
+    for user in [[&first, &second], [&second, &first]] {
+        for is_found_by_address in [true, false] {
+            let site = Site::new(json!({ "user": user })).await;
+            if is_found_by_address {
+                let path = format!("{SITE}/stat/user/{mac}");
+                reply(&site.server, GET, path, envelope(json!([first]))).await;
+            }
+            let connected = connect(&site.server).await;
+            let (dhcp, clients) = (DhcpService::new(&connected), ClientService::new(&connected));
+            for mac in [mac, other] {
+                for result in [
+                    dhcp.delete_reservation(mac).await,
+                    dhcp.update_reservation(mac, "192.0.2.6").await,
+                    dhcp.reserve_ip(mac, "192.0.2.6", None, None).await.map(drop),
+                    clients.remove_fixed_ip(mac).await,
+                    clients.set_name(mac, "x").await,
+                ] {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("more than one client"), "{error}");
+                }
+            }
+            assert_eq!(site.writes(), []);
+        }
+    }
+
+    // One in another spelling is found and changed.
+    let site = Site::new(json!({ "user": [second] })).await;
+    let connected = connect(&site.server).await;
+    DhcpService::new(&connected).delete_reservation(mac).await.unwrap();
+    let release = json!({ "use_fixedip": false });
+    assert_eq!(site.writes(), [("PUT rest/user/u2".to_string(), release)]);
 }
