@@ -11,6 +11,7 @@ use threatflux_unifi_sdk::sync::{
 
 mod applying;
 mod exports;
+mod reservations;
 mod undo;
 
 const APPLY: SyncOptions = SyncOptions { dry_run: false, prune: false };

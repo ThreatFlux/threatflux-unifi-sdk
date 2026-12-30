@@ -1,0 +1,160 @@
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use threatflux_unifi_sdk::sync::RollbackAction;
+
+#[tokio::test]
+async fn a_prune_spares_the_network_that_a_reservation_keeps() {
+    let network = |id: &str| json!({ "_id": id, "name": id, "purpose": "corporate" });
+    let new = "aa:bb:cc:00:00:01";
+    let client = |fields: Value| with(json!({ "_id": "u1", "network_id": "used" }), &fields);
+    let reserved = client(json!({ "mac": MAC, "use_fixedip": true, "fixed_ip": "10.0.0.4" }));
+    let known = client(json!({ "mac": new }));
+    // Unchanged, with another address, and new for a client that is known.
+    for (mac, ip, write) in [
+        (MAC, "10.0.0.4", None),
+        (MAC, "10.0.0.5", Some("PUT rest/user/u1")),
+        (new, "10.0.0.4", Some("PUT rest/user/u1")),
+    ] {
+        let user = if mac == MAC { json!([reserved]) } else { json!([]) };
+        let site =
+            Site::new(json!({ "networkconf": [network("used"), network("unused")], "user": user }))
+                .await;
+        reply(&site.server, GET, format!("{SITE}/stat/user/{new}"), envelope(json!([known]))).await;
+        let config = load(json!({ "dhcp_reservations": [{ "mac": mac, "ip": ip }] })).unwrap();
+        apply(&connect(&site.server).await, &config, PRUNE).await.unwrap();
+        let paths: Vec<String> = site.writes().into_iter().map(|(path, _)| path).collect();
+        let expected: Vec<_> =
+            write.into_iter().chain(["DELETE rest/networkconf/unused"]).collect();
+        assert_eq!(paths, expected, "{mac} {ip}");
+    }
+}
+
+#[tokio::test]
+async fn two_reservations_for_one_client_are_refused() {
+    let site = json!({ "user": [{ "_id": "u1", "mac": MAC, "use_fixedip": true,
+                                  "fixed_ip": "10.0.0.4" }] });
+    for other in [MAC, "AA:BB:CC:DD:EE:FF", "aa-bb-cc-dd-ee-ff", "AA-bb-CC-dd-EE-ff"] {
+        let sections = json!({ "dhcp_reservations": [
+            { "mac": MAC, "ip": "10.0.0.4" }, { "mac": other, "ip": "10.0.0.5" }
+        ] });
+        let error = refuse(site.clone(), sections).await;
+        assert!(error.contains(MAC), "{other}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn a_prune_spares_the_network_that_a_client_moves_to_meanwhile() {
+    let network = |id: &str| json!({ "_id": id, "name": id, "purpose": "corporate" });
+    let mac = "aa:bb:cc:00:00:01";
+    // The client is read `before` times in the one network, then in the other.
+    for before in 0..5 {
+        let site = Site::new(json!({ "networkconf": [network("a"), network("b")] })).await;
+        let reads = AtomicUsize::new(0);
+        site.server
+            .mock_async(move |when, then| {
+                when.method(GET).path(format!("{SITE}/stat/user/{mac}"));
+                then.respond_with(move |_| {
+                    let moved = reads.fetch_add(1, Ordering::SeqCst) >= before;
+                    let network = if moved { "b" } else { "a" };
+                    let client = json!([{ "_id": "u1", "mac": mac, "network_id": network }]);
+                    let body = envelope(client).to_string();
+                    HttpMockResponse::builder().status(200).body(body).build()
+                });
+            })
+            .await;
+        let config = load(json!({ "dhcp_reservations": [{ "mac": mac, "ip": "10.0.0.4" }] }));
+        let client = connect(&site.server).await;
+        let report = apply(&client, &config.unwrap(), PRUNE).await.unwrap();
+        let writes = site.writes();
+        assert_eq!(writes[0].0, "PUT rest/user/u1");
+        let (kept, other) = if writes[0].1["network_id"] == "a" { ("a", "b") } else { ("b", "a") };
+        assert_eq!(writes[0].1["network_id"], kept);
+        let deleted: Vec<&str> = writes[1..].iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(deleted, [format!("DELETE rest/networkconf/{other}")], "{before}");
+        // The undo comes from the same record.
+        let RollbackAction::Upsert { payload, .. } = &report.rollback[0] else {
+            panic!("{report:?}");
+        };
+        let undo = json!({ "mac": mac, "use_fixedip": false, "network_id": kept });
+        assert_eq!(payload, &undo, "{before}");
+    }
+}
+
+#[tokio::test]
+async fn a_network_that_a_reply_assigns_is_spared_and_undone() {
+    let network = |id: &str| json!({ "_id": id, "name": id, "purpose": "corporate" });
+    let reserved = |fields: Value| {
+        let client = json!({ "_id": "u1", "mac": MAC, "name": "Old", "use_fixedip": true,
+                             "fixed_ip": "10.0.0.9" });
+        json!([with(client, &fields)])
+    };
+    for (user, ip, prior) in [
+        (json!([]), None, ""),
+        (reserved(json!({})), Some("10.0.0.9"), ""),
+        (reserved(json!({ "network_id": "old" })), Some("10.0.0.9"), "old"),
+    ] {
+        // The second reply can't be read, so the network may be another one.
+        for name in ["moved", "garbled"] {
+            let site = Site::new(json!({
+                "networkconf": [network("moved"), network("old")], "user": user
+            }))
+            .await;
+            let client = connect(&site.server).await;
+            let config = load(json!({
+                "dhcp_reservations": [{ "mac": MAC, "ip": "10.0.0.4", "name": name }]
+            }));
+            let mut report = SyncReport::default();
+            let result = apply_into(&client, &config.unwrap(), PRUNE, &mut report).await;
+            assert_eq!(result.is_ok(), name == "moved", "{result:?}");
+            let writes = site.writes();
+            assert_eq!(writes[0].0, "PUT rest/user/u1");
+            assert!(writes.iter().all(|(path, _)| !path.contains("networkconf/moved")));
+
+            report.rollback(&client).await.unwrap();
+            let writes = site.writes();
+            let (path, undo) = writes.last().unwrap();
+            assert_eq!(path, "PUT rest/user/u1");
+            assert_eq!(undo["name"], "Old");
+            assert_eq!(undo["fixed_ip"].as_str(), ip);
+            assert_eq!(undo["use_fixedip"], ip.is_some());
+            assert_eq!(undo["network_id"], prior, "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_reservation_with_an_unreadable_reply_is_undone_by_its_address() {
+    let mac = "aa:bb:cc:00:00:01";
+    let site = Site::new(json!({})).await;
+    let client = connect(&site.server).await;
+    let config = load(json!({
+        "dhcp_reservations": [{ "name": "unread", "mac": mac, "ip": "10.0.0.4" }]
+    }))
+    .unwrap();
+    let mut report = SyncReport::default();
+    let error = apply_into(&client, &config, APPLY, &mut report).await.unwrap_err();
+    assert!(matches!(error, UnifiError::UnreadableReply(_)), "{error}");
+    assert_eq!(site.writes()[0].0, "POST rest/user");
+
+    let made = envelope(json!([{ "_id": "u1", "mac": mac }]));
+    reply(&site.server, GET, format!("{SITE}/stat/user/{mac}"), made).await;
+    report.rollback(&client).await.unwrap();
+    let undo = json!({ "use_fixedip": false });
+    assert_eq!(site.writes(), [("PUT rest/user/u1".to_string(), undo)]);
+}
+
+#[tokio::test]
+async fn an_undo_keeps_a_reservation_that_was_made_in_the_meantime() {
+    let mac = "aa:bb:cc:00:00:01";
+    let site = Site::new(json!({})).await;
+    let known = json!({ "_id": "u1", "mac": mac, "use_fixedip": true, "fixed_ip": "10.0.0.9" });
+    reply(&site.server, GET, format!("{SITE}/stat/user/{mac}"), envelope(json!([known]))).await;
+    let client = connect(&site.server).await;
+    let config = load(json!({ "dhcp_reservations": [{ "mac": mac, "ip": "10.0.0.4" }] })).unwrap();
+    let report = apply(&client, &config, APPLY).await.unwrap();
+    report.rollback(&client).await.unwrap();
+    let writes = site.writes();
+    let addresses: Vec<_> = writes.iter().map(|(_, body)| &body["fixed_ip"]).collect();
+    assert_eq!(addresses, ["10.0.0.4", "10.0.0.9"]);
+    assert_eq!(writes[1].1["use_fixedip"], true);
+}

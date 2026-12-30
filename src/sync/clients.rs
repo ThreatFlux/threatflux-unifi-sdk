@@ -84,14 +84,13 @@ async fn update_reservation(
 /// prune spares all follow from that, whatever happens to the client meanwhile.
 async fn create_reservation(run: &mut Run<'_>, mut desired: DhcpReservation) -> Result<()> {
     let known = ClientService::new(run.client).find::<Value>(&desired.mac_address).await?;
-    let undo = known.as_ref().map(|known| without_reservation(&desired, known));
     let id = known.as_ref().map(client_id).transpose()?;
-    let known = known.unwrap_or_default();
     if desired.network_id.is_none() {
         // Sent although it stays the same, so that it is the one spared.
-        desired.network_id =
-            known["network_id"].as_str().filter(|id| !id.is_empty()).map(ToString::to_string);
+        let network = known.as_ref().and_then(|known| known["network_id"].as_str());
+        desired.network_id = network.filter(|id| !id.is_empty()).map(ToString::to_string);
     }
+    let undo = known.map(|known| without_reservation(&desired, &known));
     write_reservation(run, SyncAction::Create, &desired, id, undo).await
 }
 
@@ -137,11 +136,28 @@ async fn write_reservation(
     collect_references(reservation.to_stored()?, &mut run.in_use);
     let service = DhcpService::new(run.client);
     let write = service.write_reservation(reservation, id.as_deref());
-    // The controller may say that the client is in another network by now.
-    if let Some(stored) = run.make(record_change(action, reservation), undo, write).await? {
+    let result = run.make(record_change(action, reservation), undo, write).await;
+    // The controller may have put the client in a network that wasn't asked for.
+    let assigned = match &result {
+        Ok(Some(stored)) => stored.network_id.as_ref().is_some_and(|id| !id.is_empty()),
+        Err(error) => matches!(error, UnifiError::UnreadableReply(_)),
+        Ok(None) => false,
+    };
+    if assigned && let Some(undo) = run.report.rollback.last_mut() {
+        restore_unset_network(undo);
+    }
+    if let Some(stored) = result? {
         collect_references(stored.to_stored()?, &mut run.in_use);
     }
     Ok(())
+}
+
+/// Take the client out of its network again, if the undo names none because it
+/// had none.
+fn restore_unset_network(undo: &mut RollbackAction) {
+    if let RollbackAction::Upsert { payload: Value::Object(fields), .. } = undo {
+        fields.entry("network_id").or_insert_with(|| "".into());
+    }
 }
 
 pub(super) async fn sync_client_groups(run: &mut Run<'_>) -> Result<()> {
