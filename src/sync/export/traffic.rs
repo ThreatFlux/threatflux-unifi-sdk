@@ -11,7 +11,7 @@ use crate::models::traffic::TrafficSchedule;
 use crate::types::OpenEnum;
 
 use super::{References, skipped};
-use crate::sync::spelling::are_same_hosts;
+use crate::sync::spelling::{are_same_hosts, is_same_mac};
 
 pub(super) fn export_traffic_rules(
     rules: &[TrafficRule],
@@ -76,6 +76,20 @@ fn target_devices_config(rule: &TrafficRule, networks: &References) -> Option<Ta
         }
         ("CLIENT", _, Some(mac)) => Some(TargetDevicesConfig::Client { mac: mac.clone() }),
         _ => None,
+    }
+}
+
+/// Whether a traffic rule is for the devices that the config's rule names. Only
+/// the fields for the type of its target count.
+pub(in crate::sync) fn has_same_devices(desired: &TrafficRule, rule: &TrafficRule) -> bool {
+    use TargetDevicesConfig::{AllClients, Client, Network};
+
+    let devices = |rule| target_devices_config(rule, &References::to_networks(&[]));
+    match (devices(desired), devices(rule)) {
+        (Some(AllClients), Some(AllClients)) => true,
+        (Some(Network { network: id }), Some(Network { network: other })) => id == other,
+        (Some(Client { mac }), Some(Client { mac: other })) => is_same_mac(&mac, &other),
+        _ => false,
     }
 }
 

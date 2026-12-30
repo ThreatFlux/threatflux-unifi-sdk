@@ -28,7 +28,7 @@ use crate::services::{
 use crate::types::{DnsFilterLevel, FirewallRuleset, OpenEnum};
 
 use self::traffic::export_traffic_rules;
-pub(super) use self::traffic::{describes_traffic_rule, has_same_targets};
+pub(super) use self::traffic::{describes_traffic_rule, has_same_devices, has_same_targets};
 use super::dns::{dns_filtering, dns_settings, dns_upstream};
 use super::networks::{dhcp_dns, in_section};
 use super::record_id;

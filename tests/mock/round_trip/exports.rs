@@ -274,3 +274,48 @@ async fn a_name_that_two_records_have_is_exported_as_an_id() {
         }
     }
 }
+
+#[tokio::test]
+async fn an_exported_traffic_rule_is_not_taken_for_one_that_was_left_out() {
+    let devices = |id: &str, target: &str, network: &str, mac: &str| {
+        let target = json!({ "type": target, "network_id": network, "client_mac": mac });
+        json!({ "_id": id, "target_devices": [target] })
+    };
+    for (stored, plain) in [
+        (devices("a", "ALL_CLIENTS", "", ""), devices("b", "ALL_CLIENTS", "", "")),
+        (devices("a", "ALL_CLIENTS", "old", MAC), json!({ "_id": "b" })),
+        (devices("a", "NETWORK", "lan", MAC), devices("b", "NETWORK", "lan", "")),
+        (devices("a", "CLIENT", "old", MAC), devices("b", "CLIENT", "", "AA-BB-CC-DD-EE-FF")),
+    ] {
+        // A config can't hold this schedule, so only the first is exported.
+        let schedule = json!({ "schedule": { "mode": "CUSTOM", "date_start": "2026-01-01" } });
+        let rules = [traffic_rule(stored.clone()), traffic_rule(with(plain, &schedule))];
+        for rules in [[&rules[0], &rules[1]], [&rules[1], &rules[0]]] {
+            let site = json!({ "networkconf": [lan()], "trafficrules": rules });
+            let (config, warnings) = round_trip(&stored.to_string(), site).await;
+            assert_eq!((config.traffic_rules.len(), warnings.len()), (1, 1), "{stored}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_address_without_an_ip_version_applies_without_a_change() {
+    let address = |address: &str, version: Value| json!({ "ip_or_subnet": address, "ip_version": version, "label": "kept" });
+    for version in [json!(null), json!(""), json!("V4"), json!("v4")] {
+        let bare = json!({ "ip_or_subnet": "10.0.0.2", "label": "kept" });
+        let addresses = json!([address("10.0.0.1", version), bare]);
+        let rule = traffic_rule(json!({ "matching_target": "IP", "ip_addresses": addresses }));
+        let site = json!({ "trafficrules": [rule] });
+        let (config, _) = round_trip(&addresses.to_string(), site.clone()).await;
+        assert_eq!(config.traffic_rules.len(), 1);
+
+        // They also stay as they are if the rule has another change.
+        let config = json!({ "traffic_rules": [{ "description": "t", "enabled": false,
+            "action": "block", "target_devices": "all_clients",
+            "matching_target": { "ip_address": { "addresses": ["10.0.0.3", "10.0.0.2"] } } }] });
+        let writes = write(site, config, APPLY).await;
+        let written = &writes[0].1["ip_addresses"];
+        assert_eq!(written[0]["ip_version"], "v4");
+        assert_eq!(written[1]["label"], "kept");
+    }
+}

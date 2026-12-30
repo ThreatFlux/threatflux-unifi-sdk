@@ -164,11 +164,13 @@ async fn round_trip(label: &str, collections: Value) -> (UnifiDeclarativeConfig,
     let (config, warnings) = export_with_warnings(&client).await.unwrap();
     let yaml = serde_saphyr::to_string(&config).unwrap();
     let loaded = parse_yaml(&yaml).unwrap_or_else(|error| panic!("{label}: {error}\n{yaml}"));
-    let report = apply(&client, &loaded, PRUNE)
-        .await
-        .unwrap_or_else(|error| panic!("{label}: {error}\n{yaml}"));
-    assert!(report.changes.is_empty(), "{label}: {:?}\n{yaml}", report.changes);
-    assert_eq!(site.writes(), [], "{label}");
+    for options in [APPLY, PRUNE] {
+        let report = apply(&client, &loaded, options)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: {error}\n{yaml}"));
+        assert!(report.changes.is_empty(), "{label}: {:?}\n{yaml}", report.changes);
+        assert_eq!(site.writes(), [], "{label}");
+    }
     (config, warnings)
 }
 

@@ -1,9 +1,8 @@
 //! The firewall groups, firewall rules, port forwards and traffic rules sections.
 
-use crate::config::convert::normal_mac;
 use crate::config::{FirewallRuleConfig, PortForwardConfig, TrafficRuleConfig};
 use crate::error::{Result, UnifiError};
-use crate::models::traffic::TrafficSchedule;
+use crate::models::traffic::{TrafficAddress, TrafficSchedule};
 use crate::models::{FirewallGroup, FirewallRule, PortForward, TrafficRule};
 use crate::services::firewall::current_rule_index;
 use crate::services::{FirewallService, PortForwardService, TrafficService};
@@ -12,7 +11,7 @@ use crate::types::{FirewallRuleset, OpenEnum};
 use super::compare::Desired;
 use super::export::{
     describes_conditions, describes_port_forward, describes_rule, describes_traffic_rule,
-    has_same_targets, is_set, limits_by_address,
+    has_same_devices, has_same_targets, is_set, limits_by_address,
 };
 use super::pairing::{Fit, Found, match_records};
 use super::references::References;
@@ -321,7 +320,7 @@ async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References) -> Result<
             let fit = Fit::named([
                 Some(desired.matching_target == current.matching_target),
                 has_same_targets(desired, current),
-                Some(have_same_devices(desired, current)),
+                Some(has_same_devices(desired, current)),
             ]);
             let is_match = desired.description == current.description;
             is_match.then(|| fit.likely(describes_traffic_rule(current)))
@@ -343,21 +342,6 @@ async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References) -> Result<
     run.prune(rest).await
 }
 
-/// Whether two traffic rules are for the same devices.
-fn have_same_devices(one: &TrafficRule, other: &TrafficRule) -> bool {
-    let devices = |rule: &TrafficRule| -> Vec<_> {
-        let mac = |mac: &String| normal_mac(mac).unwrap_or_else(|| mac.clone());
-        let targets = rule.target_devices.iter();
-        targets
-            .map(|target| {
-                let client = target.client_mac.as_ref().map(mac);
-                (target.target_type.clone(), target.network_id.clone(), client)
-            })
-            .collect()
-    };
-    devices(one) == devices(other)
-}
-
 /// The targets of a traffic rule that have a list, with its field.
 const TARGET_LISTS: [(&str, &str); 5] = [
     ("APP", "app_ids"),
@@ -366,6 +350,24 @@ const TARGET_LISTS: [(&str, &str); 5] = [
     ("IP", "ip_addresses"),
     ("REGION", "regions"),
 ];
+
+/// Leave the IP version of an address as it is stored, which may be not at all,
+/// because the address says which it is.
+fn keep_address_versions(desired: &mut TrafficRule, current: &TrafficRule) {
+    let stored = &current.ip_addresses;
+    for (index, address) in desired.ip_addresses.iter_mut().enumerate() {
+        let is_same = |other: &&TrafficAddress| {
+            let version = other.ip_version.as_deref().unwrap_or_default();
+            let given = address.ip_version.as_deref().unwrap_or_default();
+            other.ip_or_subnet == address.ip_or_subnet
+                && (version.is_empty() || version.eq_ignore_ascii_case(given))
+        };
+        let same = stored.get(index).filter(is_same).or_else(|| stored.iter().find(is_same));
+        if let Some(same) = same {
+            address.ip_version.clone_from(&same.ip_version);
+        }
+    }
+}
 
 fn traffic_rule_update(
     config: &TrafficRuleConfig,
@@ -386,6 +388,7 @@ fn traffic_rule_update(
     // A config can't hold ranges, so they would match more than it says.
     let cleared: &[&str] = if desired.matching_target == "IP" { &["ip_ranges"] } else { &[] };
     let mut desired = desired.clone();
+    keep_address_versions(&mut desired, current);
     if desired.bandwidth_limit.is_none() {
         // A limit that stays on would contradict the new action.
         desired.bandwidth_limit = current.bandwidth_limit.clone().filter(|limit| limit.enabled);
