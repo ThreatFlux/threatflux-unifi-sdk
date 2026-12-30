@@ -158,3 +158,28 @@ async fn an_undo_keeps_a_reservation_that_was_made_in_the_meantime() {
     assert_eq!(addresses, ["10.0.0.4", "10.0.0.9"]);
     assert_eq!(writes[1].1["use_fixedip"], true);
 }
+
+#[tokio::test]
+async fn a_protected_reservation_and_its_network_are_not_pruned() {
+    let network = |id: &str| json!({ "_id": id, "name": id, "purpose": "corporate" });
+    let reserved = |id: &str, mac: &str, network: &str| {
+        json!({ "_id": id, "mac": mac, "use_fixedip": true, "fixed_ip": "10.0.0.4",
+                "network_id": network })
+    };
+    let mut protected = reserved("u2", "AA:bb:cc:00:00:02", "kept");
+    protected["attr_no_delete"] = true.into();
+    let site = Site::new(json!({
+        "networkconf": [network("kept"), network("unused")],
+        "user": [reserved("u1", MAC, "unused"), protected]
+    }))
+    .await;
+    let client = connect(&site.server).await;
+    apply(&client, &load(json!({})).unwrap(), PRUNE).await.unwrap();
+    assert_eq!(
+        site.writes(),
+        [
+            ("PUT rest/user/u1".to_string(), json!({ "use_fixedip": false })),
+            ("DELETE rest/networkconf/unused".to_string(), Value::Null)
+        ]
+    );
+}

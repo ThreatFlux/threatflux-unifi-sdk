@@ -429,3 +429,15 @@ async fn a_protected_peer_or_one_of_another_server_is_not_pruned() {
     assert_eq!(writes[0].0, "POST wireguard/wg/users/batch_delete");
     assert_eq!(writes[0].1, json!(["old"]));
 }
+
+#[tokio::test]
+async fn a_name_that_two_wireguard_servers_have_is_refused() {
+    let server = |id: &str| {
+        json!({ "_id": id, "name": "VPN", "enabled": true, "purpose": "remote-user-vpn",
+                "vpn_type": "wireguard-server", "ip_subnet": "10.9.0.1/24", "local_port": 51820 })
+    };
+    let site = json!({ "networkconf": [server("one"), server("two")] });
+    let wireguard = json!({ "name": "VPN", "enabled": true, "network": "10.8.0.1/24" });
+    let error = refuse(site, json!({ "vpn": { "wireguard": wireguard } })).await;
+    assert!(error.contains("more than one WireGuard server"), "{error}");
+}

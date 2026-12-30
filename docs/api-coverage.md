@@ -154,7 +154,9 @@ plan a prune too, use `sync::apply` with `dry_run` and `prune`.
 resources. A `SyncReport` records inverse actions and exposes `rollback`,
 but apply and rollback are not transactions: either can partially complete.
 A deleted record that a rollback restores gets a new ID. Rules that the rollback
-restores refer to it, but other records that held the old ID do not.
+restores refer to it, but other records that held the old ID do not. A rollback
+empties the fields that an update added, except for numbers other than the limits
+of a client group, because no empty value is known for them.
 
 A controller can accept a change and not say what it stored:
 

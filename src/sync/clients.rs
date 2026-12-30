@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
+use crate::client::UnifiClient;
 use crate::config::convert::{checked_mac, normal_mac};
 use crate::config::schema::DhcpReservationConfig;
 use crate::error::{Result, UnifiError};
@@ -21,9 +22,9 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &Referen
     if reservations.is_empty() && !run.options.prune {
         return Ok(());
     }
-    let existing = DhcpService::new(run.client).list_reservations().await?;
+    let (existing, protected) = existing_reservations(run.client).await?;
     let models = reservation_models(reservations, networks)?;
-    let (found, rest) = match_records(
+    let (found, mut rest) = match_records(
         &models,
         existing,
         |(_, desired), current| {
@@ -42,7 +43,26 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &Referen
             Found::Missing => create_reservation(run, desired).await?,
         }
     }
+    run.spare(&mut rest, |reservation| !protected.contains(&reservation.name()))?;
     run.prune(rest).await
+}
+
+/// The reservations, and the MAC addresses of those that the controller marks
+/// as not deletable.
+async fn existing_reservations(
+    client: &UnifiClient,
+) -> Result<(Vec<DhcpReservation>, HashSet<String>)> {
+    let mut existing = Vec::new();
+    let mut protected = HashSet::new();
+    for record in DhcpService::new(client).reservation_records().await? {
+        let is_protected = record["attr_no_delete"] == true;
+        let reservation: DhcpReservation = serde_json::from_value(record)?;
+        if is_protected {
+            protected.insert(reservation.name());
+        }
+        existing.push(reservation);
+    }
+    Ok((existing, protected))
 }
 
 fn reservation_models<'a>(

@@ -24,18 +24,24 @@ impl<'a> DhcpService<'a> {
     /// List all DHCP reservations (fixed IP assignments).
     #[instrument(skip(self))]
     pub async fn list_reservations(&self) -> Result<Vec<DhcpReservation>> {
-        // The collection holds every known client, most without a fixed IP.
-        let clients: Vec<Value> = self.client.get("rest/user").await?;
+        let clients = self.reservation_records().await?;
         clients
             .into_iter()
-            .filter(|client| {
-                // One without an address reserves nothing. Any other value than
-                // a text is an error below.
-                let address = &client["fixed_ip"];
-                client["use_fixedip"] == true && !address.is_null() && address != ""
-            })
             .map(|client| serde_json::from_value(client).map_err(UnifiError::from))
             .collect()
+    }
+
+    /// The records of the clients that have a reservation, with all fields.
+    pub(crate) async fn reservation_records(&self) -> Result<Vec<Value>> {
+        // The collection holds every known client, most without a fixed IP.
+        let mut clients: Vec<Value> = self.client.get("rest/user").await?;
+        clients.retain(|client| {
+            // One without an address reserves nothing. Any other value than a
+            // text is an error once the record is read as a reservation.
+            let address = &client["fixed_ip"];
+            client["use_fixedip"] == true && !address.is_null() && address != ""
+        });
+        Ok(clients)
     }
 
     /// Get reservations for a specific network.

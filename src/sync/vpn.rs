@@ -2,7 +2,7 @@
 
 use crate::config::convert::DHCP_DNS_FIELDS;
 use crate::config::{SiteToSiteConfig, WireGuardConfig};
-use crate::error::Result;
+use crate::error::{Result, UnifiError};
 use crate::models::SiteVpn;
 use crate::models::vpn::VpnRecord;
 use crate::services::VpnService;
@@ -90,7 +90,15 @@ async fn sync_wireguard_server(
     let desired = wireguard.to_server();
     desired.to_record()?;
     let existing = VpnService::new(run.client).list_wireguard_servers().await?;
-    let Some(current) = existing.iter().find(|server| server.name == desired.name) else {
+    let mut named = existing.iter().filter(|server| server.name == desired.name);
+    let current = named.next();
+    if named.next().is_some() {
+        return Err(UnifiError::InvalidInput(format!(
+            "more than one WireGuard server has the name {:?}",
+            desired.name
+        )));
+    }
+    let Some(current) = current else {
         let created = run.create(&desired).await?;
         let id = created.as_ref().and_then(|(id, _)| id.clone());
         networks.add(created);

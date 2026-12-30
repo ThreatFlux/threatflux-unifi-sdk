@@ -19,16 +19,24 @@ use super::{ResourceKind, RollbackAction};
 /// value may be refused there, and the other fields make them meaningless.
 const NOT_EMPTIED: [&str; 2] = ["src_networkconf_type", "dst_networkconf_type"];
 
+/// The limits of a client group, where -1 is none.
+const LIMITS: [&str; 2] = ["qos_rate_max_down", "qos_rate_max_up"];
+
 /// The record that takes an update back.
 ///
 /// A controller may keep a field that a request leaves out, so the fields that
-/// the update added are sent empty.
+/// the update added are sent empty. Other numbers than limits have no value
+/// that is known to mean this, and are left out.
 pub(super) fn undo_payload(mut payload: Value, update: Value) -> Value {
     if let (Value::Object(fields), Value::Object(updated)) = (&mut payload, update) {
         for (field, value) in updated {
             if !fields.contains_key(&field)
                 && !NOT_EMPTIED.contains(&field.as_str())
-                && let Some(empty) = emptied(value)
+                && let Some(empty) = if LIMITS.contains(&field.as_str()) {
+                    Some((-1).into())
+                } else {
+                    emptied(value)
+                }
             {
                 fields.insert(field, empty);
             }

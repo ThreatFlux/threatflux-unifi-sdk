@@ -390,3 +390,28 @@ async fn a_new_peer_with_an_unreadable_reply_stops_the_sync() {
     assert!(report.changes.is_empty());
     assert!(matches!(report.rollback[..], [RollbackAction::DeleteCreated { .. }]), "{report:?}");
 }
+
+#[tokio::test]
+async fn an_undo_lifts_a_limit_that_the_update_added() {
+    let group = json!({ "_id": "g1", "name": "Slow", "qos_rate_max_up": 500 });
+    for (limits, down, up) in [
+        (json!({ "qos_rate_max_down": 1000 }), 1000, 500),
+        (json!({ "qos_rate_max_down": 1000, "qos_rate_max_up": 800 }), 1000, 800),
+    ] {
+        let site = Site::new(json!({ "usergroup": [group] })).await;
+        let client = connect(&site.server).await;
+        let group = with(json!({ "name": "Slow" }), &limits);
+        let config = load(json!({ "clients": { "groups": [group] } })).unwrap();
+        let report = apply(&client, &config, APPLY).await.unwrap();
+        report.rollback(&client).await.unwrap();
+        let writes = site.writes();
+        let limits: Vec<_> = writes
+            .iter()
+            .map(|(path, body)| {
+                (path.as_str(), &body["qos_rate_max_down"], &body["qos_rate_max_up"])
+            })
+            .collect();
+        let path = "PUT rest/usergroup/g1";
+        assert_eq!(limits, [(path, &json!(down), &json!(up)), (path, &json!(-1), &json!(500))]);
+    }
+}

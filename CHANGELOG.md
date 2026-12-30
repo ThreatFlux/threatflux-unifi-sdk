@@ -139,13 +139,14 @@ This file records changes that need more context than a commit subject.
 - DNS settings are written only if they differ, and are planned, reported and
   rolled back.
 - A rollback refers to records that it creates again by their new ID, empties
-  fields that an update added, and gives a known client whose reservation it
-  removes its name and network back.
+  fields that an update added, lifts the limits that it gave a client group, and
+  gives a known client whose reservation it removes its name and network back.
 - `sync --prune` keeps networks and firewall groups that a rule which it leaves
   alone refers to, and those that a record of the file still refers to on the
   controller, such as the network of a reservation for which the file names none.
 - `sync` refuses a file with two DHCP reservations for the same MAC address, in
   any spelling.
+- `sync` refuses to change a WireGuard server whose name another server has too.
 - Requests that find the session expired at the same time share one sign-in, and
   a new sign-in no longer clears the session while others use it.
 - `diff --prune` lists deletions, and an empty `UNIFI_API_KEY` counts as unset.
