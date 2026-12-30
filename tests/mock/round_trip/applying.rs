@@ -495,3 +495,24 @@ async fn a_named_network_goes_before_one_that_fits_as_it_is() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_rule_that_matches_in_another_spelling_is_left_alone() {
+    let rule = |id: &str, action: &str, port: &str, mac: &str| {
+        rule(json!({ "_id": id, "rule_index": 20_000, "action": action, "protocol": "tcp",
+                     "dst_port": port, "src_mac_address": mac }))
+    };
+    let allow = rule("a", "accept", "80", "AA:BB:CC:DD:EE:0F");
+    let deny = rule("b", "drop", "443", "aa:bb:cc:dd:ee:0f");
+    for mac in ["AA:BB:CC:DD:EE:0F", "aa:bb:cc:dd:ee:0f", "aa-bb-cc-dd-ee-0f"] {
+        let config = json!({ "name": "r", "enabled": true, "action": "accept",
+                             "protocol": "tcp", "dst_port": "80", "src_mac_address": mac });
+        for rules in [[&allow, &deny], [&deny, &allow]] {
+            let site = json!({ "firewallrule": rules });
+            let config = json!({ "firewall": { "lan_in": [config] } });
+            assert_eq!(write(site.clone(), config.clone(), APPLY).await, []);
+            let writes = write(site, config, PRUNE).await;
+            assert_eq!(writes, [("DELETE rest/firewallrule/b".to_string(), json!(null))]);
+        }
+    }
+}

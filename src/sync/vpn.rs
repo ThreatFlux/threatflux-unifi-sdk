@@ -59,11 +59,11 @@ pub(super) async fn sync_site_vpns(
             let same_type = desired.vpn_type == current.vpn_type;
             // A type that the config doesn't name is only a guess.
             let fit = Fit::named([
-                config.vpn_type.is_some() && same_type,
-                config.remote_ip.is_some() && desired.remote_host == current.remote_host,
-                !config.remote_subnets.is_empty()
-                    && desired.remote_subnets == current.remote_subnets,
-                config.psk.is_some() && desired.psk == current.psk,
+                config.vpn_type.map(|_| same_type),
+                config.remote_ip.as_ref().map(|_| desired.remote_host == current.remote_host),
+                (!config.remote_subnets.is_empty())
+                    .then(|| desired.remote_subnets == current.remote_subnets),
+                config.psk.as_ref().map(|_| desired.psk == current.psk),
             ]);
             (desired.name == current.name).then(|| fit.likely(same_type))
         },
@@ -156,8 +156,9 @@ async fn sync_wireguard_server(
 /// How a peer on the controller fits one of the config. Names need not be unique,
 /// but the key is.
 fn peer_fit(desired: &WireGuardPeer, current: &WireGuardPeer) -> Option<Fit> {
-    let same_ip = desired.interface_ip.is_some() && desired.interface_ip == current.interface_ip;
-    let fit = Fit::named([desired.public_key == current.public_key, same_ip]);
+    let same_ip =
+        desired.interface_ip.as_ref().map(|_| desired.interface_ip == current.interface_ip);
+    let fit = Fit::named([Some(desired.public_key == current.public_key), same_ip]);
     (desired.name == current.name).then_some(fit)
 }
 

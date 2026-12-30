@@ -19,9 +19,10 @@ pub enum Found<T> {
 /// How a record on the controller fits one of the config that it may be.
 #[derive(Clone, Copy, Default)]
 pub struct Fit {
-    /// What the config says about which record it means, and whether it is so. The
-    /// first counts more than all that follow.
-    named: [bool; NAMED],
+    /// What tells records of one name apart, and whether it is what the config
+    /// says, or `None` if the config doesn't say it. The first counts more than
+    /// all that follow.
+    named: [Option<bool>; NAMED],
     /// Whether it is the better guess if nothing else decides.
     likely: bool,
 }
@@ -29,8 +30,8 @@ pub struct Fit {
 const NAMED: usize = 4;
 
 impl Fit {
-    pub fn named<const N: usize>(is_so: [bool; N]) -> Self {
-        let named = std::array::from_fn(|index| is_so.get(index).is_some_and(|is_so| *is_so));
+    pub fn named<const N: usize>(is_so: [Option<bool>; N]) -> Self {
+        let named = std::array::from_fn(|index| is_so.get(index).copied().flatten());
         Self { named, likely: false }
     }
 
@@ -174,7 +175,10 @@ fn weight<T: Serialize>(fit: Fit, current: &T, update: &Result<Option<T>>) -> Re
         _ => 0,
     };
     let same = matches!(update, Ok(None));
-    let [first, second, third, fourth] = fit.named.map(i64::from);
+    // A record that needs no update has all that the config says, in whatever
+    // spelling.
+    let [first, second, third, fourth] =
+        fit.named.map(|is_so| i64::from(is_so.is_some_and(|is_so| is_so || same)));
     let (likely, valid) = (fit.likely.into(), update.is_ok().into());
     Ok([1, first, second, third, fourth, same.into(), likely, valid, -changes, 0])
 }
@@ -411,8 +415,8 @@ mod tests {
             Self {
                 fit: std::array::from_fn(|_| match random.below(8) {
                     0 | 1 => None,
-                    2 => Some(Fit::named([true])),
-                    3 => Some(Fit::named([false, true])),
+                    2 => Some(Fit::named([Some(true)])),
+                    3 => Some(Fit::named([Some(false), Some(true)])),
                     4 => Some(Fit::default().likely(true)),
                     _ => Some(Fit::default()),
                 }),
@@ -439,7 +443,9 @@ mod tests {
                     let updated = self.updated[index];
                     let (same, valid) = (updated == *record, updated < 4);
                     let changes = if valid { (updated ^ record).count_ones().into() } else { 0 };
-                    let [one, two, ..] = fit.named.map(i64::from);
+                    let is_so =
+                        |is_so: Option<bool>| i64::from(is_so.is_some_and(|is_so| is_so || same));
+                    let [one, two, ..] = fit.named.map(is_so);
                     let (same, likely, valid) = (same.into(), fit.likely.into(), valid.into());
                     let weight = [1, one, two, 0, 0, same, likely, valid, -changes, 0];
                     let mut rest = current.to_vec();

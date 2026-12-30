@@ -101,9 +101,9 @@ pub(super) async fn sync_networks(run: &mut Run<'_>) -> Result<(References, Vec<
         |(config, desired), current| {
             let is_wan = |network: &Network| network.purpose == NetworkPurpose::Wan;
             let fit = Fit::named([
-                desired.vlan.is_some() && desired.vlan == current.vlan,
-                desired.subnet.is_some() && desired.subnet == current.subnet,
-                config.networkgroup.is_some() && desired.networkgroup == current.networkgroup,
+                desired.vlan.map(|_| desired.vlan == current.vlan),
+                desired.subnet.as_ref().map(|_| desired.subnet == current.subnet),
+                config.networkgroup.as_ref().map(|group| *group == current.networkgroup),
             ]);
             let same = desired.name == current.name && is_wan(desired) == is_wan(current);
             same.then_some(fit)

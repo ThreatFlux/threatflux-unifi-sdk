@@ -43,7 +43,7 @@ async fn sync_firewall_groups(run: &mut Run<'_>) -> Result<(References, Vec<Fire
         |group| group.id.clone(),
         |(_, desired), current| {
             let same_type = desired.group_type == current.group_type;
-            (desired.name == current.name).then(|| Fit::named([same_type]))
+            (desired.name == current.name).then(|| Fit::named([Some(same_type)]))
         },
         |(_, desired), current| Desired::new(desired)?.update(current),
     )?;
@@ -137,11 +137,11 @@ async fn sync_firewall_rules(
         // the better match here and below.
         |(config, desired), current| {
             let same = desired.name == current.name && desired.ruleset == current.ruleset;
-            let same_index = config.rule_index.is_some_and(|index| {
+            let same_index = config.rule_index.map(|index| {
                 index == current.rule_index || current_rule_index(index) == Some(current.rule_index)
             });
-            let same_source = desired.src_mac_address.is_some()
-                && desired.src_mac_address == current.src_mac_address;
+            let mac = |rule: &FirewallRule| rule.src_mac_address.as_deref().and_then(normal_mac);
+            let same_source = mac(desired).map(|address| mac(current) == Some(address));
             let fit = Fit::named([same_index, same_source]);
             same.then(|| fit.likely(describes_rule(current)))
         },
@@ -189,10 +189,10 @@ async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
         |_| None,
         |(config, desired), current| {
             let fit = Fit::named([
-                desired.dst_port == current.dst_port,
-                desired.protocol == current.protocol,
-                config.pfwd_interface.is_some() && desired.interface == current.interface,
-                desired.src.is_some() && desired.src == current.src,
+                Some(desired.dst_port == current.dst_port),
+                Some(desired.protocol == current.protocol),
+                config.pfwd_interface.as_ref().map(|_| desired.interface == current.interface),
+                desired.src.as_ref().map(|_| desired.src == current.src),
             ]);
             (desired.name == current.name).then(|| fit.likely(describes_port_forward(current)))
         },
@@ -244,8 +244,8 @@ async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References) -> Result<
         |_| None,
         |(_, desired), current| {
             let fit = Fit::named([
-                desired.matching_target == current.matching_target,
-                have_same_devices(desired, current),
+                Some(desired.matching_target == current.matching_target),
+                Some(have_same_devices(desired, current)),
             ]);
             let is_match = desired.description == current.description;
             is_match.then(|| fit.likely(describes_traffic_rule(current)))

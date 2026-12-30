@@ -26,8 +26,12 @@ fn dns_fit(desired: &DnsRecord, current: &DnsRecord) -> Option<Fit> {
         )
     };
     let is_match = desired.key == current.key && desired.record_type == current.record_type;
-    is_match
-        .then(|| Fit::named([desired.value == current.value, details(desired) == details(current)]))
+    is_match.then(|| {
+        Fit::named([
+            Some(desired.value == current.value),
+            Some(details(desired) == details(current)),
+        ])
+    })
 }
 
 pub(super) async fn sync_dns(run: &mut Run<'_>) -> Result<()> {
