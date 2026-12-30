@@ -112,8 +112,12 @@ pub enum TrafficAppId {
 }
 
 impl From<String> for TrafficAppId {
+    /// Text such as `007` is not the same ID as the number, so it stays text.
     fn from(id: String) -> Self {
-        id.parse().map_or(Self::Text(id), Self::Number)
+        match id.parse::<u64>() {
+            Ok(number) if number.to_string() == id => Self::Number(number),
+            _ => Self::Text(id),
+        }
     }
 }
 
@@ -472,6 +476,12 @@ mod tests {
         assert_eq!(rule.description, "Block social media");
         assert_eq!(rule.action, "BLOCK");
         assert_eq!(rule.app_category_ids, vec![TrafficAppId::from("social")]);
+        for id in ["0", "7", "18446744073709551615"] {
+            assert!(matches!(TrafficAppId::from(id), TrafficAppId::Number(_)), "{id}");
+        }
+        for id in ["", "007", "+7", " 7", "-7", "18446744073709551616"] {
+            assert_eq!(TrafficAppId::from(id), TrafficAppId::Text(id.to_string()));
+        }
         assert!(rule.enabled);
     }
 

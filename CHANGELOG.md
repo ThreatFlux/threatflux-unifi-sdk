@@ -141,6 +141,8 @@ This file records changes that need more context than a commit subject.
   source is a firewall group that it can't take away.
 - Port forwards that are limited to nothing or to a firewall group, and rate
   limits without a rate, are refused. They were created without a limit.
+- A traffic rule's schedule without a day, which left the days as they were, and
+  an empty list of domains, addresses or regions are refused.
 - MAC addresses with dashes or capitals match in config files.
 - DNS settings are written only if they differ, and are planned, reported and
   rolled back.

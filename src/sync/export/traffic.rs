@@ -7,7 +7,7 @@ use crate::config::{
     TrafficActionConfig, TrafficRuleConfig,
 };
 use crate::models::TrafficRule;
-use crate::models::traffic::TrafficSchedule;
+use crate::models::traffic::{TrafficDomain, TrafficSchedule};
 use crate::types::OpenEnum;
 
 use super::{References, skipped};
@@ -104,15 +104,15 @@ fn matching_target_config(rule: &TrafficRule) -> Option<MatchingTargetConfig> {
             let [category] = rule.app_category_ids.as_slice() else { return None };
             MatchingTargetConfig::AppCategory { category_id: category.to_string() }
         }
-        "DOMAIN" if rule.domains.iter().all(|d| d.ports.is_empty() && d.port_ranges.is_empty()) => {
-            MatchingTargetConfig::Domain {
-                domains: rule.domains.iter().map(|domain| domain.domain.clone()).collect(),
-            }
-        }
+        "DOMAIN" if has_only_domains(rule) => MatchingTargetConfig::Domain {
+            domains: rule.domains.iter().map(|domain| domain.domain.clone()).collect(),
+        },
         "IP" if has_only_addresses(rule) => MatchingTargetConfig::IpAddress {
             addresses: rule.ip_addresses.iter().map(|ip| ip.ip_or_subnet.clone()).collect(),
         },
-        "REGION" => MatchingTargetConfig::Region { regions: rule.regions.clone() },
+        "REGION" if !rule.regions.is_empty() => {
+            MatchingTargetConfig::Region { regions: rule.regions.clone() }
+        }
         _ => return None,
     })
 }
@@ -137,16 +137,25 @@ pub(in crate::sync) fn has_same_targets(desired: &TrafficRule, rule: &TrafficRul
     })
 }
 
-/// Whether a rule for IP addresses has no ports and no address ranges.
+/// Whether a rule for domains has any and no ports.
+fn has_only_domains(rule: &TrafficRule) -> bool {
+    let has_no_ports =
+        |domain: &TrafficDomain| domain.ports.is_empty() && domain.port_ranges.is_empty();
+    !rule.domains.is_empty() && rule.domains.iter().all(has_no_ports)
+}
+
+/// Whether a rule for IP addresses has any, no ports and no address ranges.
 fn has_only_addresses(rule: &TrafficRule) -> bool {
     let ranges = rule.extra.get("ip_ranges").and_then(Value::as_array);
-    ranges.is_none_or(Vec::is_empty)
+    !rule.ip_addresses.is_empty()
+        && ranges.is_none_or(Vec::is_empty)
         && rule.ip_addresses.iter().all(|ip| ip.ports.is_empty() && ip.port_ranges.is_empty())
 }
 
 fn schedule_config(schedule: &TrafficSchedule) -> Option<ScheduleConfig> {
     let describable = schedule.mode == "EVERY_WEEK"
         && schedule.time_all_day != Some(true)
+        && !schedule.repeat_on_days.is_empty()
         && schedule.repeat_on_days.iter().all(OpenEnum::is_known);
     if !describable {
         return None;

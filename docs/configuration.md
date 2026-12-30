@@ -197,6 +197,8 @@ A sync changes only settings that the file contains, with these rules:
 - A port forward's `limited` source needs `src_ip`. `src_firewallgroup` is
   refused, because no field of the controller is known for it.
 - `action: limit` needs `download_kbps`, `upload_kbps` or both.
+- A traffic rule's `schedule` needs at least one day, and a list in its
+  `matching_target` at least one entry.
 - `site_to_site` entries without `vpn_type` keep the type they have. A new one is
   `ipsec-vpn` with a `remote_ip` and `auto` without one.
 

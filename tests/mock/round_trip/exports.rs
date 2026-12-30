@@ -319,3 +319,52 @@ async fn an_address_without_an_ip_version_applies_without_a_change() {
         assert_eq!(written[1]["label"], "kept");
     }
 }
+
+#[tokio::test]
+async fn an_app_id_with_leading_zeros_is_not_a_number() {
+    for (target, list) in [("APP", "app_ids"), ("APP_CATEGORY", "app_category_ids")] {
+        let text = traffic_rule(json!({ "_id": "a", "matching_target": target, list: ["007"] }));
+        let schedule = json!({ "mode": "CUSTOM", "date_start": "2026-01-01" });
+        let number = traffic_rule(json!({ "_id": "b", "matching_target": target, list: [7],
+                                          "schedule": schedule }));
+        for rules in [vec![&text], vec![&text, &number], vec![&number, &text]] {
+            let site = json!({ "trafficrules": rules });
+            let (config, warnings) = round_trip(target, site).await;
+            assert_eq!((config.traffic_rules.len(), warnings.len()), (1, rules.len() - 1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_traffic_rule_without_a_day_or_target_is_refused_and_not_exported() {
+    let site = |days: Value| {
+        let schedule = json!({ "mode": "EVERY_WEEK", "repeat_on_days": days,
+                               "time_range_start": "08:00", "time_range_end": "09:00" });
+        json!({ "trafficrules": [traffic_rule(json!({ "schedule": schedule }))] })
+    };
+    let config = json!({ "traffic_rules": [{ "description": "t", "enabled": true,
+        "action": "block", "target_devices": "all_clients", "matching_target": "all_traffic",
+        "schedule": { "days": [], "start_time": "08:00", "end_time": "09:00" } }] });
+    for days in [json!(["mon"]), json!([])] {
+        let error = refuse_with(site(days), config.clone(), APPLY).await;
+        assert!(error.contains("at least one day"), "{error}");
+    }
+    let (config, warnings) = round_trip("no days", site(json!([]))).await;
+    assert_eq!((config.traffic_rules.len(), warnings.len()), (0, 1));
+
+    // Nor is a rule for a list of targets that has none.
+    for (target, wanted) in [
+        ("DOMAIN", json!({ "domain": { "domains": [] } })),
+        ("IP", json!({ "ip_address": { "addresses": [] } })),
+        ("REGION", json!({ "region": { "regions": [] } })),
+    ] {
+        let rule = traffic_rule(json!({ "matching_target": target }));
+        let site = json!({ "trafficrules": [rule] });
+        let config = json!({ "traffic_rules": [{ "description": "t", "enabled": true,
+            "action": "block", "target_devices": "all_clients", "matching_target": wanted }] });
+        let error = refuse_with(site.clone(), config, APPLY).await;
+        assert!(error.contains("empty list"), "{error}");
+        let (config, warnings) = round_trip(target, site).await;
+        assert_eq!((config.traffic_rules.len(), warnings.len()), (0, 1));
+    }
+}

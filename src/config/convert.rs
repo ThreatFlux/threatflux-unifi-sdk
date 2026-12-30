@@ -157,12 +157,38 @@ impl PortForwardConfig {
 }
 
 impl TrafficRuleConfig {
+    /// Refuse what would make a rule that does something else than it says.
+    fn check(&self) -> Result<()> {
+        let has_no_rate = self
+            .bandwidth_limit
+            .as_ref()
+            .is_none_or(|limit| limit.download_kbps.is_none() && limit.upload_kbps.is_none());
+        let has_no_target = match &self.matching_target {
+            MatchingTargetConfig::Domain { domains: targets }
+            | MatchingTargetConfig::IpAddress { addresses: targets }
+            | MatchingTargetConfig::Region { regions: targets } => targets.is_empty(),
+            _ => false,
+        };
+        let reason = if matches!(self.action, TrafficActionConfig::Limit) && has_no_rate {
+            "a limit needs download_kbps or upload_kbps"
+        } else if self.schedule.as_ref().is_some_and(|schedule| schedule.days.is_empty()) {
+            "a schedule needs at least one day"
+        } else if has_no_target {
+            "its matching_target has an empty list"
+        } else {
+            return Ok(());
+        };
+        Err(UnifiError::InvalidInput(format!("traffic rule {:?}: {reason}", self.description)))
+    }
+
     /// Convert to SDK traffic rule model.
     ///
     /// A target network is kept as it is written, as a name or an ID. Fails on
-    /// a limit without a rate and on an invalid MAC address.
+    /// a limit without a rate, a schedule without a day, an empty list of targets
+    /// and an invalid MAC address.
     pub fn to_model(&self) -> Result<TrafficRule> {
         let description = self.description.clone();
+        self.check()?;
         let mut rule = match self.action {
             TrafficActionConfig::Block => TrafficRule::block(description),
             TrafficActionConfig::Allow => TrafficRule::allow(description),
@@ -171,12 +197,6 @@ impl TrafficRuleConfig {
                     .bandwidth_limit
                     .as_ref()
                     .map_or((None, None), |limit| (limit.download_kbps, limit.upload_kbps));
-                if down.is_none() && up.is_none() {
-                    return Err(UnifiError::InvalidInput(format!(
-                        "traffic rule {:?}: a limit needs download_kbps or upload_kbps",
-                        self.description
-                    )));
-                }
                 let mut rule = TrafficRule::rate_limit(description, 0, 0);
                 if let Some(limit) = &mut rule.bandwidth_limit {
                     limit.download_kbps = down;
