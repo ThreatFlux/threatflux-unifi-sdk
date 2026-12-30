@@ -28,6 +28,7 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &Referen
     let (found, mut rest) = match_records(
         &models,
         existing,
+        run.options.prune,
         |(_, desired), current| {
             u8::from(desired.mac_address.eq_ignore_ascii_case(&current.mac_address))
         },
@@ -190,6 +191,7 @@ pub(super) async fn sync_client_groups(run: &mut Run<'_>) -> Result<()> {
     let (found, rest) = match_records(
         &models,
         existing,
+        run.options.prune,
         |(_, desired), current| u8::from(desired.name == current.name),
         |(_, desired), current| Desired::new(desired)?.update(current),
     )?;

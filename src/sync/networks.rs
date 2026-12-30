@@ -7,7 +7,7 @@ use crate::services::NetworkService;
 use crate::types::NetworkPurpose;
 
 use super::compare::Desired;
-use super::pairing::match_records;
+use super::pairing::{closeness, match_records};
 use super::references::References;
 use super::{Run, deletable};
 
@@ -95,9 +95,15 @@ pub(super) async fn sync_networks(run: &mut Run<'_>) -> Result<(References, Vec<
     let (found, mut rest) = match_records(
         &models,
         existing,
+        run.options.prune,
         |(_, desired), current| {
             let is_wan = |network: &Network| network.purpose == NetworkPurpose::Wan;
-            u8::from(desired.name == current.name && is_wan(desired) == is_wan(current))
+            let common = [
+                desired.vlan.is_some() && desired.vlan == current.vlan,
+                desired.subnet.is_some() && desired.subnet == current.subnet,
+            ];
+            let same = desired.name == current.name && is_wan(desired) == is_wan(current);
+            closeness(same, &common)
         },
         |(config, desired), current| desired_network(config, desired, current)?.update(current),
     )?;

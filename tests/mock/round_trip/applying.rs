@@ -406,3 +406,56 @@ async fn a_rule_cannot_refer_to_a_vpn_that_a_prune_deletes() {
     let paths: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
     assert_eq!(paths, ["DELETE rest/firewallrule/r1", "DELETE rest/networkconf/s1"]);
 }
+
+/// Change one of two records of a name with either listed first. The one that
+/// has the ID `b` must be the only one written.
+async fn changes_the_second(collection: &str, path: &str, records: [Value; 2], config: Value) {
+    let [first, second] = &records;
+    for records in [[first, second], [second, first]] {
+        let mut site = json!({ "networkconf": [
+            { "_id": "n1", "name": "one", "purpose": "corporate" },
+            { "_id": "n2", "name": "two", "purpose": "corporate" }
+        ] });
+        site[collection] = json!(records);
+        let writes = write(site, config.clone(), APPLY).await;
+        let paths: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, [format!("PUT {path}/b")]);
+    }
+}
+
+#[tokio::test]
+async fn of_several_records_of_one_name_the_one_that_is_meant_is_updated() {
+    let forward = |id: &str, port: &str, host: &str| {
+        json!({ "_id": id, "name": "web", "enabled": true, "proto": "tcp", "dst_port": port,
+                "fwd": host, "fwd_port": port, "pfwd_interface": "wan" })
+    };
+    let forwards = [forward("a", "80", "10.0.0.2"), forward("b", "443", "10.0.0.3")];
+    let config = json!({ "port_forward": [{ "name": "web", "enabled": false, "proto": "tcp",
+        "dst_port": "443", "fwd": "10.0.0.2", "fwd_port": "80" }] });
+    changes_the_second("portforward", "rest/portforward", forwards, config).await;
+
+    let network = |id: &str, vlan: u16| {
+        json!({ "_id": id, "name": "IoT", "purpose": "corporate", "vlan_enabled": true,
+                "vlan": vlan, "ip_subnet": format!("10.{vlan}.0.1/24") })
+    };
+    let config = json!({ "networks": [{ "name": "IoT", "purpose": "corporate", "vlan": 30,
+        "subnet": "10.20.0.1/24", "igmp_snooping": true }] });
+    let networks = [network("a", 20), network("b", 30)];
+    changes_the_second("networkconf", "rest/networkconf", networks, config).await;
+
+    let traffic = |id: &str, network: &str| {
+        let devices = json!([{ "type": "NETWORK", "network_id": network }]);
+        traffic_rule(json!({ "_id": id, "target_devices": devices }))
+    };
+    let config = json!({ "traffic_rules": [{ "description": "t", "enabled": false,
+        "action": "allow", "target_devices": { "network": { "network": "two" } } }] });
+    let rules = [traffic("a", "n1"), traffic("b", "n2")];
+    changes_the_second("trafficrules", "trafficrules", rules, config).await;
+
+    let rules = [("a", 20_000), ("b", 20_010)]
+        .map(|(id, index)| rule(json!({ "_id": id, "rule_index": index })));
+    let config = json!({ "firewall": { "lan_in": [
+        { "name": "r", "action": "drop", "rule_index": 2001, "enabled": false }
+    ] } });
+    changes_the_second("firewallrule", "rest/firewallrule", rules, config).await;
+}

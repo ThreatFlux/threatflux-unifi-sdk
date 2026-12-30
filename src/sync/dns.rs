@@ -46,6 +46,7 @@ pub(super) async fn sync_dns(run: &mut Run<'_>) -> Result<()> {
     let (found, mut rest) = match_records(
         &models,
         existing,
+        run.options.prune,
         |(_, desired), current| dns_match(desired, current),
         // Config records have no switch, so a disabled record stays so.
         |(_, desired), current| Desired::new(desired)?.without(&["enabled"]).update(current),

@@ -150,8 +150,9 @@ This file records changes that need more context than a commit subject.
   controller, such as the network of a reservation for which the file names none.
 - `sync` refuses a file with two DHCP reservations for the same MAC address, in
   any spelling.
-- Of several records of one name, `sync` updates the one that needs the fewest
-  changes, and of WireGuard clients the one with the same public key.
+- Of several records of one name, `sync` updates the one that has the most in
+  common with the file, such as the public key, address, port or VLAN, and refuses
+  a change if the file doesn't say which one is meant.
 - `sync` refuses to change a WireGuard server whose name another server has too.
   An export leaves such servers and their peers out, with a warning.
 - Requests that find the session expired at the same time share one sign-in, and

@@ -12,7 +12,7 @@ use crate::config::convert::normal_mac;
 use crate::error::Result;
 
 /// Fields that identify a record and are never compared or changed.
-const IDENTITY_FIELDS: [&str; 4] = ["_id", "id", "site_id", "site"];
+pub const IDENTITY_FIELDS: [&str; 4] = ["_id", "id", "site_id", "site"];
 
 /// Fields of a resource that a config file asks for.
 pub struct Desired(Map<String, Value>);

@@ -159,18 +159,29 @@ async fn of_several_peers_of_one_name_the_key_decides() {
 }
 
 #[tokio::test]
-async fn of_several_records_of_one_name_the_most_similar_one_is_updated() {
-    let vpn = |id: &str, address: &str| {
-        json!({ "_id": id, "name": "Office", "enabled": true, "purpose": "site-vpn",
-                "vpn_type": "ipsec-vpn", "ipsec_peer_ip": address })
+async fn of_several_tunnels_of_one_name_the_address_decides() {
+    let vpn = |id: &str, address: &str, enabled: bool| {
+        let fields = json!({ "ipsec_peer_ip": address, "enabled": enabled });
+        with(office(id, "ipsec-vpn"), &fields)
     };
-    let config = json!({ "vpn": { "site_to_site": [
-        { "name": "Office", "enabled": true, "remote_ip": "203.0.113.2", "psk": "new" }
-    ] } });
-    let [first, second] = [vpn("s1", "203.0.113.1"), vpn("s2", "203.0.113.2")];
-    for vpns in [[&first, &second], [&second, &first]] {
-        let writes = write(json!({ "networkconf": vpns }), config.clone(), APPLY).await;
-        let paths: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
-        assert_eq!(paths, ["PUT rest/networkconf/s2"]);
+    let key = json!({ "psk": "new" });
+    let address = with(key.clone(), &json!({ "remote_ip": "203.0.113.2" }));
+    for enabled in [true, false] {
+        let [first, second] = [vpn("s1", "203.0.113.1", true), vpn("s2", "203.0.113.2", enabled)];
+        for vpns in [[&first, &second], [&second, &first]] {
+            let site = json!({ "networkconf": vpns });
+            let writes = write(site.clone(), offices(&[&address]), APPLY).await;
+            let paths: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
+            assert_eq!(paths, ["PUT rest/networkconf/s2"]);
+        }
     }
+    // Without an address, nothing says which one is meant.
+    let [first, second] = [vpn("s1", "203.0.113.1", true), vpn("s2", "203.0.113.2", true)];
+    for vpns in [[&first, &second], [&second, &first]] {
+        let error = refuse(json!({ "networkconf": vpns }), offices(&[&key])).await;
+        assert!(error.contains("which one to change"), "{error}");
+    }
+    // It doesn't matter if they are the same.
+    let same = json!({ "networkconf": [first, vpn("s2", "203.0.113.1", true)] });
+    assert_eq!(write(same, offices(&[&key]), APPLY).await.len(), 1);
 }

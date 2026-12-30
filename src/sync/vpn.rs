@@ -8,7 +8,7 @@ use crate::services::VpnService;
 use crate::types::OpenEnum;
 
 use super::compare::Desired;
-use super::pairing::match_records;
+use super::pairing::{closeness, match_records};
 use super::references::References;
 use super::{Run, deletable, list_if_wanted, record_id};
 
@@ -52,9 +52,16 @@ pub(super) async fn sync_site_vpns(
     let (found, mut rest) = match_records(
         &models,
         existing,
-        |(_, desired), current| {
-            let same_type = u8::from(desired.vpn_type == current.vpn_type);
-            if desired.name == current.name { 1 + same_type } else { 0 }
+        run.options.prune,
+        |(config, desired), current| {
+            let same_type = desired.vpn_type == current.vpn_type;
+            // A type that the config doesn't name says less than an address.
+            let common = [
+                config.vpn_type.is_some() && same_type,
+                config.remote_ip.is_some() && desired.remote_host == current.remote_host,
+                same_type,
+            ];
+            closeness(desired.name == current.name, &common)
         },
         |(config, desired), current| updated_site_vpn(config, desired, current),
     )?;
@@ -172,10 +179,10 @@ async fn sync_wireguard_peers(
     let (found, rest) = match_records(
         &models,
         existing,
+        run.options.prune,
         // Names need not be unique, but the key is.
         |(_, desired), current| {
-            let same_key = u8::from(desired.public_key == current.public_key);
-            if desired.name == current.name { 1 + same_key } else { 0 }
+            closeness(desired.name == current.name, &[desired.public_key == current.public_key])
         },
         |(config, desired), current| {
             let unmanaged: &[&str] =

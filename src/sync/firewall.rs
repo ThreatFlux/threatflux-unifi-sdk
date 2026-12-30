@@ -1,5 +1,6 @@
 //! The firewall groups, firewall rules, port forwards and traffic rules sections.
 
+use crate::config::convert::normal_mac;
 use crate::config::{FirewallRuleConfig, TrafficRuleConfig};
 use crate::error::{Result, UnifiError};
 use crate::models::traffic::TrafficSchedule;
@@ -12,7 +13,7 @@ use super::compare::Desired;
 use super::export::{
     describes_port_forward, describes_rule, describes_traffic_rule, limits_by_address,
 };
-use super::pairing::{Found, match_records};
+use super::pairing::{Found, closeness, match_records};
 use super::references::References;
 use super::{Run, deletable, list_if_wanted};
 
@@ -37,7 +38,10 @@ async fn sync_firewall_groups(run: &mut Run<'_>) -> Result<(References, Vec<Fire
     let (found, mut rest) = match_records(
         &models,
         existing,
-        |(_, desired), current| u8::from(desired.name == current.name),
+        run.options.prune,
+        |(_, desired), current| {
+            closeness(desired.name == current.name, &[desired.group_type == current.group_type])
+        },
         |(_, desired), current| Desired::new(desired)?.update(current),
     )?;
     references.add(run.write(&models, found).await?);
@@ -45,16 +49,6 @@ async fn sync_firewall_groups(run: &mut Run<'_>) -> Result<(References, Vec<Fire
     rest.retain(|group| run.options.prune && group.group_type.is_known() && deletable(group));
     references.remove(rest.iter().map(|group| &group.id));
     Ok((references, rest))
-}
-
-/// Rank a record with the right name. One that a config can describe is the
-/// better match, because an export leaves out the others.
-const fn closeness(same_name: bool, describable: bool) -> u8 {
-    match (same_name, describable) {
-        (false, _) => 0,
-        (true, false) => 1,
-        (true, true) => 2,
-    }
 }
 
 /// Rulesets that a config file has a list for.
@@ -133,9 +127,15 @@ async fn sync_firewall_rules(
     let (found, mut rest) = match_records(
         &models,
         existing,
-        |(_, desired), current| {
+        run.options.prune,
+        // An export leaves out what a config can't describe, so the others are
+        // the better match here and below.
+        |(config, desired), current| {
             let same = desired.name == current.name && desired.ruleset == current.ruleset;
-            closeness(same, describes_rule(current))
+            let same_index = config.rule_index.is_some_and(|index| {
+                index == current.rule_index || current_rule_index(index) == Some(current.rule_index)
+            });
+            closeness(same, &[describes_rule(current), same_index])
         },
         |(config, desired), current| {
             desired_rule(config, desired.clone(), current)?.update(current)
@@ -176,8 +176,14 @@ async fn sync_port_forwards(run: &mut Run<'_>) -> Result<()> {
     let (found, mut rest) = match_records(
         &models,
         existing,
+        run.options.prune,
         |(_, desired), current| {
-            closeness(desired.name == current.name, describes_port_forward(current))
+            let common = [
+                describes_port_forward(current),
+                desired.dst_port == current.dst_port,
+                desired.protocol == current.protocol,
+            ];
+            closeness(desired.name == current.name, &common)
         },
         |(config, desired), current| {
             let unmanaged: &[&str] =
@@ -222,9 +228,14 @@ async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References) -> Result<
     let (mut found, mut rest) = match_records(
         &models,
         existing,
+        run.options.prune,
         |(_, desired), current| {
-            let same = desired.description == current.description;
-            closeness(same, describes_traffic_rule(current))
+            let common = [
+                describes_traffic_rule(current),
+                desired.matching_target == current.matching_target,
+                have_same_devices(desired, current),
+            ];
+            closeness(desired.description == current.description, &common)
         },
         |(config, desired), current| traffic_rule_update(config, desired, current),
     )?;
@@ -241,6 +252,21 @@ async fn sync_traffic_rules(run: &mut Run<'_>, networks: &References) -> Result<
     // Leave rules alone that a config can't hold.
     run.spare(&mut rest, |rule| describes_traffic_rule(rule) && deletable(rule))?;
     run.prune(rest).await
+}
+
+/// Whether two traffic rules are for the same devices.
+fn have_same_devices(one: &TrafficRule, other: &TrafficRule) -> bool {
+    let devices = |rule: &TrafficRule| -> Vec<_> {
+        let mac = |mac: &String| normal_mac(mac).unwrap_or_else(|| mac.clone());
+        let targets = rule.target_devices.iter();
+        targets
+            .map(|target| {
+                let client = target.client_mac.as_ref().map(mac);
+                (target.target_type.clone(), target.network_id.clone(), client)
+            })
+            .collect()
+    };
+    devices(one) == devices(other)
 }
 
 /// The targets of a traffic rule that have a list, with its field.
