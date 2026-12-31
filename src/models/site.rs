@@ -229,7 +229,15 @@ pub struct SystemLogQuery {
 
 impl Default for SystemLogQuery {
     fn default() -> Self {
-        let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+        Self::until(time::OffsetDateTime::now_utc())
+    }
+}
+
+impl SystemLogQuery {
+    /// Search the 30 days before a time. The entries of its last second count
+    /// too, so the milliseconds are kept.
+    fn until(end: time::OffsetDateTime) -> Self {
+        let now = end.unix_timestamp() * 1000 + i64::from(end.millisecond());
         let names = |names: &[&str]| names.iter().map(ToString::to_string).collect();
         Self {
             search_text: String::new(),
@@ -319,6 +327,22 @@ crate::redact::redacted_debug!(SystemLogEntry);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_system_log_query_covers_its_last_second() {
+        // 2027-01-01 12:00:00.900, and an entry 0.4 seconds before.
+        let (end, entry) = (1_798_804_800_900_i64, 1_798_804_800_500);
+        let time = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(end) * 1_000_000);
+        let query = SystemLogQuery::until(time.unwrap());
+        assert_eq!((query.timestamp_from, query.timestamp_to), (end - 2_592_000_000, end));
+        assert!((query.timestamp_from..=query.timestamp_to).contains(&entry));
+        let sent = serde_json::to_value(&query).unwrap();
+        assert_eq!(sent["timestampTo"], end);
+
+        let now = || time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+        let (before, query, after) = (now(), SystemLogQuery::default(), now());
+        assert!((before..=after).contains(&i128::from(query.timestamp_to)));
+    }
 
     #[test]
     fn test_site_display_name() {
