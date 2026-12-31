@@ -157,12 +157,15 @@ not automatically consumed by `UnifiConfig`.
 | CLI variable | Flag | Default |
 | ------------ | ---- | ------- |
 | `UNIFI_HOST` | `--host` | Required for connection-based commands |
-| `UNIFI_API_KEY` | `--api-key` | Used instead of the username and password; unset if empty |
+| `UNIFI_API_KEY` | `--api-key` | Used instead of the username and password |
 | `UNIFI_USERNAME` | `--username` | Required without an API key |
 | `UNIFI_PASSWORD` | `--password` | Required without an API key |
 | `UNIFI_SITE` | `--site` | `default` |
 | `UNIFI_VERIFY_SSL` | `--verify-ssl` | `true` with an API key, otherwise `false` |
 | `UNIFI_TIMEOUT` | `--timeout-secs` | `30` |
+
+An empty variable counts as unset, except that an empty `UNIFI_TIMEOUT` is an
+error. So an empty `UNIFI_VERIFY_SSL` doesn't turn verification off.
 
 `UNIFI_TIMEOUT_SECS` is used only by the credentialed integration-test
 harness; it is not the CLI timeout variable.

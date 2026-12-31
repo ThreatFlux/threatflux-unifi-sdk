@@ -42,7 +42,8 @@ This file records changes that need more context than a commit subject.
   defaults to enabled, and `DnsRecordConfig` has `priority`, `weight` and
   `port`. Add them to struct literals.
 - `unifi-cli --verify-ssl` also takes a value, as in `--verify-ssl=false`, and is
-  on by default with an API key. `vpn wireguard add-client` finds the only
+  on by default with an API key. An empty `UNIFI_VERIFY_SSL`, `UNIFI_SITE` or
+  other text variable counts as unset. `vpn wireguard add-client` finds the only
   server by itself, takes `--address`, and no longer sends `--tunnel full` to the
   controller, where it would route all traffic to that client.
 - **Breaking:** config files with an unknown key are refused, except in entries

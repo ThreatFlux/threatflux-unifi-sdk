@@ -4,10 +4,20 @@ use std::process::Command;
 
 /// Run the CLI against a mock server, without the caller's environment.
 async fn run(server: &MockServer, args: &[&str]) -> (bool, String) {
+    run_with(server, &[], args).await
+}
+
+/// The same, with these environment variables.
+async fn run_with(
+    server: &MockServer,
+    variables: &[(&str, &str)],
+    args: &[&str],
+) -> (bool, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_unifi-cli"));
     for variable in ["HOST", "USERNAME", "PASSWORD", "API_KEY", "SITE", "VERIFY_SSL", "TIMEOUT"] {
         command.env_remove(format!("UNIFI_{variable}"));
     }
+    command.envs(variables.iter().copied());
     command.args(["--host", &server.base_url()]).args(args);
     let output = tokio::task::spawn_blocking(move || command.output()).await.unwrap().unwrap();
     let text = if output.status.success() { output.stdout } else { output.stderr };
@@ -99,4 +109,31 @@ async fn an_empty_api_key_counts_as_unset() {
     let args = [&["--api-key", "k", "--two-factor-code", "123456"], &list[..]].concat();
     let (ok, output) = run(&server, &args).await;
     assert!(!ok && output.contains("API key"), "{output}");
+}
+
+#[tokio::test]
+async fn an_empty_verify_ssl_variable_counts_as_unset() {
+    let server = unifi_os().await;
+    for collection in
+        ["networkconf", "firewallgroup", "firewallrule", "portforward", "user", "usergroup"]
+    {
+        reply(&server, GET, format!("{SITE}/rest/{collection}"), envelope(json!([]))).await;
+    }
+    reply(&server, GET, format!("{SITE}/rest/setting/dns"), envelope(json!([]))).await;
+    reply(&server, GET, format!("{SITE}/stat/sysinfo"), envelope(json!([{ "version": "8.6.9" }])))
+        .await;
+    for collection in ["trafficrules", "static-dns", "wireguard/users"] {
+        reply(&server, GET, format!("{SITE_V2}/{collection}"), json!([])).await;
+    }
+    let info = json!({ "applicationVersion": "11.1.65" });
+    reply(&server, GET, "/proxy/network/integration/v1/info".to_string(), info).await;
+
+    // The export says which connection settings it was made with.
+    let export = ["--api-key", "k", "export"];
+    for (value, verified) in [("", true), (" ", true), ("true", true), ("false", false)] {
+        let (ok, output) = run_with(&server, &[("UNIFI_VERIFY_SSL", value)], &export).await;
+        assert!(ok && output.contains(&format!("verify_ssl: {verified}")), "{value:?}: {output}");
+    }
+    let (ok, output) = run(&server, &export).await;
+    assert!(ok && output.contains("verify_ssl: true"), "{output}");
 }

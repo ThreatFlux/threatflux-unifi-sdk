@@ -1,10 +1,13 @@
 //! Command-line arguments.
 
-use clap::builder::FalseyValueParser;
+mod verify_ssl;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use threatflux_unifi_sdk::types::{FirewallAction, FirewallRuleset, Protocol};
 use threatflux_unifi_sdk::{UnifiClient, UnifiConfig};
+
+use self::verify_ssl::{VerifySsl, VerifySslParser};
 
 #[derive(Debug, Parser)]
 #[command(name = "unifi-cli")]
@@ -51,9 +54,9 @@ pub struct ConnectionArgs {
         num_args = 0..=1,
         require_equals = true,
         default_missing_value = "true",
-        value_parser = FalseyValueParser::new()
+        value_parser = VerifySslParser
     )]
-    pub verify_ssl: Option<bool>,
+    pub verify_ssl: Option<VerifySsl>,
 
     /// Request timeout seconds
     #[arg(long, env = "UNIFI_TIMEOUT", default_value_t = 30)]
@@ -61,30 +64,30 @@ pub struct ConnectionArgs {
 }
 
 impl ConnectionArgs {
-    /// The API key, if there is one. An empty variable counts as unset.
+    /// The API key, if there is one.
     fn api_key(&self) -> Option<&str> {
-        self.api_key.as_deref().filter(|key| !key.is_empty())
+        given(self.api_key.as_ref())
     }
 
+    /// The settings, with those of the kind of sign-in where none is given.
     fn to_config(&self) -> anyhow::Result<UnifiConfig> {
-        let host =
-            self.host.clone().ok_or_else(|| anyhow::anyhow!("UNIFI_HOST or --host is required"))?;
+        let host = required(self.host.as_ref(), "UNIFI_HOST or --host is required")?;
         let config = if self.api_key().is_some() {
             UnifiConfig::for_api_key(host)
         } else {
-            let username = self.username.clone().ok_or_else(|| {
-                anyhow::anyhow!("UNIFI_USERNAME or --username is required without an API key")
-            })?;
-            let password = self.password.clone().ok_or_else(|| {
-                anyhow::anyhow!("UNIFI_PASSWORD or --password is required without an API key")
-            })?;
+            let username = required(
+                self.username.as_ref(),
+                "UNIFI_USERNAME or --username is required without an API key",
+            )?;
+            let password = required(
+                self.password.as_ref(),
+                "UNIFI_PASSWORD or --password is required without an API key",
+            )?;
             UnifiConfig::new(host, username, password)
         };
-        let verify_ssl = self.verify_ssl.unwrap_or(config.verify_ssl);
-        Ok(config
-            .with_site(self.site.clone())
-            .with_verify_ssl(verify_ssl)
-            .with_timeout(self.timeout_secs))
+        let site = given(Some(&self.site)).unwrap_or("default");
+        let verify_ssl = self.verify_ssl.and_then(|value| value.0).unwrap_or(config.verify_ssl);
+        Ok(config.with_site(site).with_verify_ssl(verify_ssl).with_timeout(self.timeout_secs))
     }
 
     pub async fn connect(&self) -> anyhow::Result<UnifiClient> {
@@ -99,6 +102,15 @@ impl ConnectionArgs {
         };
         Ok(client)
     }
+}
+
+/// A setting that isn't empty. An empty variable counts as unset.
+fn given(value: Option<&String>) -> Option<&str> {
+    value.map(String::as_str).filter(|value| !value.is_empty())
+}
+
+fn required<'a>(value: Option<&'a String>, missing: &'static str) -> anyhow::Result<&'a str> {
+    given(value).ok_or_else(|| anyhow::anyhow!(missing))
 }
 
 #[derive(Debug, Subcommand)]
