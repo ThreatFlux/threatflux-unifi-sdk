@@ -18,12 +18,12 @@ This file records changes that need more context than a commit subject.
 It has breaking changes, each marked **Breaking** below. In short:
 
 - Enums and `UnifiError` need a `_` arm where you match on them.
-- Models have new fields, such as `extra`. Use their constructors instead of
-  struct literals.
+- Models have new fields, such as `extra`. Use their constructors, or add the
+  new fields to struct literals where a model has none, such as `PortOverride`.
 - `TrafficRule` has the controller's shape, and `to_model` of five config types
   returns a `Result`.
 - Config files with unknown keys, ambiguous names or invalid MAC addresses are
-  refused.
+  refused. Entries of `networks` still take any key, as a controller field.
 - Server errors are `ServerError`, a reply that can't be read after a write is
   `UnreadableReply`, and errors have only known codes, not the text of a reply.
 - `FirewallService` refuses legacy rules on a site with the zone-based firewall.
