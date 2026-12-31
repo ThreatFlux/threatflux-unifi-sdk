@@ -297,6 +297,56 @@ async fn what_only_the_first_lookup_tells_is_not_lost_in_a_change() {
     }
 }
 
+/// The rollback of a prune creates networks with new IDs, so the undo of a
+/// release has to name the one of the client.
+#[tokio::test]
+async fn a_reservation_is_not_released_without_its_network() {
+    let release = ("PUT rest/user/u1".to_string(), json!({ "use_fixedip": false }));
+    let delete = ("DELETE rest/networkconf/unused".to_string(), Value::Null);
+    let part = without(reserved(), &["network_id"]);
+    for (first, reads, expected) in [
+        (reserved(), 1, vec![delete.clone()]),
+        (reserved(), 2, vec![delete.clone()]),
+        (reserved(), 3, vec![delete]),
+        // It is released if no read names one, but then no network is deleted.
+        (part.clone(), 3, vec![release]),
+    ] {
+        let site = site_with_changing_list(&first, reads, &part, &part).await;
+        let client = connect(&site.server).await;
+        apply(&client, &load(json!({})).unwrap(), PRUNE).await.unwrap();
+        assert_eq!(site.writes(), expected, "{first} {reads}");
+    }
+}
+
+#[tokio::test]
+async fn a_client_with_a_value_of_another_kind_is_not_changed() {
+    let bare = json!({ "_id": "u1", "mac": NEW });
+    let config = json!({ "dhcp_reservations": [{ "mac": NEW, "ip": "10.0.0.5", "name": "New" }] });
+    for fields in [
+        json!({ "use_fixedip": true, "fixed_ip": 1234 }),
+        json!({ "use_fixedip": "yes", "fixed_ip": "10.0.0.4" }),
+        json!({ "network_id": 5 }),
+        json!({ "name": ["Old"] }),
+    ] {
+        let found = with(bare.clone(), &fields);
+        for options in [APPLY, PRUNE] {
+            let site = site_with_changing_list(&bare, 9, &bare, &found).await;
+            let client = connect(&site.server).await;
+            let config = load(config.clone()).unwrap();
+            let error = apply(&client, &config, options).await.unwrap_err();
+            assert!(error.to_string().contains("undone safely"), "{error}");
+            assert_eq!(site.writes(), [], "{found}");
+        }
+    }
+    // A prune can't tell the network of such a client.
+    for fields in [json!({ "use_fixedip": "yes" }), json!({ "attr_no_delete": 1 })] {
+        let site = site_with_changing_list(&bare, 9, &bare, &with(bare.clone(), &fields)).await;
+        let client = connect(&site.server).await;
+        apply(&client, &load(json!({})).unwrap(), PRUNE).await.unwrap();
+        assert_eq!(site.writes(), [], "{fields}");
+    }
+}
+
 /// What the plan read holds in the sync itself, whatever that leaves out.
 #[tokio::test]
 async fn a_client_that_only_the_plan_saw_keeps_its_network() {

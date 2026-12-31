@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
+use tracing::warn;
 
 use crate::client::UnifiClient;
 use crate::config::convert::{checked_mac, is_same_mac, normal_mac};
@@ -224,7 +225,14 @@ async fn release_reservation(run: &mut Run<'_>, reservation: DhcpReservation) ->
         return Ok(());
     };
     let id = client_id(record)?;
+    if let Err(error) = check_undoable(run, &released, &known) {
+        warn!("Kept a reservation that the config doesn't have: {error}");
+        spare_networks(run, &released, &records);
+        return Ok(());
+    }
     released.network_id = known_network(&known);
+    // An undo couldn't refer to the network if that was created again.
+    run.has_unknown_network |= known["network_id"].is_null();
     let payload = previous_fields(&released, &known);
     let undo = RollbackAction::Upsert { resource: ResourceKind::DhcpReservation, payload };
     let fields = json!({ "use_fixedip": false });
@@ -308,16 +316,22 @@ pub(super) async fn spare_unreserved_clients(run: &mut Run<'_>) -> Result<()> {
 }
 
 fn is_protected(client: &Value) -> bool {
-    client["attr_no_delete"] == true
+    is_marked(client, "attr_no_delete")
 }
 
 /// Whether the records of a client show a reservation or a part of one. An
 /// address alone is a part, unless a record says that it isn't in use.
 fn may_be_reserved(records: &[Value]) -> bool {
-    let has = |field: &str, value: &Value| records.iter().any(|record| record[field] == *value);
+    let is_denied = || records.iter().any(|record| record["use_fixedip"] == false);
     let has_address =
         || records.iter().any(|record| !record["fixed_ip"].is_null() && record["fixed_ip"] != "");
-    has("use_fixedip", &json!(true)) || (!has("use_fixedip", &json!(false)) && has_address())
+    records.iter().any(|record| is_marked(record, "use_fixedip")) || (!is_denied() && has_address())
+}
+
+/// Whether a field is there and not off. Any other value than a flag is taken as
+/// on, because that changes less.
+fn is_marked(record: &Value, field: &str) -> bool {
+    !record[field].is_null() && record[field] != false
 }
 
 /// The reservations for an export.
@@ -397,7 +411,16 @@ fn known_fields(desired: &DhcpReservation, records: &[Value]) -> Result<Value> {
                 desired.name()
             ))
         })?;
-        if !value.is_null() {
+        // An undo couldn't send back what isn't of the usual kind.
+        let is_usual = if field == "use_fixedip" { value.is_boolean() } else { value.is_string() };
+        if !is_usual && !value.is_null() {
+            return Err(UnifiError::InvalidResponse(format!(
+                "the controller gives {value} as {field} of the client {}, so a change to it \
+                 couldn't be undone safely",
+                desired.name()
+            )));
+        }
+        if is_usual {
             known[field] = value.clone();
         }
     }
