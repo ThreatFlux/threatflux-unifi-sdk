@@ -39,10 +39,11 @@ configuration longer than needed.
 
 ## TLS in production
 
-The current `verify_ssl = false` default is a legacy compatibility choice for
-self-signed controller certificates. It disables certificate validation and
-can allow a man-in-the-middle attacker to capture controller credentials,
-cookies, and mutations.
+The current `verify_ssl = false` default of `UnifiConfig::new` and of declarative
+files is a legacy compatibility choice for self-signed controller certificates.
+`UnifiConfig::for_api_key` verifies certificates. The false default disables
+certificate validation and can allow a man-in-the-middle attacker to capture
+controller credentials, cookies, and mutations.
 
 Use a trusted HTTPS endpoint in production:
 
@@ -59,8 +60,8 @@ or trust failure by disabling verification on an untrusted network. Avoid an
 explicit `http://` host because credentials and session data would be sent
 without transport encryption.
 
-The default stays false so that existing callers keep connecting. Callers must
-opt in to verification.
+The default stays false so that existing callers keep connecting. Callers that
+sign in with a password must opt in to verification.
 
 ## Authentication and controller detection
 
@@ -129,7 +130,8 @@ rule and a misspelled section does not count as empty. Only entries of
 `networks` take other keys. They are fields of the controller's network record
 and are sent as they are.
 
-The declarative `unifi.verify_ssl` field also defaults to false when omitted.
+The declarative `unifi.verify_ssl` field also defaults to false when omitted, even
+with an `api_key`.
 Set it explicitly:
 
 ```yaml

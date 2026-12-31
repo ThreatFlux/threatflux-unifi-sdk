@@ -37,13 +37,21 @@ the maintainers.
 
 ## Deployment security
 
-`UnifiConfig` currently disables TLS certificate verification by default.
+Whether TLS certificates are verified by default depends on how a connection is
+configured:
+
+- **Off:** `UnifiConfig::new`, for a username and password, and the `unifi`
+  section of a declarative file, also one with an API key. Turn it on with
+  `.with_verify_ssl(true)` or `verify_ssl: true`.
+- **On:** `UnifiConfig::for_api_key`, and `SiteManagerClient` always.
+- **`unifi-cli` options:** on with an API key and off otherwise, unless
+  `--verify-ssl` or `UNIFI_VERIFY_SSL` says so.
+
 Production deployments should enable verification whenever a trusted
 controller certificate or certificate authority can be configured. If
-compatibility forces use of the insecure default, isolate the management
-network and explicitly accept and mitigate the resulting man-in-the-middle
-risk. See [configuration and security](docs/configuration.md) for the exact
-behavior.
+compatibility forces you to leave it off, isolate the management network and
+explicitly accept and mitigate the resulting man-in-the-middle risk. See
+[configuration and security](docs/configuration.md) for the exact behavior.
 
 `Debug` output of `UnifiConfig` replaces the password with a placeholder, but
 the field itself is a public `String`, so do not log it. Use a least-privilege

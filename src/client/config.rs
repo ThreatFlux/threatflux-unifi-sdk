@@ -17,7 +17,7 @@ const DEFAULT_SITE: &str = "default";
 /// [`Self::new`] defaults [`Self::verify_ssl`] to `false` for compatibility
 /// with self-signed controllers. This disables certificate validation. Set it
 /// to `true` for production after configuring a trusted controller
-/// certificate.
+/// certificate. [`Self::for_api_key`] sets it to `true`.
 #[derive(Clone)]
 pub struct UnifiConfig {
     /// Base URL of the UniFi controller (e.g., `https://192.168.1.1`). A path in
@@ -31,8 +31,8 @@ pub struct UnifiConfig {
     pub site: String,
     /// Whether to verify TLS certificates.
     ///
-    /// The compatibility default is `false`; production callers should
-    /// explicitly enable verification.
+    /// The compatibility default of [`Self::new`] is `false`; production callers
+    /// should explicitly enable verification.
     pub verify_ssl: bool,
     /// Request timeout in seconds.
     pub timeout_secs: u64,

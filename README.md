@@ -57,8 +57,11 @@ boundaries.
 ## Compatibility status
 
 The client implements both the UniFi OS proxy path and the classic controller
-path. Detection is a login-endpoint heuristic, not version negotiation. The
-repository's credentialed tests exercise a smoke check, a network lifecycle,
+path. Detection is a heuristic, not version negotiation: it asks the login
+endpoint, and if that answer is inconclusive, such as HTTP 401, the controller's
+root page. A proxy has to pass both on. See the
+[connection sequence](docs/configuration.md#authentication-and-controller-detection).
+The repository's credentialed tests exercise a smoke check, a network lifecycle,
 and a firewall-group lifecycle against whichever controller the maintainer
 configures; they do not establish a controller-model or firmware support
 matrix.
@@ -126,7 +129,8 @@ unifi-cli --help
 declarative connection schema for compatibility with controllers that ship
 self-signed certificates. Internally, this enables reqwest's
 `danger_accept_invalid_certs` option. It can expose credentials and session
-cookies to an active network attacker.
+cookies to an active network attacker. `UnifiConfig::for_api_key` turns
+verification on.
 
 For production, install a certificate trusted by the client runtime (or trust
 the controller's issuing CA) and call `.with_verify_ssl(true)` whenever that is
@@ -229,7 +233,7 @@ features do not currently gate this surface.
 | `username` | Required | Sent to the controller login endpoint |
 | `password` | Required | Keep in a secret provider; `Debug` output of the config hides it, but the field is public |
 | `site` | `default` | Active UniFi site |
-| `verify_ssl` | `false` | Security-sensitive compatibility default; enable in production |
+| `verify_ssl` | `false` | Security-sensitive compatibility default of `UnifiConfig::new`; enable in production |
 | `timeout_secs` | `30` | reqwest request timeout |
 
 `UnifiConfig::for_api_key(host)` leaves the username and password empty and

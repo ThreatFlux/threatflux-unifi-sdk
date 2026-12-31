@@ -26,7 +26,8 @@
 //! compatibility with self-signed controllers. This is unsafe on an untrusted
 //! network. Configure a certificate trusted by the client runtime and call
 //! [`UnifiConfig::with_verify_ssl(true)`](UnifiConfig::with_verify_ssl) in
-//! production. Changing the default requires a separate compatibility plan.
+//! production. [`UnifiConfig::for_api_key`] verifies certificates. Changing the
+//! default requires a separate compatibility plan.
 //!
 //! ## Quick start
 //!
@@ -61,7 +62,8 @@
 //!
 //! ## Runtime boundaries
 //!
-//! - Controller-type detection is a heuristic, not version negotiation.
+//! - Controller-type detection is a heuristic, not version negotiation. It asks
+//!   the login endpoint and, if that is inconclusive, the root page.
 //! - The SDK has no automatic request replay or backoff policy.
 //! - Every request returns [`UnifiError::SessionExpired`] on 401 without
 //!   being replayed. A caller retry causes login before the next request. With
