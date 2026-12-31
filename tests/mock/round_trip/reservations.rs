@@ -436,10 +436,36 @@ async fn an_export_looks_up_what_the_list_leaves_out_of_a_client() {
         assert!(report.changes.is_empty(), "{listed} {client}: {:?}", report.changes);
         assert_eq!(site.writes(), []);
     }
-    // Nothing tells whether this one has a reservation.
-    let site = site_with_changing_list(&bare, 1, &whole, &json!(null)).await;
-    let error = export_with_warnings(&connect(&site.server).await).await.unwrap_err();
-    assert!(error.to_string().contains("can't tell whether the client"), "{error}");
+}
+
+/// Whichever of the two is right, a prune with an export that took the other
+/// would change the client.
+#[tokio::test]
+async fn an_export_fails_if_the_controller_is_unclear_about_a_client() {
+    let mac = "aa:bb:cc:00:00:01";
+    let client = |fields: Value| with(json!({ "_id": "u1", "mac": mac }), &fields);
+    let fixed = |ip: &str| json!({ "use_fixedip": true, "fixed_ip": ip, "network_id": "kept" });
+    let whole = client(with(fixed("10.0.0.4"), &json!({ "blocked": true })));
+    let (none, lost) = (json!(null), "doesn't find it by its MAC address");
+    for (listed, found, reason) in [
+        (client(json!({})), &none, lost),
+        (client(json!({ "use_fixedip": false })), &none, lost),
+        (client(json!({ "blocked": false })), &none, lost),
+        (client(fixed("10.0.0.4")), &none, lost),
+        (client(json!({ "use_fixedip": false })), &whole, "more than one use_fixedip"),
+        (client(json!({ "blocked": false })), &whole, "more than one blocked"),
+        (client(fixed("10.0.0.5")), &whole, "more than one fixed_ip"),
+        (
+            client(with(fixed("10.0.0.4"), &json!({ "network_id": "unused" }))),
+            &whole,
+            "more than one network_id",
+        ),
+    ] {
+        let site = site_with_changing_list(&listed, 1, &whole, found).await;
+        let error = export_with_warnings(&connect(&site.server).await).await.unwrap_err();
+        assert!(error.to_string().contains(reason), "{listed} {found}: {error}");
+        assert_eq!(site.writes(), []);
+    }
 }
 
 #[tokio::test]
