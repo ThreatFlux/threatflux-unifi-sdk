@@ -73,8 +73,8 @@ matrix.
 | Before 9 | The typed services. The official API is missing or covers little. |
 
 This table and the endpoints come from Ubiquiti's documentation, release notes
-and other clients. They are tested against replies in the documented form, not
-against each release.
+and other clients. They are tested against a local mock server with replies in
+the documented form. **Version 0.8.0 was not tested on a real controller.**
 
 Many controller endpoints are internal, undocumented, or reverse-engineered.
 Treat an implemented operation as available in the SDK, not as a guarantee

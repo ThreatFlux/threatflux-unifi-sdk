@@ -6,6 +6,29 @@ This file records changes that need more context than a commit subject.
 
 ## [Unreleased]
 
+## [0.8.0]
+
+> **Not tested on a real controller.** Everything new or changed in this release
+> was tested only against a local mock server, with replies in the form that
+> Ubiquiti's documentation or other clients describe. Make a backup and try it on
+> a controller that you can afford to break first. Start with a sign-in and one
+> harmless write, then compare the other ports of a switch before and after a
+> change to one port, and read the output of `diff` before you run `sync`.
+
+It has breaking changes, each marked **Breaking** below. In short:
+
+- Enums and `UnifiError` need a `_` arm where you match on them.
+- Models have new fields, such as `extra`. Use their constructors instead of
+  struct literals.
+- `TrafficRule` has the controller's shape, and `to_model` of five config types
+  returns a `Result`.
+- Config files with unknown keys, ambiguous names or invalid MAC addresses are
+  refused.
+- Server errors are `ServerError`, a reply that can't be read after a write is
+  `UnreadableReply`, and errors have only known codes, not the text of a reply.
+- `FirewallService` refuses legacy rules on a site with the zone-based firewall.
+  Use `official::NetworkApi` there.
+
 ### Added
 
 - `unifi-cli` takes `--api-key` (`UNIFI_API_KEY`) and `--two-factor-code`, and
