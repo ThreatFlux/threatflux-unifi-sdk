@@ -24,7 +24,9 @@ use crate::error::{Result, UnifiError};
 use crate::redact::without_secrets;
 use crate::services::FirewallService;
 
-use self::clients::{sync_blocked_clients, sync_client_groups, sync_dhcp_reservations};
+use self::clients::{
+    spare_unclear_clients, sync_blocked_clients, sync_client_groups, sync_dhcp_reservations,
+};
 use self::dns::sync_dns;
 pub use self::export::{export_config, export_with_warnings};
 use self::firewall::sync_firewall;
@@ -226,7 +228,14 @@ async fn apply_all(
         // Before anything is written: these rules would not take effect.
         FirewallService::new(client).require_legacy_firewall().await?;
     }
-    let run = &mut Run { client, config, options, report, in_use: HashSet::new() };
+    let run = &mut Run {
+        client,
+        config,
+        options,
+        report,
+        in_use: HashSet::new(),
+        unclear_clients: Vec::new(),
+    };
     let (mut networks, old_networks) = sync_networks(run).await?;
     // VPNs are networks too, so rules can refer to them.
     let old_site_vpns = sync_site_vpns(run, &mut networks).await?;
@@ -237,6 +246,9 @@ async fn apply_all(
     sync_client_groups(run).await?;
     sync_blocked_clients(run).await?;
     // Last, because records changed above may have referred to them.
+    if run.may_prune_unused(&old_networks) {
+        spare_unclear_clients(run).await?;
+    }
     run.prune_unused(old_groups).await?;
     run.prune_unused(old_site_vpns).await?;
     run.prune_unused(old_networks).await
@@ -250,6 +262,11 @@ struct Run<'a> {
     report: &'a mut SyncReport,
     /// IDs that records refer to which a prune leaves alone.
     in_use: HashSet<String>,
+    /// The MAC addresses of clients whose record in the list leaves open if they
+    /// have a reservation, or in which network, and whether it marks them as
+    /// protected or reserved. Each takes a request to find out, so this is left
+    /// until a network may be pruned.
+    unclear_clients: Vec<(String, bool)>,
 }
 
 impl Run<'_> {
@@ -273,6 +290,12 @@ impl Run<'_> {
     ) -> impl Fn(&T) -> bool + use<T, F> {
         let prune = self.options.prune;
         move |record| prune && is_managed(record) && deletable(record)
+    }
+
+    /// Whether [`Self::prune_unused`] may find one to delete.
+    fn may_prune_unused<T: Record>(&self, records: &[T]) -> bool {
+        let is_unused = |id: String| !self.in_use.contains(&id);
+        self.options.prune && records.iter().filter_map(Record::id).any(is_unused)
     }
 
     /// Prune records that others can refer to, except those still in use.

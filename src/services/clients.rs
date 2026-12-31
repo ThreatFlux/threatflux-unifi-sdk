@@ -66,7 +66,7 @@ impl<'a> ClientService<'a> {
     }
 
     /// The records that the controller finds by a MAC address.
-    async fn look_up(&self, mac: &str) -> Result<Vec<Value>> {
+    pub(crate) async fn look_up(&self, mac: &str) -> Result<Vec<Value>> {
         // Controllers store MAC addresses in lower case and with colons.
         let usual = normal_mac(mac).unwrap_or_else(|| mac.to_lowercase());
         let path = format!("stat/user/{}", path_segment(&usual)?);

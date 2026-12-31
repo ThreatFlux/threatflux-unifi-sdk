@@ -284,6 +284,45 @@ async fn a_prune_spares_a_network_that_only_one_record_names() {
 }
 
 #[tokio::test]
+async fn a_prune_spares_the_network_of_a_client_that_the_list_describes_in_part() {
+    let mac = "aa:bb:cc:00:00:01";
+    let network = |id: &str| json!({ "_id": id, "name": id, "purpose": "corporate" });
+    let reserved = json!({ "_id": "u1", "mac": mac, "use_fixedip": true, "fixed_ip": "10.0.0.4",
+                           "network_id": "kept" });
+    let protected = with(reserved.clone(), &json!({ "attr_no_delete": true }));
+    let without = |client: &Value, fields: &[&str]| {
+        let mut client = client.clone();
+        client.as_object_mut().unwrap().retain(|field, _| !fields.contains(&field.as_str()));
+        client
+    };
+    let flags = ["use_fixedip", "attr_no_delete"];
+    for (listed, found) in [
+        (without(&protected, &["fixed_ip"]), protected.clone()),
+        (without(&protected, &["fixed_ip", "network_id"]), protected.clone()),
+        (without(&protected, &["fixed_ip", "network_id"]), without(&protected, &flags)),
+        (without(&protected, &["fixed_ip", "use_fixedip"]), without(&reserved, &["network_id"])),
+        (without(&reserved, &["fixed_ip"]), reserved.clone()),
+        (without(&reserved, &["use_fixedip"]), reserved.clone()),
+        (json!({ "_id": "u1", "mac": mac }), protected),
+    ] {
+        let networks = [network("kept"), network("unused")];
+        let site = Site::new(json!({ "networkconf": networks, "user": [listed] })).await;
+        let path = format!("{SITE}/stat/user/{mac}");
+        reply(&site.server, GET, path, envelope(json!([found]))).await;
+        let client = connect(&site.server).await;
+        apply(&client, &load(json!({})).unwrap(), PRUNE).await.unwrap();
+        let unused = ("DELETE rest/networkconf/unused".to_string(), Value::Null);
+        assert_eq!(site.writes(), [unused], "{listed}");
+    }
+
+    // One that is known to have no reservation keeps nothing.
+    let user = json!([{ "_id": "u1", "mac": mac, "network_id": "kept" }]);
+    let site = json!({ "networkconf": [network("kept")], "user": user });
+    let writes = write(site, json!({}), PRUNE).await;
+    assert_eq!(writes, [("DELETE rest/networkconf/kept".to_string(), Value::Null)]);
+}
+
+#[tokio::test]
 async fn an_undo_of_a_prune_restores_what_the_client_had_last() {
     let mac = "aa:bb:cc:00:00:01";
     let client = |fields: Value| with(json!({ "_id": "u1", "mac": mac }), &fields);
