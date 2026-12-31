@@ -92,14 +92,20 @@ impl<'a> ClientService<'a> {
         Ok(clients)
     }
 
+    /// All records that the controller has for a MAC address.
+    pub(crate) async fn records(&self, mac: &str) -> Result<Vec<Value>> {
+        let mut found = self.look_up(mac).await?;
+        found.extend(self.list_with(mac).await?);
+        Ok(found)
+    }
+
     /// The records of a client to change, all with one ID, or none for one that
     /// isn't known. Fails if several clients have the MAC address, because the
     /// change could reach the wrong one.
     ///
     /// One of the records may lack fields that another has.
     pub(crate) async fn find_to_change(&self, mac: &str) -> Result<Vec<Value>> {
-        let mut found = self.look_up(mac).await?;
-        found.extend(self.list_with(mac).await?);
+        let found = self.records(mac).await?;
         if found.iter().any(|client| client["_id"] != found[0]["_id"]) {
             return Err(shared_mac(mac));
         }
@@ -113,7 +119,12 @@ impl<'a> ClientService<'a> {
         let found = self.find_to_change(mac).await?;
         let client =
             found.first().ok_or_else(|| UnifiError::NotFound(format!("Client {mac} not found")))?;
-        let path = format!("rest/user/{}", path_segment(&client_id(client)?)?);
+        self.update_record(&client_id(client)?, fields).await
+    }
+
+    /// Change some fields of the client record `id`.
+    pub(crate) async fn update_record(&self, id: &str, fields: &Value) -> Result<()> {
+        let path = format!("rest/user/{}", path_segment(id)?);
         let _: Value = self.client.put(&path, fields).await?;
         Ok(())
     }

@@ -235,6 +235,74 @@ async fn a_protected_reservation_and_its_network_are_not_pruned() {
 }
 
 #[tokio::test]
+async fn a_reservation_that_only_one_record_protects_is_not_pruned() {
+    let mac = "aa:bb:cc:00:00:01";
+    let network = |id: &str| json!({ "_id": id, "name": id, "purpose": "corporate" });
+    let reserved = json!({ "_id": "u1", "mac": mac, "use_fixedip": true, "fixed_ip": "10.0.0.4",
+                           "network_id": "kept" });
+    let marked = |mark: Value| with(reserved.clone(), &json!({ "attr_no_delete": mark }));
+    let protected = marked(json!(true));
+    for (listed, found) in [
+        (reserved.clone(), protected.clone()),
+        (marked(json!(false)), protected.clone()),
+        (protected.clone(), reserved.clone()),
+        (protected, marked(json!(false))),
+    ] {
+        let networks = [network("kept"), network("unused")];
+        let site = Site::new(json!({ "networkconf": networks, "user": [listed] })).await;
+        let path = format!("{SITE}/stat/user/{mac}");
+        reply(&site.server, GET, path, envelope(json!([found]))).await;
+        let client = connect(&site.server).await;
+        apply(&client, &load(json!({})).unwrap(), PRUNE).await.unwrap();
+        assert_eq!(site.writes(), [("DELETE rest/networkconf/unused".to_string(), Value::Null)]);
+    }
+}
+
+#[tokio::test]
+async fn a_prune_spares_a_network_that_only_one_record_names() {
+    let mac = "aa:bb:cc:00:00:01";
+    let network = |id: &str| json!({ "_id": id, "name": id, "purpose": "corporate" });
+    let bare = json!({ "_id": "u1", "mac": mac, "use_fixedip": true, "fixed_ip": "10.0.0.4" });
+    let named = with(bare.clone(), &json!({ "network_id": "kept" }));
+    let protected = |client: &Value| with(client.clone(), &json!({ "attr_no_delete": true }));
+    let wanted = json!({ "dhcp_reservations": [{ "mac": mac, "ip": "10.0.0.4" }] });
+    // The config has the reservation as it is, or the controller protects it.
+    for (listed, found, sections) in [
+        (bare.clone(), named.clone(), wanted.clone()),
+        (named.clone(), bare.clone(), wanted),
+        (protected(&bare), named.clone(), json!({})),
+        (bare, protected(&named), json!({})),
+    ] {
+        let networks = [network("kept"), network("unused")];
+        let site = Site::new(json!({ "networkconf": networks, "user": [listed] })).await;
+        let path = format!("{SITE}/stat/user/{mac}");
+        reply(&site.server, GET, path, envelope(json!([found]))).await;
+        let client = connect(&site.server).await;
+        apply(&client, &load(sections).unwrap(), PRUNE).await.unwrap();
+        assert_eq!(site.writes(), [("DELETE rest/networkconf/unused".to_string(), Value::Null)]);
+    }
+}
+
+#[tokio::test]
+async fn an_undo_of_a_prune_restores_what_the_client_had_last() {
+    let mac = "aa:bb:cc:00:00:01";
+    let client = |fields: Value| with(json!({ "_id": "u1", "mac": mac }), &fields);
+    let reserved = json!({ "use_fixedip": true, "fixed_ip": "10.0.0.4", "network_id": "a" });
+    // The list lacks the network, and the name is of no concern.
+    let listed = client(json!({ "use_fixedip": true, "fixed_ip": "10.0.0.4", "name": "Old" }));
+    let site = Site::new(json!({ "user": [listed] })).await;
+    let found = with(client(reserved.clone()), &json!({ "name": "New" }));
+    let path = format!("{SITE}/stat/user/{mac}");
+    reply(&site.server, GET, path, envelope(json!([found]))).await;
+    let connected = connect(&site.server).await;
+    let report = apply(&connected, &load(json!({})).unwrap(), PRUNE).await.unwrap();
+    let path = "PUT rest/user/u1".to_string();
+    assert_eq!(site.writes(), [(path.clone(), json!({ "use_fixedip": false }))]);
+    report.rollback(&connected).await.unwrap();
+    assert_eq!(site.writes(), [(path, reserved)]);
+}
+
+#[tokio::test]
 async fn a_reservation_in_a_deleted_network_is_exported_without_it() {
     let site = json!({ "user": [{ "_id": "u1", "mac": MAC, "use_fixedip": true,
                                   "fixed_ip": "10.0.0.4", "network_id": "deleted" }] });

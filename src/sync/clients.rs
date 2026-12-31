@@ -31,7 +31,7 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &Referen
     let Existing { reservations: existing, protected, .. } = existing;
     let deletes =
         run.deletes(|reservation: &DhcpReservation| !protected.contains(&reservation.name()));
-    let (found, mut rest) = match_records(
+    let (found, rest) = match_records(
         &models,
         existing,
         &deletes,
@@ -44,8 +44,14 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, networks: &Referen
     for ((_, desired), found) in models.into_iter().zip(found) {
         sync_reservation(run, desired, found).await?;
     }
-    run.spare(&mut rest, &deletes)?;
-    run.prune(rest).await
+    for reservation in rest {
+        if deletes(&reservation) {
+            release_reservation(run, reservation).await?;
+        } else {
+            spare_network(run, &reservation).await?;
+        }
+    }
+    Ok(())
 }
 
 /// What the controller has.
@@ -123,10 +129,7 @@ async fn sync_reservation(
     found: Found<DhcpReservation>,
 ) -> Result<()> {
     match found {
-        Found::Unchanged(current) => {
-            collect_references(current.to_stored()?, &mut run.in_use);
-            Ok(())
-        }
+        Found::Unchanged(current) => spare_network(run, &current).await,
         // Not what the list's record would become, because that has the network
         // and name of a moment ago in the fields that the config leaves out.
         Found::Changed { .. } => change_client(run, SyncAction::Update, desired).await,
@@ -151,11 +154,59 @@ async fn change_client(
     let known = known_fields(&desired, &records)?;
     if desired.network_id.is_none() {
         // Sent although it stays the same, so that it is the one spared.
-        let network = known["network_id"].as_str().filter(|id| !id.is_empty());
-        desired.network_id = network.map(ToString::to_string);
+        desired.network_id = known_network(&known);
     }
     let undo = previous_fields(&desired, &known);
     write_reservation(run, action, &desired, Some(id), Some(undo)).await
+}
+
+/// Release a reservation that the config doesn't have, or plan it.
+///
+/// As for a change, all follows from records that are read once. The controller
+/// may say in only one of them that the client is protected, and then nothing
+/// of it is touched.
+async fn release_reservation(run: &mut Run<'_>, reservation: DhcpReservation) -> Result<()> {
+    let clients = ClientService::new(run.client);
+    let records = clients.find_to_change(&reservation.mac_address).await?;
+    if records.iter().any(|record| record["attr_no_delete"] == true) {
+        spare_networks(run, &reservation, &records);
+        return Ok(());
+    }
+    let change = record_change(SyncAction::Delete, &reservation);
+    // The name stays, so the undo has none.
+    let mut released = DhcpReservation { name: None, ..reservation };
+    let known = known_fields(&released, &records)?;
+    let Some(record) = records.first().filter(|_| has_reservation(&known)) else {
+        // Someone else released it since the list was read.
+        return Ok(());
+    };
+    let id = client_id(record)?;
+    released.network_id = known_network(&known);
+    let payload = previous_fields(&released, &known);
+    let undo = RollbackAction::Upsert { resource: ResourceKind::DhcpReservation, payload };
+    let fields = json!({ "use_fixedip": false });
+    run.make(change, undo, clients.update_record(&id, &fields)).await.map(drop)
+}
+
+/// Keep the network of a reservation that stays as it is from being pruned.
+async fn spare_network(run: &mut Run<'_>, reservation: &DhcpReservation) -> Result<()> {
+    if run.options.prune {
+        let clients = ClientService::new(run.client);
+        let records = clients.records(&reservation.mac_address).await?;
+        spare_networks(run, reservation, &records);
+    }
+    Ok(())
+}
+
+/// The records may name a network that the list left out or didn't have yet.
+fn spare_networks(run: &mut Run<'_>, reservation: &DhcpReservation, records: &[Value]) {
+    run.in_use.extend(reservation.network_id.clone());
+    run.in_use.extend(records.iter().filter_map(known_network));
+}
+
+/// The network of a client, if it has one.
+fn known_network(client: &Value) -> Option<String> {
+    client["network_id"].as_str().filter(|id| !id.is_empty()).map(ToString::to_string)
 }
 
 /// What a client has in the fields that a reservation changes.
