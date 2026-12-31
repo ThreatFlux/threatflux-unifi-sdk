@@ -99,7 +99,7 @@ async fn what_the_controller_protects_or_another_record_uses_is_kept_with_a_warn
         &[
             &format!("Network \"Default\" not deleted: {protected}"),
             "Network \"WAN\" not deleted: sync deletes only LANs",
-            "FirewallRule \"r\" not deleted: a config can't describe it",
+            "FirewallRule \"r\" (WANv6_IN) not deleted: a config can't describe it",
             "DhcpReservation \"aa:bb:cc:00:00:01\" not deleted: the controller marks the client as \
              not deletable",
             &format!("ClientGroup \"Default\" not deleted: {protected}"),

@@ -81,6 +81,15 @@ unifi-cli diff --config config/unifi.example.yaml
 unifi-cli sync --config config/unifi.example.yaml --dry-run
 ```
 
+Each line of a plan has the action, the kind of record and its name. For records
+that may share a name, what tells them apart follows, such as the ruleset of a
+firewall rule or the port of a port forward:
+
+```text
+Create FirewallRule: Block cameras (LAN_IN)
+Update PortForward: web (443/tcp)
+```
+
 `diff --prune` and `sync --dry-run --prune` also list what a prune would delete.
 With `--prune`, `diff` and `sync` print a warning on standard error for each
 record that the file leaves out and that stays all the same, with the reason. A

@@ -33,7 +33,7 @@ pub(super) trait Record: Serialize + DeserializeOwned + Send + Sync {
     /// The name in a plan.
     fn name(&self) -> String;
 
-    /// The details in a plan.
+    /// What tells this record from others that may have the same name.
     fn details(&self) -> Option<String> {
         None
     }
@@ -195,8 +195,22 @@ record!(
         write_back::<Self>(client, payload).await
     }
 );
-record!(PortForward.name, PortForwardService { create, update, delete });
-record!(TrafficRule.description, TrafficService { create, update, delete });
+record!(
+    PortForward.name,
+    PortForwardService { create, update, delete }
+
+    fn details(&self) -> Option<String> {
+        Some(format!("{}/{}", self.dst_port, self.protocol))
+    }
+);
+record!(
+    TrafficRule.description,
+    TrafficService { create, update, delete }
+
+    fn details(&self) -> Option<String> {
+        Some(format!("{} {}", self.action, self.matching_target))
+    }
+);
 vpn_record!(
     WireGuardServer,
     create_wireguard_server,
@@ -205,6 +219,10 @@ vpn_record!(
 );
 vpn_record!(
     WireGuardPeer, create_wireguard_peer, update_wireguard_peer, delete_wireguard_peer
+
+    fn details(&self) -> Option<String> {
+        self.interface_ip.clone()
+    }
 
     async fn create_beside(
         &self,
@@ -260,7 +278,14 @@ vpn_record!(
         Self::check_new(self)
     }
 );
-record!(DnsRecord.key, DnsService { create, update, delete });
+record!(
+    DnsRecord.key,
+    DnsService { create, update, delete }
+
+    fn details(&self) -> Option<String> {
+        Some(format!("{} {}", self.record_type, self.value))
+    }
+);
 record!(ClientGroup.name, ClientService { create_group, update_group, delete_group });
 
 /// A reservation is part of a client's record, so its MAC address is its ID,

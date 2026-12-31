@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -142,6 +143,61 @@ async fn sync_names_a_change_that_the_controller_may_have_made() {
     }
 }
 
+/// The records of each pair have one name. One of the rules is made, and the
+/// other one gets a server error.
+#[tokio::test]
+async fn sync_tells_records_of_one_name_apart() {
+    let server = site_with_an_old_network(json!([])).await;
+    let rules = format!("{SITE}/rest/firewallrule");
+    for (ruleset, status) in [("WAN_IN", 200), ("LAN_IN", 502)] {
+        let made = json!([{ "_id": "r1", "name": "web", "ruleset": ruleset }]);
+        server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path(&rules)
+                    .json_body_includes(json!({ "ruleset": ruleset }).to_string());
+                then.status(status).json_body(envelope(made));
+            })
+            .await;
+    }
+    let rule = json!({ "name": "web", "action": "drop" });
+    let forward = |port: &str, proto: &str| {
+        json!({ "name": "web", "dst_port": port, "fwd": "10.1.0.2",
+                                                    "fwd_port": port, "proto": proto })
+    };
+    let record = |value: &str| json!({ "key": "web", "value": value });
+    let traffic = |action: &str| json!({ "description": "web", "action": action });
+    let content = json!({
+        "unifi": { "host": server.base_url(), "username": "u", "password": "p" },
+        "firewall": { "lan_in": [rule], "wan_in": [rule] },
+        "port_forward": [forward("80", "tcp"), forward("80", "udp")],
+        "traffic_rules": [traffic("block"), traffic("allow")],
+        "dns": { "records": [record("10.1.0.2"), record("10.1.0.3")] }
+    });
+    reply(&server, GET, format!("{SITE_V2}/static-dns"), json!([])).await;
+    let config = config_file("one-name", &content);
+    let path = config.to_str().unwrap();
+    let (ok, plan, stderr) = run_with(&server, &[], &["diff", "--config", path]).await;
+    assert!(ok, "{stderr}");
+    let lines: BTreeSet<&str> = plan.lines().collect();
+    assert_eq!((lines.len(), plan.lines().count()), (8, 8), "{plan}");
+    for line in
+        ["FirewallRule: web (WAN_IN)", "PortForward: web (80/udp)", "DnsRecord: web (A 10.1.0.3)"]
+    {
+        assert!(lines.contains(&*format!("Create {line}")), "{plan}");
+    }
+
+    let (ok, _, stderr) = run_with(&server, &[], &["sync", "--config", path]).await;
+    std::fs::remove_file(&config).unwrap();
+    assert!(!ok);
+    for line in [
+        "applied before the error: Create FirewallRule: web (WAN_IN)\n",
+        "uncertain: Create FirewallRule: web (LAN_IN): the controller may have applied this",
+    ] {
+        assert!(stderr.contains(line), "{stderr}");
+    }
+}
+
 /// The controller may have made the rule before a server on the way failed, so
 /// it isn't sent again with another index.
 #[tokio::test]
@@ -180,7 +236,10 @@ async fn sync_does_not_print_a_value_of_the_wrong_type() {
     let (ok, _, stderr) = run_with(&server, &[], &args).await;
     std::fs::remove_file(&config).unwrap();
     assert!(!ok && !stderr.contains("reply-secret"), "{stderr}");
-    assert!(stderr.contains("uncertain: Create TrafficRule: New: the controller may"), "{stderr}");
+    assert!(
+        stderr.contains("uncertain: Create TrafficRule: New (BLOCK INTERNET): the controller may"),
+        "{stderr}"
+    );
     assert!(stderr.contains("invalid type: string, expected"), "{stderr}");
 }
 

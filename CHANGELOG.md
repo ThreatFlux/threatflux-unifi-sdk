@@ -33,6 +33,9 @@ This file records changes that need more context than a commit subject.
 - `SyncReport::uncertain` is a change that failed but that the controller may
   have made. A `unifi-cli sync` that fails names it, and tells the changes that
   were made from those that a dry run only planned.
+- `diff` and `sync` print what tells records of one name apart, such as the
+  ruleset of a firewall rule, in `Create FirewallRule: web (LAN_IN)`. It is in
+  `SyncChange::details`, and `SyncChange` implements `Display`.
 - Errors about a value of the wrong type name its type but not the value, which
   can be a secret, and errors in a YAML file no longer print the lines around
   them. Errors in a JSON file now name the line and column.

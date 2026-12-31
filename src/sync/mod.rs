@@ -78,7 +78,24 @@ pub struct SyncChange {
     pub resource: ResourceKind,
     pub name: String,
     pub action: SyncAction,
+    /// What tells the record from others that may have the same name, such as the
+    /// ruleset of a firewall rule, or which settings change.
     pub details: Option<String>,
+}
+
+impl SyncChange {
+    /// The details in brackets, with a space before them.
+    fn details_after_name(&self) -> String {
+        self.details.as_ref().map(|details| format!(" ({details})")).unwrap_or_default()
+    }
+}
+
+/// As in `Create FirewallRule: Block cameras (LAN_IN)`.
+impl fmt::Display for SyncChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let details = self.details_after_name();
+        write!(f, "{:?} {:?}: {}{details}", self.action, self.resource, self.name)
+    }
 }
 
 /// Sync plan (diff output).

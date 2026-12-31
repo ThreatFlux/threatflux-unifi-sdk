@@ -31,7 +31,9 @@ impl Run<'_> {
     pub(super) fn warn_kept<T: Record>(&mut self, record: &T, reason: &str) {
         if self.options.prune {
             let change = record_change(SyncAction::Delete, record);
-            let warning = format!("{:?} {:?} not deleted: {reason}", change.resource, change.name);
+            let name =
+                format!("{:?} {:?}{}", change.resource, change.name, change.details_after_name());
+            let warning = format!("{name} not deleted: {reason}");
             self.report.warnings.push(warning);
         }
     }

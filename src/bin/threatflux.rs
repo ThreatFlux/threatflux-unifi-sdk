@@ -6,7 +6,7 @@ use serde::Serialize;
 use threatflux_unifi_sdk::config::load_config;
 use threatflux_unifi_sdk::official::{NetworkApi, SiteApi};
 use threatflux_unifi_sdk::sync::{
-    SyncChange, SyncOptions, SyncReport, apply, apply_into, export_with_warnings,
+    SyncOptions, SyncReport, apply, apply_into, export_with_warnings,
 };
 use threatflux_unifi_sdk::types::Timeframe;
 use threatflux_unifi_sdk::{
@@ -65,13 +65,9 @@ async fn handle_sync(args: SyncArgs) -> anyhow::Result<()> {
     }
     println!("{} changes (dry_run={})", report.changes.len(), args.dry_run);
     for change in &report.changes {
-        println!("{}", describe(change));
+        println!("{change}");
     }
     Ok(())
-}
-
-fn describe(change: &SyncChange) -> String {
-    format!("{:?} {:?}: {}", change.action, change.resource, change.name)
 }
 
 /// Say on standard error what a sync that failed had done by then. Changes that
@@ -79,13 +75,12 @@ fn describe(change: &SyncChange) -> String {
 fn print_unfinished(report: &SyncReport, dry_run: bool) {
     let state = if dry_run { "planned, not applied" } else { "applied before the error" };
     for change in &report.changes {
-        eprintln!("{state}: {}", describe(change));
+        eprintln!("{state}: {change}");
     }
     if let Some(change) = &report.uncertain {
         eprintln!(
-            "uncertain: {}: the controller may have applied this, so check it there before you \
-             run sync again",
-            describe(change)
+            "uncertain: {change}: the controller may have applied this, so check it there before \
+             you run sync again"
         );
     } else if dry_run || report.changes.is_empty() {
         eprintln!("nothing was applied");
@@ -99,7 +94,7 @@ async fn handle_diff(args: SyncArgs) -> anyhow::Result<()> {
     let plan = apply(&client, &config, options).await?;
     print_warnings(&plan.warnings);
     for change in &plan.changes {
-        println!("{}", describe(change));
+        println!("{change}");
     }
     Ok(())
 }
