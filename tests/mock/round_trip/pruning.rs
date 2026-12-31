@@ -258,6 +258,45 @@ async fn a_reservation_that_is_told_in_part_is_not_changed() {
     }
 }
 
+#[tokio::test]
+async fn what_only_the_first_lookup_tells_is_not_lost_in_a_change() {
+    let bare = json!({ "_id": "u1", "mac": NEW });
+    let moved = json!([{ "mac": NEW, "ip": "10.0.0.5" }]);
+    let renamed = json!([{ "mac": NEW, "ip": "10.0.0.5", "name": "New" }]);
+    let off = json!({ "use_fixedip": false });
+    for (first, later, reservations) in [
+        (reserved(), bare.clone(), &moved),
+        (reserved(), with(reserved(), &json!({ "fixed_ip": null })), &moved),
+        // A client without a reservation may lose its network or name.
+        (with(unreserved(), &json!({})), with(bare.clone(), &off), &moved),
+        (with(unreserved(), &json!({})), with(bare.clone(), &off), &renamed),
+        (with(bare.clone(), &json!({ "name": "Old" })), bare.clone(), &renamed),
+    ] {
+        for options in [APPLY, PRUNE] {
+            let networks = ["kept", "unused"]
+                .map(|id| json!({ "_id": id, "name": id, "purpose": "corporate" }));
+            let site = Site::new(json!({ "networkconf": networks, "user": [bare] })).await;
+            let lookups = [&first, &later].map(|client| envelope(json!([client])).to_string());
+            let count = AtomicUsize::new(0);
+            site.server
+                .mock_async(move |when, then| {
+                    when.method(GET).path(format!("{SITE}/stat/user/{NEW}"));
+                    then.respond_with(move |_| {
+                        let read = count.fetch_add(1, Ordering::SeqCst).min(1);
+                        let found = lookups[read].clone();
+                        HttpMockResponse::builder().status(200).body(found).build()
+                    });
+                })
+                .await;
+            let client = connect(&site.server).await;
+            let config = load(json!({ "dhcp_reservations": reservations })).unwrap();
+            let error = apply(&client, &config, options).await.unwrap_err();
+            assert!(error.to_string().contains("undone safely"), "{error}");
+            assert_eq!(site.writes(), [], "{first} {later}");
+        }
+    }
+}
+
 /// What the plan read holds in the sync itself, whatever that leaves out.
 #[tokio::test]
 async fn a_client_that_only_the_plan_saw_keeps_its_network() {

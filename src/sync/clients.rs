@@ -18,14 +18,14 @@ use super::pairing::{Fit, Found, match_records};
 use super::records::Record;
 use super::references::References;
 use super::rollback::collect_references;
-use super::{ResourceKind, RollbackAction, Run, SeenClient, SyncAction, change, record_change};
+use super::{ResourceKind, RollbackAction, Run, SyncAction, change, record_change};
 
 pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, known: &References) -> Result<()> {
     let reservations = &run.config.dhcp_reservations;
     if reservations.is_empty() && !run.options.prune {
         return Ok(());
     }
-    let mut existing = existing_reservations(run.client).await?;
+    let mut existing = existing_reservations(run).await?;
     compare_with_seen(run, &mut existing);
     let models = reservation_models(reservations, known)?;
     existing.check_shared(&models, run.options.prune)?;
@@ -87,9 +87,10 @@ impl Existing {
     }
 }
 
-async fn existing_reservations(client: &UnifiClient) -> Result<Existing> {
+async fn existing_reservations(run: &mut Run<'_>) -> Result<Existing> {
     let mut existing = Existing::default();
-    for record in DhcpService::new(client).client_records().await? {
+    for record in DhcpService::new(run.client).client_records().await? {
+        note_client(run, mac_of(&record).unwrap_or_default(), std::slice::from_ref(&record));
         if let Some(mac) = mac_of(&record)
             && let Some(mac) = existing.macs.replace(mac)
         {
@@ -156,40 +157,44 @@ async fn change_client(
     mut desired: DhcpReservation,
 ) -> Result<()> {
     let records = ClientService::new(run.client).find_to_change(&desired.mac_address).await?;
-    check_undoable(run, &desired, &records)?;
+    let known = known_fields(&desired, &records)?;
+    note_client(run, desired.name(), &records);
+    check_undoable(run, &desired, &known)?;
     let Some(record) = records.first() else {
         return write_reservation(run, action, &desired, None, None).await;
     };
     let id = client_id(record)?;
-    let known = known_fields(&desired, &records)?;
     if desired.network_id.is_none() {
         // Sent although it stays the same, so that it is the one spared.
         desired.network_id = known_network(&known);
-        if desired.network_id.is_none()
-            && let Some(seen) = run.seen.clients.get(&desired.name())
-        {
-            run.in_use.extend(seen.networks.iter().cloned());
-        }
     }
     let undo = previous_fields(&desired, &known);
     write_reservation(run, action, &desired, Some(id), Some(undo)).await
 }
 
-/// Fail if a client has a reservation that the controller doesn't fully tell,
-/// because an undo of a change to it would then release it.
-fn check_undoable(run: &Run<'_>, desired: &DhcpReservation, records: &[Value]) -> Result<()> {
-    let known = known_fields(desired, records)?;
-    let is_told = has_reservation(&known)
+/// Fail if the controller leaves out what a client has in the fields that a
+/// reservation changes, because an undo would then clear them. An earlier read
+/// may have told it.
+fn check_undoable(run: &Run<'_>, desired: &DhcpReservation, known: &Value) -> Result<()> {
+    let mac = desired.name();
+    let Some(seen) = run.seen.clients.get(&mac) else {
+        return Ok(());
+    };
+    let is_told = has_reservation(known)
         || known["use_fixedip"] == false
         || (known["use_fixedip"] == true && known["fixed_ip"] == "");
-    let mac = desired.name();
-    let was_reserved = run.seen.clients.get(&mac).is_some_and(|seen| seen.is_reserved);
-    if is_told || !(was_reserved || may_be_reserved(&[known])) {
+    let field = if seen.is_reserved && !is_told {
+        "reservation"
+    } else if !seen.networks.is_empty() && known["network_id"].is_null() {
+        "network"
+    } else if desired.name.is_some() && seen.has_name && known["name"].is_null() {
+        "name"
+    } else {
         return Ok(());
-    }
+    };
     Err(UnifiError::InvalidResponse(format!(
-        "the controller sends only a part of the DHCP reservation that the client {mac} has, so a \
-         change to it couldn't be undone safely"
+        "the controller doesn't always send the whole {field} of the client {mac}, so a change to \
+         its DHCP reservation couldn't be undone safely"
     )))
 }
 
@@ -201,6 +206,7 @@ fn check_undoable(run: &Run<'_>, desired: &DhcpReservation, records: &[Value]) -
 async fn release_reservation(run: &mut Run<'_>, reservation: DhcpReservation) -> Result<()> {
     let clients = ClientService::new(run.client);
     let records = clients.find_to_change(&reservation.mac_address).await?;
+    note_client(run, reservation.name(), &records);
     if records.iter().any(is_protected) {
         spare_networks(run, &reservation, &records);
         return Ok(());
@@ -237,60 +243,43 @@ async fn spare_network(run: &mut Run<'_>, reservation: &DhcpReservation) -> Resu
 
 /// The records may name a network that the list left out or didn't have yet.
 fn spare_networks(run: &mut Run<'_>, reservation: &DhcpReservation, records: &[Value]) {
+    let mac = reservation.name();
+    note_client(run, mac.clone(), records);
     let listed = reservation.network_id.clone().filter(|id| !id.is_empty());
-    let named = listed.into_iter().chain(records.iter().filter_map(known_network)).collect();
-    let is_protected = records.iter().any(is_protected);
-    let client = SeenClient { networks: named, is_protected, is_reserved: true };
-    spare_networks_of(run, reservation.name(), client);
+    let named = listed.into_iter().chain(records.iter().filter_map(known_network));
+    spare_networks_of(run, &mac, named.collect());
 }
 
 /// Keep the networks that a client is in now, or else those it was seen in
 /// before.
-fn spare_networks_of(run: &mut Run<'_>, mac: String, client: SeenClient) {
-    let now = client.networks.clone();
-    let seen = note_client(run, mac, client);
-    let networks = if now.is_empty() { seen.networks.clone() } else { now };
+fn spare_networks_of(run: &mut Run<'_>, mac: &str, mut networks: HashSet<String>) {
+    if networks.is_empty() {
+        networks = run.seen.clients.get(mac).map(|it| it.networks.clone()).unwrap_or_default();
+    }
     run.has_unknown_network |= networks.is_empty();
     run.in_use.extend(networks);
 }
 
-fn note_client<'a>(run: &'a mut Run<'_>, mac: String, client: SeenClient) -> &'a SeenClient {
+/// Note what a read told about a client, for what a later one leaves out.
+fn note_client(run: &mut Run<'_>, mac: String, records: &[Value]) {
     let seen = run.seen.clients.entry(mac).or_default();
-    seen.networks.extend(client.networks);
-    seen.is_protected |= client.is_protected;
-    seen.is_reserved |= client.is_reserved;
-    seen
+    seen.networks.extend(records.iter().filter_map(known_network));
+    seen.has_name |= records.iter().any(|it| it["name"].as_str().is_some_and(|it| !it.is_empty()));
+    seen.is_protected |= records.iter().any(is_protected);
+    seen.is_reserved |= may_be_reserved(records);
 }
 
-/// Carry over what an earlier read told about clients, and note what the list
-/// tells now.
+/// Carry over what an earlier read told about clients.
 ///
 /// A client that had a reservation and isn't listed any more may still have it,
 /// so it is looked up like one without a full reservation.
-fn compare_with_seen(run: &mut Run<'_>, existing: &mut Existing) {
+fn compare_with_seen(run: &Run<'_>, existing: &mut Existing) {
     for (mac, seen) in &run.seen.clients {
         if seen.is_protected {
             existing.protected.insert(mac.clone());
         }
-        if !existing.macs.contains(mac) {
+        if (seen.is_protected || seen.is_reserved) && !existing.macs.contains(mac) {
             existing.unreserved.push(json!({ "mac": mac }));
-        }
-    }
-    for reservation in &existing.reservations {
-        let mac = reservation.name();
-        let networks = reservation.network_id.clone().filter(|id| !id.is_empty());
-        let is_protected = existing.protected.contains(&mac);
-        let networks = networks.into_iter().collect();
-        let client = SeenClient { networks, is_protected, is_reserved: true };
-        note_client(run, mac, client);
-    }
-    for record in &existing.unreserved {
-        let is_protected = is_protected(record);
-        let is_reserved = may_be_reserved(std::slice::from_ref(record));
-        if is_protected || is_reserved {
-            let networks = known_network(record).into_iter().collect();
-            let mac = mac_of(record).unwrap_or_default();
-            note_client(run, mac, SeenClient { networks, is_protected, is_reserved });
         }
     }
 }
@@ -307,15 +296,12 @@ pub(super) async fn spare_unreserved_clients(run: &mut Run<'_>) -> Result<()> {
         let mac = mac_of(&listed).unwrap_or_default();
         let mut records = if mac.is_empty() { Vec::new() } else { clients.look_up(&mac).await? };
         records.push(listed);
-        let seen = run.seen.clients.get(&mac);
-        let is_protected =
-            records.iter().any(is_protected) || seen.is_some_and(|seen| seen.is_protected);
+        note_client(run, mac.clone(), &records);
+        let seen = &run.seen.clients[&mac];
         let is_released = || records.iter().any(|record| record["use_fixedip"] == false);
-        let is_reserved = may_be_reserved(&records)
-            || (seen.is_some_and(|seen| seen.is_reserved) && !is_released());
-        if is_protected || is_reserved {
-            let networks = records.iter().filter_map(known_network).collect();
-            spare_networks_of(run, mac, SeenClient { networks, is_protected, is_reserved });
+        if seen.is_protected || may_be_reserved(&records) || (seen.is_reserved && !is_released()) {
+            let named = records.iter().filter_map(known_network).collect();
+            spare_networks_of(run, &mac, named);
         }
     }
     Ok(())
@@ -474,7 +460,9 @@ async fn write_reservation(
         restore_unset_network(undo);
     }
     if let Some(stored) = result? {
-        collect_references(stored.to_stored()?, &mut run.in_use);
+        let named = [&stored.network_id, &reservation.network_id].map(Clone::clone);
+        let named = named.into_iter().flatten().filter(|id| !id.is_empty());
+        spare_networks_of(run, &reservation.name(), named.collect());
     }
     Ok(())
 }

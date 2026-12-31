@@ -188,8 +188,8 @@ This file records changes that need more context than a commit subject.
   controller sends only in part, and all networks if it doesn't say which one
   that is. An export looks up the rest of such a reservation, and fails if it
   can't be told, instead of leaving it out.
-- `sync` refuses to change a DHCP reservation that the controller sends only in
-  part, because an undo would release it.
+- `sync` refuses to change the DHCP reservation of a client if the controller
+  leaves out what the client has, because an undo would clear it.
 - `sync` writes VPNs before firewall and traffic rules, so a rule can refer to
   a new VPN, and one whose name a new VPN makes ambiguous is refused.
 - `list_wireguard_peers_for_server` leaves out peers that name another server,

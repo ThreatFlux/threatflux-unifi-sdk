@@ -268,8 +268,7 @@ async fn apply_all(
 struct Seen {
     /// IDs that records other than clients refer to.
     in_use: HashSet<String>,
-    /// The clients that had a reservation or a part of one, or were protected,
-    /// by MAC address.
+    /// What any read told about a client, by MAC address.
     clients: HashMap<String, SeenClient>,
     /// The WireGuard peers that any list so far had, because one may lag behind
     /// another. A new peer whose ID is unknown is told from them by not being
@@ -280,6 +279,7 @@ struct Seen {
 #[derive(Default)]
 struct SeenClient {
     networks: HashSet<String>,
+    has_name: bool,
     is_protected: bool,
     /// Whether it had a reservation or a part of one.
     is_reserved: bool,
