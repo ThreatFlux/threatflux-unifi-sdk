@@ -54,8 +54,11 @@ pub(super) async fn sync_dns(run: &mut Run<'_>) -> Result<()> {
         &deletes,
         |_| None,
         |(_, desired), current| dns_fit(desired, current),
-        // Config records have no switch, so a disabled record stays so.
-        |(_, desired), current| Desired::new(desired)?.without(&["enabled"]).update(current),
+        |(config, desired), current| {
+            // Without the switch in the config, a disabled record stays so.
+            let unmanaged: &[_] = if config.enabled.is_none() { &["enabled"] } else { &[] };
+            Desired::new(desired)?.without(unmanaged).update(current)
+        },
     )?;
     run.write(&models, found).await?;
 

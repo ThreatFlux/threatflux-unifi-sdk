@@ -3,6 +3,7 @@
 //! A record that a config can't describe is left out, because the config would
 //! describe a different one. Such records are not pruned either.
 
+mod networks;
 mod traffic;
 
 use serde_json::Value;
@@ -10,28 +11,26 @@ use tracing::warn;
 
 use crate::client::UnifiClient;
 use crate::config::{
-    BlockedClientConfig, ClientGroupConfig, ClientsConfig, DhcpConfig, DhcpReservationConfig,
-    DnsConfig, DnsFilteringConfig, DnsRecordConfig, FirewallConfig, FirewallGroupConfig,
-    FirewallRuleConfig, NetworkConfig, PortForwardConfig, PortForwardSourceConfig,
-    SiteToSiteConfig, UnifiConnectionConfig, UnifiDeclarativeConfig, VpnConfig,
-    WireGuardClientConfig, WireGuardConfig,
+    BlockedClientConfig, ClientGroupConfig, ClientsConfig, DhcpReservationConfig, DnsConfig,
+    DnsFilteringConfig, DnsRecordConfig, FirewallConfig, FirewallGroupConfig, FirewallRuleConfig,
+    PortForwardConfig, PortForwardSourceConfig, SiteToSiteConfig, UnifiConnectionConfig,
+    UnifiDeclarativeConfig, VpnConfig, WireGuardClientConfig, WireGuardConfig,
 };
 use crate::error::{Result, UnifiError};
 use crate::models::{
-    Client, ClientGroup, DHCP_DNS_FIELDS, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule,
-    Network, PortForward, SiteVpn,
+    Client, ClientGroup, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, PortForward,
+    SiteVpn,
 };
 use crate::services::{
-    ClientService, DnsService, FirewallService, NetworkService, PortForwardService, TrafficService,
-    VpnService,
+    ClientService, DnsService, FirewallService, PortForwardService, TrafficService, VpnService,
 };
 use crate::types::{DnsFilterLevel, FirewallRuleset, OpenEnum};
 
+use self::networks::export_networks;
 use self::traffic::export_traffic_rules;
 pub(super) use self::traffic::{describes_traffic_rule, has_same_devices, has_same_targets};
 use super::clients::exported_reservations;
 use super::dns::{dns_filtering, dns_settings, dns_upstream};
-use super::networks::{dhcp_dns, in_section};
 use super::record_id;
 use super::references::References;
 use super::vpn::server_named;
@@ -57,7 +56,7 @@ pub async fn export_with_warnings(
     let client_service = ClientService::new(client);
     let mut warnings = Vec::new();
 
-    let networks = NetworkService::new(client).list().await?;
+    let (networks, network_configs) = export_networks(client).await?;
     let firewall_groups = firewall_service.list_groups().await?;
     let firewall_rules = match firewall_service.list_rules().await {
         Err(UnifiError::NotSupported(reason)) => {
@@ -83,7 +82,7 @@ pub async fn export_with_warnings(
 
     let config = UnifiDeclarativeConfig {
         unifi: export_connection(client),
-        networks: export_networks(networks),
+        networks: network_configs,
         firewall_groups: export_firewall_groups(firewall_groups, &mut warnings),
         firewall: export_firewall(firewall_rules, &network_names, &group_names, &mut warnings),
         port_forward: export_port_forwards(port_forwards, &mut warnings),
@@ -127,40 +126,6 @@ fn export_connection(client: &UnifiClient) -> UnifiConnectionConfig {
         verify_ssl: config.verify_ssl,
         timeout_secs: config.timeout_secs,
     }
-}
-
-fn export_networks(networks: Vec<Network>) -> Vec<NetworkConfig> {
-    networks
-        .into_iter()
-        // VPN records have their own section and hold private keys.
-        .filter(in_section)
-        .map(|mut net| {
-            // Without servers, leave the list out: an empty one turns DNS off.
-            let dns = Some(dhcp_dns(&net)).filter(|servers| !servers.is_empty());
-            if dns.is_some() {
-                net.extra.retain(|field, _| !DHCP_DNS_FIELDS.contains(&field.as_str()));
-            }
-            NetworkConfig {
-                name: net.name,
-                purpose: net.purpose,
-                vlan_enabled: Some(net.vlan_enabled),
-                vlan: net.vlan,
-                subnet: net.subnet,
-                gateway: net.gateway,
-                dhcp: Some(DhcpConfig {
-                    enabled: net.dhcp_enabled,
-                    start: net.dhcp_start,
-                    stop: net.dhcp_stop,
-                    lease: net.dhcp_lease,
-                    dns,
-                }),
-                domain: net.domain_name,
-                igmp_snooping: net.igmp_snooping,
-                networkgroup: Some(net.networkgroup),
-                extra: net.extra,
-            }
-        })
-        .collect()
 }
 
 fn export_firewall_groups(
@@ -270,8 +235,8 @@ fn export_firewall(
 }
 
 /// Whether a config can describe a port forward. It can't if a firewall group
-/// limits the source, which the forward would lose, or if the source is stored
-/// but not in force.
+/// limits the source, which the forward would lose, if the source is stored but
+/// not in force, or if it is only for one of the site's addresses.
 pub(super) fn describes_port_forward(forward: &PortForward) -> bool {
     let has_source = !matches!(forward.src.as_deref(), None | Some("" | "any"));
     // An address that is stored but not in force can't be told from a limit.
@@ -281,7 +246,9 @@ pub(super) fn describes_port_forward(forward: &PortForward) -> bool {
         .extra
         .iter()
         .any(|(field, value)| field.starts_with("src_firewall") && is_set(Some(value)));
-    !has_group && limits_by_address(forward) && agrees
+    let destination = forward.extra.get("destination_ip").and_then(Value::as_str);
+    let is_for_all = matches!(destination, None | Some("" | "any"));
+    !has_group && limits_by_address(forward) && agrees && is_for_all
 }
 
 /// Whether the source of a port forward, if it has one, is an address.
@@ -418,6 +385,7 @@ fn export_dns(
                 key: record.key,
                 value: record.value,
                 record_type: record.record_type,
+                enabled: Some(record.enabled),
                 ttl: record.ttl,
                 priority: record.priority,
                 weight: record.weight,

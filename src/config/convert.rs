@@ -309,6 +309,7 @@ impl DnsRecordConfig {
     pub fn to_model(&self) -> DnsRecord {
         let mut record = DnsRecord::a_record(self.key.clone(), self.value.clone());
         record.record_type = self.record_type;
+        record.enabled = self.enabled.unwrap_or(true);
         record.ttl = self.ttl;
         record.priority = self.priority;
         record.weight = self.weight;

@@ -549,6 +549,10 @@ pub struct DnsRecordConfig {
     pub value: String,
     #[serde(default, deserialize_with = "known")]
     pub record_type: crate::types::DnsRecordType,
+    /// Whether the record is in force. Without it, a new one is, and one that
+    /// exists stays as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<u32>,
     /// Priority of an MX or SRV record.

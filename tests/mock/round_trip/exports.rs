@@ -218,6 +218,7 @@ async fn records_that_a_config_would_widen_are_left_out_and_not_pruned() {
         json!({ "src": "any", "src_firewallgroup_id": "g1" }),
         json!({ "src": "any", "src_limiting_enabled": true }),
         json!({ "src": "192.0.2.1", "src_limiting_enabled": false }),
+        json!({ "src": "any", "destination_ip": "198.51.100.7" }),
     ] {
         let forward = json!({ "_id": "p1", "name": "ssh", "dst_port": "22",
                                   "fwd": "10.0.0.2", "fwd_port": "22" });
@@ -366,5 +367,73 @@ async fn a_traffic_rule_without_a_day_or_target_is_refused_and_not_exported() {
         assert!(error.contains("empty list"), "{error}");
         let (config, warnings) = round_trip(target, site).await;
         assert_eq!((config.traffic_rules.len(), warnings.len()), (0, 1));
+    }
+}
+
+/// Export a site and apply the config to one that has nothing.
+async fn restore(label: &str, collections: Value) -> Vec<Value> {
+    let (config, warnings) = round_trip(label, collections).await;
+    assert_eq!(warnings, [""; 0], "{label}");
+    let empty = Site::new(json!({})).await;
+    apply(&connect(&empty.server).await, &config, APPLY).await.unwrap();
+    empty.writes().into_iter().map(|(_, record)| record).collect()
+}
+
+#[tokio::test]
+async fn a_restored_dns_record_is_in_force_only_if_it_was() {
+    for enabled in [true, false] {
+        let record = json!({ "_id": "d1", "key": "a.lan", "value": "10.0.0.1", "record_type": "A",
+                             "enabled": enabled });
+        // Two that differ in nothing else are told apart.
+        let twin = with(record.clone(), &json!({ "_id": "d2", "enabled": !enabled }));
+        let restored = restore("DNS records", json!({ "static-dns": [record, twin] })).await;
+        let states: Vec<_> = restored.iter().map(|record| record["enabled"].as_bool()).collect();
+        assert_eq!(states, [Some(enabled), Some(!enabled)]);
+    }
+
+    // Without the switch in the config, a record that is off stays off.
+    let record = json!({ "_id": "d1", "key": "a.lan", "value": "10.0.0.1", "record_type": "A",
+                         "enabled": false });
+    let site = json!({ "static-dns": [record] });
+    let config = |fields: Value| {
+        let record = json!({ "key": "a.lan", "value": "10.0.0.1" });
+        json!({ "dns": { "records": [with(record, &fields)] } })
+    };
+    assert_eq!(write(site.clone(), config(json!({})), APPLY).await, []);
+    let writes = write(site, config(json!({ "enabled": true })), APPLY).await;
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].1["enabled"], true);
+}
+
+#[tokio::test]
+async fn a_restored_network_keeps_what_has_no_setting_of_its_own() {
+    for fields in [
+        json!({ "enabled": false, "is_nat": false, "ipv6_interface_type": "none" }),
+        json!({ "dhcpd_gateway_enabled": true, "dhcpd_gateway": "10.0.0.2" }),
+        json!({ "dhcp_relay_enabled": true, "auto_scale_enabled": true }),
+        json!({ "dhcpd_dns_enabled": true }),
+    ] {
+        let restored = restore("a network", json!({ "networkconf": [with(lan(), &fields)] })).await;
+        for (field, value) in fields.as_object().unwrap() {
+            assert_eq!(restored[0][field], *value, "{field}");
+        }
+    }
+    // What the controller didn't send isn't made up.
+    let (config, _) = round_trip("a plain network", json!({ "networkconf": [lan()] })).await;
+    assert!(config.networks[0].extra.is_empty(), "{:?}", config.networks[0].extra.keys());
+}
+
+#[tokio::test]
+async fn an_empty_server_list_turns_the_dns_setting_off() {
+    let config = json!({ "networks": [{ "name": "LAN", "subnet": "10.0.0.1/24",
+                                        "dhcp": { "enabled": false, "dns": [] } }] });
+    for servers in [json!({}), json!({ "dhcpd_dns_1": "" }), json!({ "dhcpd_dns_1": "1.1.1.1" })] {
+        let network = with(with(lan(), &json!({ "dhcpd_dns_enabled": true })), &servers);
+        let writes = write(json!({ "networkconf": [network] }), config.clone(), APPLY).await;
+        let [(path, stored)] = writes.as_slice() else { panic!("{writes:?}") };
+        assert_eq!(path, "PUT rest/networkconf/lan");
+        assert_eq!(stored["dhcpd_dns_enabled"], false);
+        let again = write(json!({ "networkconf": [stored] }), config.clone(), APPLY).await;
+        assert_eq!(again, []);
     }
 }

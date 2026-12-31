@@ -197,7 +197,9 @@ A sync changes only settings that the file contains, with these rules:
   a port forward that a firewall group still limits. Such a sync is refused.
 - `networks` changes only LAN and WAN networks, never a VPN with the same name.
 - A network is tagged if `vlan` is set, unless `vlan_enabled` is `false`.
-- `dhcp.dns` takes up to four servers and replaces the whole list.
+- `dhcp.dns` takes up to four servers and replaces the whole list. An empty list
+  turns the setting off, and the network hands out its gateway.
+- A DNS record without `enabled` stays on or off as it is. A new one is on.
 - MAC addresses may use `:` or `-`.
 - A reservation can't be set for a client that the controller has more than once,
   or whose name, network or address the controller gives in two ways.

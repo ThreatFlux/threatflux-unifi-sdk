@@ -128,7 +128,9 @@ others. Switches such as `igmp_snooping` are off if the file leaves them out.
 An export holds LAN and WAN networks in `networks`, and WireGuard and
 site-to-site VPNs in `vpn`. It can contain secrets, such as pre-shared keys and
 the password of an internet connection. Applied to the same site, an unchanged
-export writes nothing.
+export writes nothing. What a network has no setting for in the file, such as
+being switched off, is exported under the controller's name for it, so that a
+network that is created from the file has it too.
 
 An export fails if a list can't be read, also on an old release that doesn't
 have it. An empty section would let a later prune delete the records.
@@ -139,7 +141,7 @@ them, and they are never pruned:
 - firewall rules with an ICMP type, an IPsec match, an excepted protocol or a
   gateway address in place of a network, and rules of the IPv6 rulesets
 - port forwards whose source is a firewall group, or an address that is stored
-  but turned off
+  but turned off, and those for only one of the site's internet addresses
 - traffic rules with ports, several targets or other schedules
 - records of a type or action that the SDK does not know
 

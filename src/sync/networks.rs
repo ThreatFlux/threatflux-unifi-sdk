@@ -61,7 +61,9 @@ fn desired_network(config: &NetworkConfig, model: &Network, current: &Network) -
     let desired = Desired::new(model)?.without(&defaults);
     if config.dhcp.as_ref().is_none_or(|dhcp| dhcp.dns.is_none()) {
         Ok(desired)
-    } else if dhcp_dns(model) == dhcp_dns(current) {
+    } else if model.dhcp_dns_enabled == current.dhcp_dns_enabled
+        && dhcp_dns(model) == dhcp_dns(current)
+    {
         // The same servers may be stored in other fields.
         Ok(desired.without(&DHCP_DNS_FIELDS).without(&["dhcpd_dns_enabled"]))
     } else {

@@ -37,6 +37,10 @@ This file records changes that need more context than a commit subject.
   can be a secret, and errors in a YAML file no longer print the lines around
   them. Errors in a JSON file now name the line and column.
 - `dhcp.dns` in a config file takes up to four servers.
+- An export says whether a DNS record is on, and has the settings of a network
+  that a new one would get another value for, such as being switched off. A site
+  that is set up from it no longer turns them on. Port forwards for only one of
+  the site's internet addresses are left out, with a warning.
 - `UnifiClient::connect_with_api_key` signs in with an `X-API-KEY` header
   instead of a session. It needs HTTPS, except on this computer. Username and
   password sign-in is unchanged.
@@ -48,8 +52,9 @@ This file records changes that need more context than a commit subject.
 ### Changed
 
 - **Breaking:** `UnifiConnectionConfig` has `api_key`, `WireGuardClientConfig`
-  defaults to enabled, and `DnsRecordConfig` has `priority`, `weight` and
-  `port`. `SyncReport` has `warnings` and `uncertain`. Add them to struct literals.
+  defaults to enabled, and `DnsRecordConfig` has `enabled`, `priority`, `weight`
+  and `port`. `SyncReport` has `warnings` and `uncertain`. Add them to struct
+  literals.
 - `unifi-cli --verify-ssl` also takes a value, as in `--verify-ssl=false`, and is
   on by default with an API key. An empty `UNIFI_VERIFY_SSL`, `UNIFI_SITE` or
   other text variable counts as unset. `vpn wireguard add-client` finds the only
