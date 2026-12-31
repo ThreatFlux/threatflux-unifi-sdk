@@ -206,6 +206,44 @@ async fn an_unreadable_section_fails_the_export() {
 }
 
 #[tokio::test]
+async fn a_port_forward_with_another_limit_is_left_out_and_not_pruned() {
+    for fields in [
+        json!({ "src_limiting_enabled": true, "src_limiting_type": "firewall_group" }),
+        json!({ "src": "any", "src_firewallgroup_id": "g1" }),
+        json!({ "src": "any", "src_limiting_enabled": true }),
+        json!({ "src": "192.0.2.1", "src_limiting_enabled": false }),
+        json!({ "src": "any", "destination_ip": "198.51.100.7" }),
+        json!({ "src": "any", "destination_ips": [{ "destination_ip": "198.51.100.7" }] }),
+        // A value of another shape may be a limit.
+        json!({ "destination_ip": ["198.51.100.7"] }),
+        json!({ "destination_ip": { "address": "198.51.100.7" } }),
+        json!({ "destination_ips": "198.51.100.7" }),
+        json!({ "destination_ips": ["198.51.100.7"] }),
+        json!({ "src": "any", "destination_ips": [{ "address": "198.51.100.7" }] }),
+        json!({ "destination_ips": [{ "destination_ip": "any", "address": "198.51.100.7" }] }),
+        json!({ "destination_ips": [{ "destination_ip": "any" }, { "interface": "wan2" }] }),
+        json!({ "destination_ips": [{ "destination_ip": null }] }),
+        json!({ "src_limiting_type": ["firewall_group"] }),
+        json!({ "src_limiting_enabled": "true" }),
+    ] {
+        let forward = json!({ "_id": "p1", "name": "ssh", "dst_port": "22",
+                                  "fwd": "10.0.0.2", "fwd_port": "22" });
+        let site = json!({ "portforward": [with(forward, &fields)] });
+        let (config, warnings) = round_trip(&fields.to_string(), site.clone()).await;
+        assert!(config.port_forward.is_empty(), "{fields}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("port forward \"ssh\" not exported"), "{warnings:?}");
+        // A prune says so too, and deletes nothing.
+        let site = Site::new(site).await;
+        let client = connect(&site.server).await;
+        let report = apply(&client, &config, PRUNE).await.unwrap();
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(report.warnings[0].contains("\"ssh\" not deleted"), "{:?}", report.warnings);
+        assert_eq!(site.writes(), []);
+    }
+}
+
+#[tokio::test]
 async fn records_that_a_config_would_widen_are_left_out_and_not_pruned() {
     for fields in [
         json!({ "protocol": "icmp", "icmp_typename": "echo-request" }),
@@ -222,28 +260,6 @@ async fn records_that_a_config_would_widen_are_left_out_and_not_pruned() {
         assert_eq!(config.firewall.lan_in.len(), 1, "{fields}");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("LAN_IN firewall rule \"r\""), "{warnings:?}");
-    }
-    for fields in [
-        json!({ "src_limiting_enabled": true, "src_limiting_type": "firewall_group" }),
-        json!({ "src": "any", "src_firewallgroup_id": "g1" }),
-        json!({ "src": "any", "src_limiting_enabled": true }),
-        json!({ "src": "192.0.2.1", "src_limiting_enabled": false }),
-        json!({ "src": "any", "destination_ip": "198.51.100.7" }),
-        json!({ "src": "any", "destination_ips": [{ "destination_ip": "198.51.100.7" }] }),
-        // A value of another shape may be a limit.
-        json!({ "destination_ip": ["198.51.100.7"] }),
-        json!({ "destination_ip": { "address": "198.51.100.7" } }),
-        json!({ "destination_ips": "198.51.100.7" }),
-        json!({ "destination_ips": ["198.51.100.7"] }),
-        json!({ "src_limiting_type": ["firewall_group"] }),
-        json!({ "src_limiting_enabled": "true" }),
-    ] {
-        let forward = json!({ "_id": "p1", "name": "ssh", "dst_port": "22",
-                                  "fwd": "10.0.0.2", "fwd_port": "22" });
-        let site = json!({ "portforward": [with(forward, &fields)] });
-        let (config, warnings) = round_trip(&fields.to_string(), site).await;
-        assert!(config.port_forward.is_empty(), "{fields}");
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
     let other = json!({
         "firewallgroup": [{ "_id": "g", "name": "G", "group_type": "new", "group_members": [] }],

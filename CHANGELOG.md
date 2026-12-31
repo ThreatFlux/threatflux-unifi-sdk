@@ -39,8 +39,8 @@ This file records changes that need more context than a commit subject.
 - `dhcp.dns` in a config file takes up to four servers.
 - An export says whether a DNS record is on, and has the settings of a network
   that a new one would get another value for, such as being switched off. A site
-  that is set up from it no longer turns them on. Port forwards for only one of
-  the site's internet addresses are left out, with a warning.
+  that is set up from it no longer turns them on. Port forwards for only some
+  of the site's internet addresses are left out, with a warning.
 - `UnifiClient::connect_with_api_key` signs in with an `X-API-KEY` header
   instead of a session. It needs HTTPS, except on this computer. Username and
   password sign-in is unchanged.

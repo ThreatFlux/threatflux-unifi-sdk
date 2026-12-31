@@ -141,7 +141,8 @@ them, and they are never pruned:
 - firewall rules with an ICMP type, an IPsec match, an excepted protocol or a
   gateway address in place of a network, and rules of the IPv6 rulesets
 - port forwards whose source is a firewall group, or an address that is stored
-  but turned off, and those for only one of the site's internet addresses
+  but turned off, those for only some of the site's internet addresses, and
+  those with a limit in a form that the SDK doesn't recognize
 - traffic rules with ports, several targets or other schedules
 - records of a type or action that the SDK does not know
 

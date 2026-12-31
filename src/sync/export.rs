@@ -269,15 +269,21 @@ pub(super) fn limits_by_address(forward: &PortForward) -> bool {
 /// Whether a port forward is for all of the site's internet addresses. There can
 /// be one address, or a list with one for each connection.
 fn is_for_all_addresses(forward: &PortForward) -> bool {
-    let is_any = |record: Option<&Value>| is_unlimited(record, "any");
     let lists_any = match forward.extra.get("destination_ips") {
         None | Some(Value::Null) => true,
-        Some(Value::Array(entries)) => {
-            entries.iter().all(|entry| entry.is_object() && is_any(entry.get("destination_ip")))
-        }
+        Some(Value::Array(entries)) => entries.iter().all(is_any_address),
         Some(_) => false,
     };
-    lists_any && is_any(forward.extra.get("destination_ip"))
+    lists_any && is_unlimited(forward.extra.get("destination_ip"), "any")
+}
+
+/// Whether an entry in the list of addresses says that it is for any. One that
+/// doesn't, or has a field that isn't known, may be a limit.
+fn is_any_address(entry: &Value) -> bool {
+    entry.get("destination_ip").is_some_and(|address| address == "any" || address == "")
+        && entry.as_object().is_some_and(|fields| {
+            fields.keys().all(|field| ["destination_ip", "interface"].contains(&field.as_str()))
+        })
 }
 
 fn export_port_forwards(
