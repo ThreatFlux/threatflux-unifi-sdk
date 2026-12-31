@@ -184,6 +184,10 @@ This file records changes that need more context than a commit subject.
 - `sync --prune` deletes networks, site-to-site VPNs and firewall groups after
   the records that may refer to them, and refuses a rule that refers to one it
   would delete.
+- `sync --prune` keeps the network of a client whose DHCP reservation the
+  controller sends only in part, and all networks if it doesn't say which one
+  that is. An export looks up the rest of such a reservation, and fails if it
+  can't be told, instead of leaving it out.
 - `sync` writes VPNs before firewall and traffic rules, so a rule can refer to
   a new VPN, and one whose name a new VPN makes ambiguous is refused.
 - `list_wireguard_peers_for_server` leaves out peers that name another server,

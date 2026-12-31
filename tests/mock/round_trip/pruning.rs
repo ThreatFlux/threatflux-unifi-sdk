@@ -2,6 +2,7 @@
 //! tell different parts of it.
 
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const NEW: &str = "aa:bb:cc:00:00:01";
 
@@ -148,4 +149,108 @@ async fn an_undo_of_a_prune_restores_what_the_client_had_last() {
     assert_eq!(site.writes(), [(path.clone(), json!({ "use_fixedip": false }))]);
     report.rollback(&connected).await.unwrap();
     assert_eq!(site.writes(), [(path, reserved)]);
+}
+
+/// A site with the networks `kept` and `unused`, whose client list is `first`
+/// for so many reads and then `later`. The lookup finds `found`, unless
+/// that is null.
+async fn site_with_changing_list(
+    first: &Value,
+    reads: usize,
+    later: &Value,
+    found: &Value,
+) -> Site {
+    let networks =
+        ["kept", "unused"].map(|id| json!({ "_id": id, "name": id, "purpose": "corporate" }));
+    let site = Site::new(json!({ "networkconf": networks, "user": null })).await;
+    let lists = [first, later].map(|client| envelope(json!([client])).to_string());
+    let count = AtomicUsize::new(0);
+    site.server
+        .mock_async(move |when, then| {
+            when.method(GET).path(format!("{SITE}/rest/user"));
+            then.respond_with(move |_| {
+                let is_first = count.fetch_add(1, Ordering::SeqCst) < reads;
+                let list = &lists[usize::from(!is_first)];
+                HttpMockResponse::builder().status(200).body(list.clone()).build()
+            });
+        })
+        .await;
+    let path = format!("{SITE}/stat/user/{NEW}");
+    let found = if found.is_null() { json!([]) } else { json!([found]) };
+    reply(&site.server, GET, path, envelope(found)).await;
+    site
+}
+
+/// A reservation of which the controller leaves out a part.
+fn partial_reservations() -> [Value; 3] {
+    [&["fixed_ip"][..], &["use_fixedip"], &["fixed_ip", "network_id"]]
+        .map(|fields| without(reserved(), fields))
+}
+
+#[tokio::test]
+async fn a_reservation_that_is_later_told_in_part_is_not_taken_for_released() {
+    let prunes = async |site: Site, unused: bool, case: &str| {
+        let client = connect(&site.server).await;
+        apply(&client, &load(json!({})).unwrap(), PRUNE).await.unwrap();
+        let expected = ("DELETE rest/networkconf/unused".to_string(), Value::Null);
+        let expected: Vec<_> = unused.then_some(expected).into_iter().collect();
+        assert_eq!(site.writes(), expected, "{case}");
+    };
+    for part in partial_reservations() {
+        let case = part.to_string();
+        // The plan and the sync each read the list twice.
+        for reads in 1..=3 {
+            let site = site_with_changing_list(&reserved(), reads, &part, &part).await;
+            prunes(site, true, &case).await;
+        }
+        let site = site_with_changing_list(&part, 9, &part, &reserved()).await;
+        prunes(site, true, &case).await;
+        // If none says which network the client is in, it may be any.
+        let site = site_with_changing_list(&part, 9, &part, &part).await;
+        prunes(site, part.get("network_id").is_some(), &case).await;
+    }
+    // The client may be missing altogether.
+    let other = json!({ "_id": "u2", "mac": "aa:bb:cc:00:00:02" });
+    for reads in 1..=2 {
+        let site = site_with_changing_list(&reserved(), reads, &other, &json!(null)).await;
+        prunes(site, true, "missing").await;
+    }
+}
+
+#[tokio::test]
+async fn a_reservation_that_was_released_meanwhile_keeps_no_network() {
+    let site = site_with_changing_list(&reserved(), 1, &unreserved(), &unreserved()).await;
+    let client = connect(&site.server).await;
+    apply(&client, &load(json!({})).unwrap(), PRUNE).await.unwrap();
+    let paths: Vec<_> = site.writes().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(paths, ["DELETE rest/networkconf/kept", "DELETE rest/networkconf/unused"]);
+}
+
+#[tokio::test]
+async fn an_export_has_the_reservation_that_the_list_tells_in_part() {
+    for part in partial_reservations() {
+        // Either the list or the lookup has all of it.
+        for (listed, found) in [(&part, &reserved()), (&reserved(), &part)] {
+            let site = site_with_changing_list(listed, 1, &reserved(), found).await;
+            let client = connect(&site.server).await;
+            let (config, _) = export_with_warnings(&client).await.unwrap();
+            assert_eq!(config.dhcp_reservations.len(), 1);
+            assert_eq!(config.dhcp_reservations[0].ip, "10.0.0.4");
+            apply(&client, &config, PRUNE).await.unwrap();
+            assert_eq!(site.writes(), [], "{listed} {found}");
+        }
+        // Neither does.
+        let site = site_with_changing_list(&part, 1, &reserved(), &part).await;
+        let error = export_with_warnings(&connect(&site.server).await).await.unwrap_err();
+        assert!(error.to_string().contains(NEW), "{error}");
+    }
+    // One that is said to be off or to have no address is none.
+    for (listed, found) in [
+        (without(reserved(), &["use_fixedip"]), unreserved()),
+        (with(reserved(), &json!({ "fixed_ip": "" })), without(reserved(), &["fixed_ip"])),
+    ] {
+        let site = site_with_changing_list(&listed, 9, &listed, &found).await;
+        let (config, _) = export_with_warnings(&connect(&site.server).await).await.unwrap();
+        assert!(config.dhcp_reservations.is_empty(), "{listed} {found}");
+    }
 }

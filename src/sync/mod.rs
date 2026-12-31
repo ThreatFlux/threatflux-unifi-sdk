@@ -21,6 +21,7 @@ use tracing::warn;
 use crate::client::UnifiClient;
 use crate::config::UnifiDeclarativeConfig;
 use crate::error::{Result, UnifiError};
+use crate::models::Network;
 use crate::redact::without_secrets;
 use crate::services::FirewallService;
 
@@ -178,7 +179,7 @@ impl SyncReport {
 pub async fn diff(client: &UnifiClient, config: &UnifiDeclarativeConfig) -> Result<SyncPlan> {
     let mut report = SyncReport::default();
     let plan = SyncOptions { dry_run: true, prune: false };
-    apply_all(client, config, plan, &mut report, &mut BTreeSet::new()).await?;
+    apply_all(client, config, plan, &mut report, &mut Seen::default()).await?;
     Ok(SyncPlan { changes: report.changes })
 }
 
@@ -212,12 +213,12 @@ pub async fn apply_into(
     options: SyncOptions,
     report: &mut SyncReport,
 ) -> Result<()> {
-    let mut peer_ids = BTreeSet::new();
+    let mut seen = Seen::default();
     if !options.dry_run {
         let plan = SyncOptions { dry_run: true, ..options };
-        apply_all(client, config, plan, &mut SyncReport::default(), &mut peer_ids).await?;
+        apply_all(client, config, plan, &mut SyncReport::default(), &mut seen).await?;
     }
-    apply_all(client, config, options, report, &mut peer_ids).await
+    apply_all(client, config, options, report, &mut seen).await
 }
 
 async fn apply_all(
@@ -225,7 +226,7 @@ async fn apply_all(
     config: &UnifiDeclarativeConfig,
     options: SyncOptions,
     report: &mut SyncReport,
-    peer_ids: &mut BTreeSet<String>,
+    seen: &mut Seen,
 ) -> Result<()> {
     if !config.firewall.all_rules().is_empty() {
         // Before anything is written: these rules would not take effect.
@@ -236,9 +237,10 @@ async fn apply_all(
         config,
         options,
         report,
+        seen,
         in_use: HashSet::new(),
+        has_unknown_network: false,
         unreserved_clients: Vec::new(),
-        peer_ids,
     };
     let (mut networks, old_networks) = sync_networks(run).await?;
     // VPNs are networks too, so rules can refer to them.
@@ -255,7 +257,19 @@ async fn apply_all(
     }
     run.prune_unused(old_groups).await?;
     run.prune_unused(old_site_vpns).await?;
-    run.prune_unused(old_networks).await
+    run.prune_networks(old_networks).await
+}
+
+/// What was read so far, in the plan or the sync itself, because a later read
+/// may have only a part of it.
+#[derive(Default)]
+struct Seen {
+    /// The networks of clients that had a reservation, by MAC address.
+    client_networks: HashMap<String, HashSet<String>>,
+    /// The WireGuard peers that any list so far had, because one may lag behind
+    /// another. A new peer whose ID is unknown is told from them by not being
+    /// in here. An empty ID stands for a peer that was listed without one.
+    peer_ids: BTreeSet<String>,
 }
 
 /// One pass over all sections, which plans the changes or makes them.
@@ -264,16 +278,16 @@ struct Run<'a> {
     config: &'a UnifiDeclarativeConfig,
     options: SyncOptions,
     report: &'a mut SyncReport,
+    seen: &'a mut Seen,
     /// IDs that records refer to which a prune leaves alone.
     in_use: HashSet<String>,
+    /// Whether a client keeps its network without the controller saying which
+    /// one that is. It could be any, so none is pruned.
+    has_unknown_network: bool,
     /// The clients that have no full reservation in the list and aren't in the
     /// config. A lookup of one may tell more, but takes a request for each, so
     /// this is left until a network may be pruned.
     unreserved_clients: Vec<serde_json::Value>,
-    /// The WireGuard peers that any list so far had, because one may lag behind
-    /// another. A new peer whose ID is unknown is told from them by not being
-    /// in here. An empty ID stands for a peer that was listed without one.
-    peer_ids: &'a mut BTreeSet<String>,
 }
 
 impl Run<'_> {
@@ -309,6 +323,14 @@ impl Run<'_> {
     async fn prune_unused<T: Record>(&mut self, mut records: Vec<T>) -> Result<()> {
         records.retain(|record| record.id().is_none_or(|id| !self.in_use.contains(&id)));
         self.prune(records).await
+    }
+
+    async fn prune_networks(&mut self, records: Vec<Network>) -> Result<()> {
+        if self.has_unknown_network && self.may_prune_unused(&records) {
+            warn!("Pruned no network: the controller doesn't say which one a client keeps");
+            return Ok(());
+        }
+        self.prune_unused(records).await
     }
 
     /// Plan the updates and new records of a section, or make them. Returns the
@@ -394,11 +416,11 @@ impl Run<'_> {
         let created = if self.options.dry_run {
             None
         } else {
-            let result = desired.create_beside(self.client, self.peer_ids).await;
+            let result = desired.create_beside(self.client, &mut self.seen.peer_ids).await;
             if may_be_made(&result) {
                 let id = result.as_ref().ok().cloned().flatten();
-                self.report.rollback.push(desired.undo_create(id.clone(), self.peer_ids));
-                self.peer_ids.extend(id.filter(|_| T::KIND == ResourceKind::WireGuardPeer));
+                self.report.rollback.push(desired.undo_create(id.clone(), &self.seen.peer_ids));
+                self.seen.peer_ids.extend(id.filter(|_| T::KIND == ResourceKind::WireGuardPeer));
             }
             result?
         };

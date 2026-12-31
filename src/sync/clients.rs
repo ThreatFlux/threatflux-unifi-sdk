@@ -28,6 +28,7 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, known: &References
     let existing = existing_reservations(run.client).await?;
     let models = reservation_models(reservations, known)?;
     existing.check_shared(&models, run.options.prune)?;
+    remember_networks(run, &existing);
     let Existing { reservations: existing, protected, mut unreserved, .. } = existing;
     unreserved.retain(|record| {
         let has_mac = |mac: &str| record["mac"].as_str().is_some_and(|it| is_same_mac(it, mac));
@@ -62,6 +63,8 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, known: &References
 /// What the controller has.
 #[derive(Default)]
 struct Existing {
+    /// The MAC addresses of all clients.
+    macs: HashSet<String>,
     reservations: Vec<DhcpReservation>,
     /// The MAC addresses of reservations that are marked as not deletable.
     protected: HashSet<String>,
@@ -86,13 +89,11 @@ impl Existing {
 
 async fn existing_reservations(client: &UnifiClient) -> Result<Existing> {
     let mut existing = Existing::default();
-    let mut macs = HashSet::new();
     for record in DhcpService::new(client).client_records().await? {
-        if let Some(mac) = record["mac"].as_str() {
-            let mac = normal_mac(mac).unwrap_or_else(|| mac.to_lowercase());
-            if let Some(mac) = macs.replace(mac) {
-                existing.shared.insert(mac);
-            }
+        if let Some(mac) = mac_of(&record)
+            && let Some(mac) = existing.macs.replace(mac)
+        {
+            existing.shared.insert(mac);
         }
         if !has_reservation(&record) {
             existing.unreserved.push(record);
@@ -185,7 +186,11 @@ async fn release_reservation(run: &mut Run<'_>, reservation: DhcpReservation) ->
     let mut released = DhcpReservation { name: None, ..reservation };
     let known = known_fields(&released, &records)?;
     let Some(record) = records.first().filter(|_| has_reservation(&known)) else {
-        // Someone else released it since the list was read.
+        // Only a record that says so shows that someone else released it since
+        // the list was read. Others may just leave a part of it out.
+        if known["use_fixedip"] != false {
+            spare_networks(run, &released, &records);
+        }
         return Ok(());
     };
     let id = client_id(record)?;
@@ -208,8 +213,34 @@ async fn spare_network(run: &mut Run<'_>, reservation: &DhcpReservation) -> Resu
 
 /// The records may name a network that the list left out or didn't have yet.
 fn spare_networks(run: &mut Run<'_>, reservation: &DhcpReservation, records: &[Value]) {
-    run.in_use.extend(reservation.network_id.clone());
-    run.in_use.extend(records.iter().filter_map(known_network));
+    let listed = reservation.network_id.clone().filter(|id| !id.is_empty());
+    let named = listed.into_iter().chain(records.iter().filter_map(known_network));
+    spare_networks_of(run, &reservation.name(), named.collect());
+}
+
+/// Keep the networks of a client that are `named`, or else those it was seen in
+/// before.
+fn spare_networks_of(run: &mut Run<'_>, mac: &str, mut named: HashSet<String>) {
+    if named.is_empty() {
+        named = run.seen.client_networks.get(mac).cloned().unwrap_or_default();
+    }
+    run.has_unknown_network |= named.is_empty();
+    run.in_use.extend(named);
+}
+
+/// Note the networks of the listed reservations, and keep those of clients that
+/// had one before and are now missing in the list.
+fn remember_networks(run: &mut Run<'_>, existing: &Existing) {
+    for (mac, networks) in &run.seen.client_networks {
+        if !existing.macs.contains(mac) {
+            run.in_use.extend(networks.iter().cloned());
+        }
+    }
+    for reservation in &existing.reservations {
+        if let Some(network) = reservation.network_id.clone().filter(|id| !id.is_empty()) {
+            run.seen.client_networks.entry(reservation.name()).or_default().insert(network);
+        }
+    }
 }
 
 /// Keep the networks of clients from being pruned that are protected, or have a
@@ -225,16 +256,76 @@ pub(super) async fn spare_unreserved_clients(run: &mut Run<'_>) -> Result<()> {
             None => Vec::new(),
         };
         records.push(listed);
-        if records.iter().any(is_kept) {
-            run.in_use.extend(records.iter().filter_map(known_network));
+        if may_be_reserved(&records) || records.iter().any(|it| it["attr_no_delete"] == true) {
+            let mac = mac_of(&records[records.len() - 1]).unwrap_or_default();
+            spare_networks_of(run, &mac, records.iter().filter_map(known_network).collect());
         }
     }
     Ok(())
 }
 
-/// Whether a client is protected or marked as having a reservation.
-fn is_kept(record: &Value) -> bool {
-    record["attr_no_delete"] == true || record["use_fixedip"] == true
+/// Whether the records of a client show a reservation or a part of one. An
+/// address alone is a part, unless a record says that it isn't in use.
+fn may_be_reserved(records: &[Value]) -> bool {
+    let has = |field: &str, value: &Value| records.iter().any(|record| record[field] == *value);
+    let has_address =
+        || records.iter().any(|record| !record["fixed_ip"].is_null() && record["fixed_ip"] != "");
+    has("use_fixedip", &json!(true)) || (!has("use_fixedip", &json!(false)) && has_address())
+}
+
+/// The reservations for an export.
+///
+/// Fails if the controller tells only a part of one. If the export left it out,
+/// a later prune would release it.
+pub(super) async fn exported_reservations(client: &UnifiClient) -> Result<Vec<DhcpReservation>> {
+    let mut reservations = Vec::new();
+    for listed in DhcpService::new(client).client_records().await? {
+        let record = if has_reservation(&listed) {
+            Some(listed)
+        } else if may_be_reserved(std::slice::from_ref(&listed)) {
+            completed_reservation(client, listed).await?
+        } else {
+            None
+        };
+        reservations.extend(record.map(serde_json::from_value::<DhcpReservation>).transpose()?);
+    }
+    Ok(reservations)
+}
+
+/// Look up what the list left out of a reservation. Returns none if there is no
+/// reservation after all.
+async fn completed_reservation(client: &UnifiClient, listed: Value) -> Result<Option<Value>> {
+    let mac = listed["mac"].as_str().unwrap_or_default().to_string();
+    let incomplete = |_: &str| {
+        UnifiError::InvalidResponse(format!(
+            "can't export the DHCP reservation of the client {mac:?}, because the controller \
+             sends only a part of it or different ones"
+        ))
+    };
+    if mac.is_empty() {
+        return Err(incomplete("mac"));
+    }
+    let mut records = ClientService::new(client).look_up(&mac).await?;
+    let mut completed = listed.clone();
+    records.push(listed);
+    for field in ["use_fixedip", "fixed_ip", "network_id"] {
+        completed[field] = common_value(&records, field).map_err(incomplete)?.clone();
+    }
+    if let Some(name) = records.iter().map(|record| &record["name"]).find(|it| it.is_string()) {
+        completed["name"] = name.clone();
+    }
+    if completed["use_fixedip"] == false || completed["fixed_ip"] == "" {
+        return Ok(None);
+    }
+    if !has_reservation(&completed) {
+        return Err(incomplete("fixed_ip"));
+    }
+    Ok(Some(completed))
+}
+
+/// The MAC address of a client in its usual spelling.
+fn mac_of(client: &Value) -> Option<String> {
+    client["mac"].as_str().map(|mac| normal_mac(mac).unwrap_or_else(|| mac.to_lowercase()))
 }
 
 /// The network of a client, if it has one.
@@ -252,20 +343,29 @@ fn known_fields(desired: &DhcpReservation, records: &[Value]) -> Result<Value> {
         if field == "name" && desired.name.is_none() {
             continue;
         }
-        let mut values = records.iter().map(|record| &record[field]).filter(|it| !it.is_null());
-        let Some(value) = values.next() else {
-            continue;
-        };
-        if values.any(|other| other != value) {
-            return Err(UnifiError::InvalidInput(format!(
+        let value = common_value(records, field).map_err(|field| {
+            UnifiError::InvalidInput(format!(
                 "the controller gives more than one {field} for the client {}, so a change to it \
                  couldn't be undone safely",
                 desired.name()
-            )));
+            ))
+        })?;
+        if !value.is_null() {
+            known[field] = value.clone();
         }
-        known[field] = value.clone();
     }
     Ok(known)
+}
+
+/// What the records that have a field have in it, or null if none has it. Fails
+/// with the name of the field if they differ.
+fn common_value<'a>(
+    records: &'a [Value],
+    field: &'a str,
+) -> std::result::Result<&'a Value, &'a str> {
+    let mut values = records.iter().map(|record| &record[field]).filter(|it| !it.is_null());
+    let value = values.next().unwrap_or(&Value::Null);
+    if values.any(|other| other != value) { Err(field) } else { Ok(value) }
 }
 
 /// The fields that give a known client back what a reservation changes.

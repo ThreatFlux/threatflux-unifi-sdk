@@ -22,13 +22,14 @@ use crate::models::{
     Network, PortForward, SiteVpn,
 };
 use crate::services::{
-    ClientService, DhcpService, DnsService, FirewallService, NetworkService, PortForwardService,
-    TrafficService, VpnService,
+    ClientService, DnsService, FirewallService, NetworkService, PortForwardService, TrafficService,
+    VpnService,
 };
 use crate::types::{DnsFilterLevel, FirewallRuleset, OpenEnum};
 
 use self::traffic::export_traffic_rules;
 pub(super) use self::traffic::{describes_traffic_rule, has_same_devices, has_same_targets};
+use super::clients::exported_reservations;
 use super::dns::{dns_filtering, dns_settings, dns_upstream};
 use super::networks::{dhcp_dns, in_section};
 use super::record_id;
@@ -70,7 +71,7 @@ pub async fn export_with_warnings(
     let traffic_rules = exported("traffic rules", traffic_rules)?;
     let wireguard = export_wireguard(&vpn_service, &mut warnings).await?;
     let site_vpns = vpn_service.list_site_vpns().await?;
-    let dhcp_reservations = DhcpService::new(client).list_reservations().await?;
+    let dhcp_reservations = exported_reservations(client).await?;
     let dns_records = DnsService::new(client).list().await;
     let dns_records = exported("DNS records", dns_records)?;
     let dns_settings = dns_settings(client).await?;

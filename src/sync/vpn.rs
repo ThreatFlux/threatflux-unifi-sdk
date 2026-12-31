@@ -184,7 +184,7 @@ async fn sync_wireguard_peers(
         }
         None => Vec::new(),
     };
-    run.peer_ids.extend(existing.iter().map(|peer| peer.id.clone().unwrap_or_default()));
+    run.seen.peer_ids.extend(existing.iter().map(|peer| peer.id.clone().unwrap_or_default()));
     let have_switch = existing.iter().any(|peer| peer.extra.contains_key("enabled"));
     let mut models: Vec<_> = wireguard.clients.iter().zip(wireguard.peers()).collect();
     for (_, peer) in &mut models {
