@@ -211,6 +211,53 @@ async fn a_reservation_that_is_later_told_in_part_is_not_taken_for_released() {
     }
 }
 
+#[tokio::test]
+async fn a_reservation_that_is_told_in_part_is_not_changed() {
+    let config = json!({ "dhcp_reservations": [{ "mac": NEW, "ip": "10.0.0.9" }] });
+    let bare = without(reserved(), &["use_fixedip", "fixed_ip"]);
+    let missing = json!({ "_id": "u2", "mac": "aa:bb:cc:00:00:02" });
+    let part = without(reserved(), &["fixed_ip"]);
+    let flagless = without(reserved(), &["use_fixedip"]);
+    // The client list at first and later, and the lookup.
+    for (first, reads, later, found) in [
+        (&part, 9, &part, &part),
+        (&flagless, 9, &flagless, &flagless),
+        (&part, 9, &part, &bare),
+        (&reserved(), 1, &bare, &bare),
+        (&reserved(), 3, &part, &part),
+        (&reserved(), 1, &missing, &json!(null)),
+    ] {
+        for options in [APPLY, PRUNE] {
+            let site = site_with_changing_list(first, reads, later, found).await;
+            let client = connect(&site.server).await;
+            let config = load(config.clone()).unwrap();
+            let error = apply(&client, &config, options).await.unwrap_err();
+            assert!(error.to_string().contains("undone safely"), "{error}");
+            assert_eq!(site.writes(), [], "{first} {later} {found}");
+        }
+    }
+    // Either read may tell the rest, or that there is no reservation.
+    let off = json!({ "_id": "u1", "mac": NEW, "use_fixedip": false });
+    let undone = |fields: Value| with(json!({ "use_fixedip": true }), &fields);
+    for (listed, found, old) in [
+        (&part, &reserved(), undone(json!({ "fixed_ip": "10.0.0.4" }))),
+        (&reserved(), &part, undone(json!({ "fixed_ip": "10.0.0.4" }))),
+        (&off, &bare, json!({ "use_fixedip": false })),
+    ] {
+        let site = site_with_changing_list(listed, 9, listed, found).await;
+        let client = connect(&site.server).await;
+        let config = load(config.clone()).unwrap();
+        let report = apply(&client, &config, APPLY).await.unwrap();
+        assert_eq!(site.writes().len(), 1);
+        report.rollback(&client).await.unwrap();
+        let writes = site.writes();
+        assert_eq!(writes.len(), 1);
+        for (field, value) in old.as_object().unwrap() {
+            assert_eq!(&writes[0].1[field], value, "{listed} {found}");
+        }
+    }
+}
+
 /// What the plan read holds in the sync itself, whatever that leaves out.
 #[tokio::test]
 async fn a_client_that_only_the_plan_saw_keeps_its_network() {

@@ -156,6 +156,7 @@ async fn change_client(
     mut desired: DhcpReservation,
 ) -> Result<()> {
     let records = ClientService::new(run.client).find_to_change(&desired.mac_address).await?;
+    check_undoable(run, &desired, &records)?;
     let Some(record) = records.first() else {
         return write_reservation(run, action, &desired, None, None).await;
     };
@@ -172,6 +173,24 @@ async fn change_client(
     }
     let undo = previous_fields(&desired, &known);
     write_reservation(run, action, &desired, Some(id), Some(undo)).await
+}
+
+/// Fail if a client has a reservation that the controller doesn't fully tell,
+/// because an undo of a change to it would then release it.
+fn check_undoable(run: &Run<'_>, desired: &DhcpReservation, records: &[Value]) -> Result<()> {
+    let known = known_fields(desired, records)?;
+    let is_told = has_reservation(&known)
+        || known["use_fixedip"] == false
+        || (known["use_fixedip"] == true && known["fixed_ip"] == "");
+    let mac = desired.name();
+    let was_reserved = run.seen.clients.get(&mac).is_some_and(|seen| seen.is_reserved);
+    if is_told || !(was_reserved || may_be_reserved(&[known])) {
+        return Ok(());
+    }
+    Err(UnifiError::InvalidResponse(format!(
+        "the controller sends only a part of the DHCP reservation that the client {mac} has, so a \
+         change to it couldn't be undone safely"
+    )))
 }
 
 /// Release a reservation that the config doesn't have, or plan it.
@@ -221,7 +240,8 @@ fn spare_networks(run: &mut Run<'_>, reservation: &DhcpReservation, records: &[V
     let listed = reservation.network_id.clone().filter(|id| !id.is_empty());
     let named = listed.into_iter().chain(records.iter().filter_map(known_network)).collect();
     let is_protected = records.iter().any(is_protected);
-    spare_networks_of(run, reservation.name(), SeenClient { networks: named, is_protected });
+    let client = SeenClient { networks: named, is_protected, is_reserved: true };
+    spare_networks_of(run, reservation.name(), client);
 }
 
 /// Keep the networks that a client is in now, or else those it was seen in
@@ -238,6 +258,7 @@ fn note_client<'a>(run: &'a mut Run<'_>, mac: String, client: SeenClient) -> &'a
     let seen = run.seen.clients.entry(mac).or_default();
     seen.networks.extend(client.networks);
     seen.is_protected |= client.is_protected;
+    seen.is_reserved |= client.is_reserved;
     seen
 }
 
@@ -259,15 +280,17 @@ fn compare_with_seen(run: &mut Run<'_>, existing: &mut Existing) {
         let mac = reservation.name();
         let networks = reservation.network_id.clone().filter(|id| !id.is_empty());
         let is_protected = existing.protected.contains(&mac);
-        let client = SeenClient { networks: networks.into_iter().collect(), is_protected };
+        let networks = networks.into_iter().collect();
+        let client = SeenClient { networks, is_protected, is_reserved: true };
         note_client(run, mac, client);
     }
     for record in &existing.unreserved {
         let is_protected = is_protected(record);
-        if is_protected || may_be_reserved(std::slice::from_ref(record)) {
+        let is_reserved = may_be_reserved(std::slice::from_ref(record));
+        if is_protected || is_reserved {
             let networks = known_network(record).into_iter().collect();
             let mac = mac_of(record).unwrap_or_default();
-            note_client(run, mac, SeenClient { networks, is_protected });
+            note_client(run, mac, SeenClient { networks, is_protected, is_reserved });
         }
     }
 }
@@ -288,9 +311,11 @@ pub(super) async fn spare_unreserved_clients(run: &mut Run<'_>) -> Result<()> {
         let is_protected =
             records.iter().any(is_protected) || seen.is_some_and(|seen| seen.is_protected);
         let is_released = || records.iter().any(|record| record["use_fixedip"] == false);
-        if is_protected || may_be_reserved(&records) || (seen.is_some() && !is_released()) {
+        let is_reserved = may_be_reserved(&records)
+            || (seen.is_some_and(|seen| seen.is_reserved) && !is_released());
+        if is_protected || is_reserved {
             let networks = records.iter().filter_map(known_network).collect();
-            spare_networks_of(run, mac, SeenClient { networks, is_protected });
+            spare_networks_of(run, mac, SeenClient { networks, is_protected, is_reserved });
         }
     }
     Ok(())

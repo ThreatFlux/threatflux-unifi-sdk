@@ -281,6 +281,8 @@ struct Seen {
 struct SeenClient {
     networks: HashSet<String>,
     is_protected: bool,
+    /// Whether it had a reservation or a part of one.
+    is_reserved: bool,
 }
 
 /// One pass over all sections, which plans the changes or makes them.
