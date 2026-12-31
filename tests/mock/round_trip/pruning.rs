@@ -116,6 +116,9 @@ async fn a_prune_spares_the_network_of_a_protected_client_without_a_reservation(
     for (listed, found) in [
         (unreserved(), marked(true)),
         (marked(true), unreserved()),
+        (marked(false), marked(true)),
+        (marked(true), marked(false)),
+        (marked(false), protected()),
         (unreserved(), without(marked(true), &["network_id"])),
         (without(marked(true), &["network_id"]), unreserved()),
     ] {

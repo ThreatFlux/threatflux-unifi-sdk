@@ -25,7 +25,7 @@ use crate::redact::without_secrets;
 use crate::services::FirewallService;
 
 use self::clients::{
-    spare_unclear_clients, sync_blocked_clients, sync_client_groups, sync_dhcp_reservations,
+    spare_unreserved_clients, sync_blocked_clients, sync_client_groups, sync_dhcp_reservations,
 };
 use self::dns::sync_dns;
 pub use self::export::{export_config, export_with_warnings};
@@ -234,7 +234,7 @@ async fn apply_all(
         options,
         report,
         in_use: HashSet::new(),
-        unclear_clients: Vec::new(),
+        unreserved_clients: Vec::new(),
     };
     let (mut networks, old_networks) = sync_networks(run).await?;
     // VPNs are networks too, so rules can refer to them.
@@ -247,7 +247,7 @@ async fn apply_all(
     sync_blocked_clients(run).await?;
     // Last, because records changed above may have referred to them.
     if run.may_prune_unused(&old_networks) {
-        spare_unclear_clients(run).await?;
+        spare_unreserved_clients(run).await?;
     }
     run.prune_unused(old_groups).await?;
     run.prune_unused(old_site_vpns).await?;
@@ -262,10 +262,10 @@ struct Run<'a> {
     report: &'a mut SyncReport,
     /// IDs that records refer to which a prune leaves alone.
     in_use: HashSet<String>,
-    /// The records in the list of clients without a full reservation, unless they
-    /// say that the client has none and isn't protected. It takes a request for
-    /// each to know, so this is left until a network may be pruned.
-    unclear_clients: Vec<serde_json::Value>,
+    /// The clients that have no full reservation in the list and aren't in the
+    /// config. A lookup of one may tell more, but takes a request for each, so
+    /// this is left until a network may be pruned.
+    unreserved_clients: Vec<serde_json::Value>,
 }
 
 impl Run<'_> {

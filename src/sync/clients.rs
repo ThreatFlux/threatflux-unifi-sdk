@@ -28,12 +28,12 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, known: &References
     let existing = existing_reservations(run.client).await?;
     let models = reservation_models(reservations, known)?;
     existing.check_shared(&models, run.options.prune)?;
-    let Existing { reservations: existing, protected, mut unclear, .. } = existing;
-    unclear.retain(|record| {
+    let Existing { reservations: existing, protected, mut unreserved, .. } = existing;
+    unreserved.retain(|record| {
         let has_mac = |mac: &str| record["mac"].as_str().is_some_and(|it| is_same_mac(it, mac));
         !models.iter().any(|(_, model)| has_mac(&model.mac_address))
     });
-    run.unclear_clients = unclear;
+    run.unreserved_clients = unreserved;
     let deletes =
         run.deletes(|reservation: &DhcpReservation| !protected.contains(&reservation.name()));
     let (found, rest) = match_records(
@@ -68,8 +68,8 @@ struct Existing {
     /// The MAC addresses that several clients have, with a reservation or not.
     /// A write finds a client by its address, so it could change the wrong one.
     shared: HashSet<String>,
-    /// See [`Run::unclear_clients`].
-    unclear: Vec<Value>,
+    /// The records of clients without a full reservation.
+    unreserved: Vec<Value>,
 }
 
 impl Existing {
@@ -95,9 +95,7 @@ async fn existing_reservations(client: &UnifiClient) -> Result<Existing> {
             }
         }
         if !has_reservation(&record) {
-            if record["attr_no_delete"] != false || record["use_fixedip"] != false {
-                existing.unclear.push(record);
-            }
+            existing.unreserved.push(record);
             continue;
         }
         let is_protected = record["attr_no_delete"] == true;
@@ -214,14 +212,14 @@ fn spare_networks(run: &mut Run<'_>, reservation: &DhcpReservation, records: &[V
     run.in_use.extend(records.iter().filter_map(known_network));
 }
 
-/// Keep the networks of clients that have a reservation or a protection from
-/// being pruned, if the list left out one of these or the network.
+/// Keep the networks of clients from being pruned that are protected, or have a
+/// reservation that the list didn't tell.
 ///
-/// The list and the lookup may each have a part of it, so all networks that
-/// either names are kept if either shows a reason.
-pub(super) async fn spare_unclear_clients(run: &mut Run<'_>) -> Result<()> {
+/// The list and the lookup may each have a part of it, or differ, so all
+/// networks that either names are kept if either shows a reason.
+pub(super) async fn spare_unreserved_clients(run: &mut Run<'_>) -> Result<()> {
     let clients = ClientService::new(run.client);
-    for listed in std::mem::take(&mut run.unclear_clients) {
+    for listed in std::mem::take(&mut run.unreserved_clients) {
         let mut records = match listed["mac"].as_str() {
             Some(mac) => clients.look_up(mac).await?,
             None => Vec::new(),
