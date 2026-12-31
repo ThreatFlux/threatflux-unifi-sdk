@@ -47,7 +47,8 @@ macro_rules! object {
         }
     };
     ($(#[$meta:meta])* debug $name:ident by $kind:literal) => {
-        object! { $(#[$meta])* #[derive(Debug)] $name by $kind }
+        object! { $(#[$meta])* $name by $kind }
+        crate::redact::redacted_debug!($name);
     };
 }
 

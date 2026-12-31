@@ -536,6 +536,13 @@ open_enum! {
     }
 }
 
+impl DnsRecordType {
+    /// Whether the value is a host name or an address, and not a text.
+    pub(crate) const fn has_host(self) -> bool {
+        matches!(self, Self::A | Self::Aaaa | Self::Cname | Self::Mx | Self::Ns | Self::Srv)
+    }
+}
+
 open_enum! {
     /// Site-to-site VPN type.
     #[derive(Default)]

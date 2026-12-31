@@ -10,7 +10,7 @@ use crate::official::Extra;
 ///
 /// `features` and `interfaces` are lists of names in a list of devices, and
 /// objects with details for a single device. Both are in `extra`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdoptedDevice {
     /// ID.
@@ -50,7 +50,7 @@ pub struct AdoptedDevice {
 }
 
 /// A device that waits for adoption.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingDevice {
     /// MAC address.
@@ -84,7 +84,7 @@ pub struct PendingDevice {
 }
 
 /// Latest statistics of a device.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceStatistics {
     /// Seconds since the device started.
@@ -113,7 +113,7 @@ pub struct DeviceStatistics {
 }
 
 /// Traffic of a device's uplink.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UplinkStatistics {
     /// Bits per second sent.
@@ -130,7 +130,7 @@ pub struct UplinkStatistics {
 }
 
 /// A tag for devices.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceTag {
     /// ID.
@@ -153,7 +153,7 @@ pub struct DeviceTag {
 }
 
 /// A connected client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectedClient {
     /// ID.
@@ -191,3 +191,12 @@ pub struct ConnectedClient {
     #[serde(flatten)]
     pub extra: Extra,
 }
+
+crate::redact::redacted_debug!(
+    AdoptedDevice,
+    PendingDevice,
+    DeviceStatistics,
+    UplinkStatistics,
+    DeviceTag,
+    ConnectedClient
+);

@@ -253,8 +253,10 @@ This file records changes that need more context than a commit subject.
   instead of `InvalidResponse`, because the change may be made.
 - `VpnService::get_wireguard_peer` looks up the peer's server if the list of all
   peers leaves it out, so that the peer can be changed and deleted.
-- `Debug` output of networks, connection settings, VPN and network config types
-  and rollback actions hides passwords and keys.
+- `Debug` output hides passwords, keys and tokens in the client's session, in
+  networks, connection settings, VPN and network config types and rollback
+  actions, and in the fields of any record that the SDK has no name for. It also
+  hides the texts of DNS records and the codes of vouchers.
 - Writes to UniFi OS consoles send the CSRF token that the console expects. It
   is read from the login header or from the claim inside the `TOKEN` cookie,
   and follows the console's `X-Updated-CSRF-Token` rotation. The SDK used to

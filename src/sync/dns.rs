@@ -7,7 +7,7 @@ use crate::config::DnsConfig;
 use crate::error::{Result, UnifiError};
 use crate::models::DnsRecord;
 use crate::services::DnsService;
-use crate::types::{DnsRecordType, OpenEnum};
+use crate::types::OpenEnum;
 
 use super::compare::Desired;
 use super::pairing::{Fit, match_records};
@@ -17,15 +17,7 @@ use super::{ResourceKind, RollbackAction, Run, SyncAction, SyncChange, change, l
 
 /// Whether the value is a host name or an address, and not a text.
 pub(super) const fn has_host(record: &DnsRecord) -> bool {
-    matches!(
-        record.record_type,
-        DnsRecordType::A
-            | DnsRecordType::Aaaa
-            | DnsRecordType::Cname
-            | DnsRecordType::Mx
-            | DnsRecordType::Ns
-            | DnsRecordType::Srv
-    )
+    record.record_type.has_host()
 }
 
 /// How a record on the controller fits one of the config. A name can have several

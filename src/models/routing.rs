@@ -26,7 +26,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::models::de::{lenient_int, lenient_int_or_default};
 
 /// Static route configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StaticRoute {
     /// Unique identifier.
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -209,6 +209,8 @@ pub struct NextHop {
     #[serde(default, deserialize_with = "lenient_int_or_default")]
     pub weight: u32,
 }
+
+crate::redact::redacted_debug!(StaticRoute);
 
 #[cfg(test)]
 mod tests {

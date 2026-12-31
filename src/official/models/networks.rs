@@ -9,7 +9,7 @@ use crate::official::{
 };
 
 /// Resources that use a network.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkReferences {
     /// Resources by type.
@@ -22,7 +22,7 @@ pub struct NetworkReferences {
 }
 
 /// Resources of one type that use a network.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkReference {
     /// Type, such as `WIFI` or `DEVICE`.
@@ -37,7 +37,7 @@ pub struct NetworkReference {
 }
 
 /// Settings of a network.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkSpec {
     /// `GATEWAY`, `SWITCH` or `UNMANAGED` (a VLAN without routing).
@@ -139,7 +139,7 @@ impl NetworkSpec {
 }
 
 /// IPv4 settings of a network.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Ipv4Configuration {
     /// Address of the gateway.
@@ -182,7 +182,7 @@ impl Ipv4Configuration {
 }
 
 /// Settings of a WiFi network.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WifiSpec {
     /// `STANDARD` or `IOT_OPTIMIZED`.
@@ -274,3 +274,11 @@ impl WifiSpec {
         }
     }
 }
+
+crate::redact::redacted_debug!(
+    NetworkReferences,
+    NetworkReference,
+    NetworkSpec,
+    Ipv4Configuration,
+    WifiSpec
+);

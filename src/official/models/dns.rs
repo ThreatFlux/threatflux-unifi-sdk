@@ -6,7 +6,7 @@ use serde_json::Map;
 use crate::official::{Extra, Resource, Spec};
 
 /// Settings of a DNS policy: a local record, or a domain to forward.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DnsPolicySpec {
     /// Type, such as `A_RECORD`.
@@ -174,3 +174,5 @@ impl DnsPolicySpec {
         Self { ip_address: Some(server.to_string()), ..Self::of("FORWARD_DOMAIN", domain) }
     }
 }
+
+crate::redact::redacted_debug!(DnsPolicySpec);

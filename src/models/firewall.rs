@@ -8,7 +8,7 @@ use crate::models::de::lenient_int_or_default;
 use crate::types::{FirewallAction, FirewallGroupType, FirewallRuleset, IpsecMatch, Protocol};
 
 /// Firewall rule configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FirewallRule {
     /// Unique identifier (read-only).
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -271,7 +271,7 @@ impl FirewallRule {
 }
 
 /// Firewall group (address group or port group).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FirewallGroup {
     /// Unique identifier (read-only).
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -345,6 +345,8 @@ impl FirewallGroup {
         self
     }
 }
+
+crate::redact::redacted_debug!(FirewallRule, FirewallGroup);
 
 #[cfg(test)]
 mod tests {

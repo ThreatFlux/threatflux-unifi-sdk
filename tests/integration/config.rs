@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 const REQUIRED_ENV: [&str; 3] = ["UNIFI_HOST", "UNIFI_USERNAME", "UNIFI_PASSWORD"];
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TestConfig {
     host: String,
     username: String,

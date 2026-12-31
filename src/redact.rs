@@ -5,12 +5,15 @@ use std::fmt;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use crate::types::DnsRecordType;
+
 /// Stands in for a secret in `Debug` output.
 pub const REDACTED: &str = "[redacted]";
 
 /// Copy controller fields without the secrets, for `Debug` output.
 ///
-/// Controllers start the names of secret fields with `x_`.
+/// Controllers start the names of secret fields with `x_`. The text of a DNS
+/// record can be a token too.
 pub fn without_secrets(fields: &Map<String, Value>) -> Map<String, Value> {
     fn clean(value: &Value) -> Value {
         match value {
@@ -31,16 +34,32 @@ pub fn without_secrets(fields: &Map<String, Value>) -> Map<String, Value> {
                 "passphrase",
                 "psk",
                 "api_key",
+                "apikey",
+                "authkey",
+                "credential",
+                "token",
             ]
             .iter()
             .any(|word| field.contains(word))
     };
+    let is_text = |field: &str| {
+        (field == "value" && fields.get("record_type").is_some_and(|kind| !names_host(kind)))
+            || (field == "text" && fields.get("type").is_some_and(|kind| kind == "TXT_RECORD"))
+    };
     fields
         .iter()
         .map(|(field, value)| {
-            (field.clone(), if is_secret(field) { REDACTED.into() } else { clean(value) })
+            (
+                field.clone(),
+                if is_secret(field) || is_text(field) { REDACTED.into() } else { clean(value) },
+            )
         })
         .collect()
+}
+
+/// Whether the value of a DNS record of this type is a host name or an address.
+fn names_host(record_type: &Value) -> bool {
+    serde_json::from_value(record_type.clone()).is_ok_and(DnsRecordType::has_host)
 }
 
 /// Leave the value out of an error about its type, which quotes it.
@@ -91,12 +110,18 @@ pub(crate) use redacted_debug;
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Debug;
+
+    use serde::de::DeserializeOwned;
     use serde_json::{Value, json};
 
-    use super::without_value;
-    use crate::config::UnifiConnectionConfig;
+    use super::{REDACTED, without_value};
+    use crate::config::{DnsRecordConfig, UnifiConnectionConfig};
     use crate::error::UnifiError;
-    use crate::models::Network;
+    use crate::models::backup::SiteConfig;
+    use crate::models::{ClientGroup, DnsRecord, FirewallGroup, Network, PortOverride};
+    use crate::official::{DnsPolicySpec, PortMatch, Voucher};
+    use crate::site_manager::{Host, HostDevices, ManagedSite, SdWanConfig};
 
     #[test]
     fn errors_name_the_type_but_not_the_value() {
@@ -139,6 +164,61 @@ mod tests {
         .unwrap();
         for output in [format!("{network:?}"), format!("{connection:?}")] {
             assert!(output.contains("VPN") && !output.contains("sentinel"), "{output}");
+        }
+    }
+
+    /// The `Debug` output of a type that is read from a record.
+    fn output_of<T: DeserializeOwned + Debug>(record: &Value) -> String {
+        format!("{:?}", serde_json::from_value::<T>(record.clone()).unwrap())
+    }
+
+    #[test]
+    fn debug_output_hides_secrets_in_fields_that_a_type_does_not_know() {
+        let record = json!({
+            "id": "shown", "name": "shown", "hostId": "h", "siteId": "s", "type": "t", "key": "k",
+            "value": "10.0.0.1", "ruleset": "LAN_IN", "action": "accept", "group_type": "t",
+            "port_idx": 1, "devices": [{ "x_authkey": "sentinel" }], "x_password": "sentinel",
+            "nested": [{ "apiSecret": "sentinel", "adoptionToken": "sentinel" }]
+        });
+        for output in [
+            output_of::<ClientGroup>(&record),
+            output_of::<DnsRecord>(&record),
+            output_of::<FirewallGroup>(&record),
+            output_of::<PortOverride>(&record),
+            output_of::<SiteConfig>(&record),
+            output_of::<Host>(&record),
+            output_of::<HostDevices>(&record),
+            output_of::<ManagedSite>(&record),
+            output_of::<SdWanConfig>(&record),
+            output_of::<PortMatch>(&record),
+        ] {
+            assert!(output.contains(REDACTED) && !output.contains("sentinel"), "{output}");
+        }
+    }
+
+    #[test]
+    fn debug_output_hides_texts_of_dns_records_and_voucher_codes() {
+        let record =
+            |kind: &str| json!({ "key": "shown", "value": "sentinel", "record_type": kind });
+        for kind in ["TXT", "SPF"] {
+            for output in [
+                output_of::<DnsRecord>(&record(kind)),
+                output_of::<DnsRecordConfig>(&json!({
+                    "key": "shown", "value": "sentinel", "record_type": "TXT"
+                })),
+            ] {
+                assert!(output.contains("shown") && !output.contains("sentinel"), "{output}");
+            }
+        }
+        assert!(output_of::<DnsRecord>(&record("CNAME")).contains("sentinel"));
+
+        let policy = DnsPolicySpec::txt("shown", "sentinel");
+        let voucher = output_of::<Voucher>(&json!({
+            "id": "v", "name": "shown", "code": "sentinel", "expired": false,
+            "timeLimitMinutes": 60, "authorizedGuestCount": 0
+        }));
+        for output in [format!("{policy:?}"), voucher] {
+            assert!(output.contains("shown") && !output.contains("sentinel"), "{output}");
         }
     }
 }

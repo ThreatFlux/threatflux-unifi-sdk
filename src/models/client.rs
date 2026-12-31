@@ -132,7 +132,7 @@ pub struct Client {
 }
 
 /// Client group configuration (QoS/user groups).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ClientGroup {
     /// Unique identifier.
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -214,6 +214,8 @@ pub struct ClientStats {
     #[serde(rename = "rx_packets", default)]
     pub rx_packets: u64,
 }
+
+crate::redact::redacted_debug!(ClientGroup);
 
 #[cfg(test)]
 mod tests {

@@ -10,7 +10,7 @@ use crate::official::{
 };
 
 /// Settings of a firewall zone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FirewallZoneSpec {
     /// Name.
@@ -41,7 +41,7 @@ impl FirewallZoneSpec {
 }
 
 /// Settings of a firewall policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FirewallPolicySpec {
     /// Name.
@@ -127,7 +127,7 @@ impl FirewallPolicySpec {
 }
 
 /// Source or destination of a firewall policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyEndpoint {
     /// ID of the zone.
@@ -160,7 +160,7 @@ impl PolicyEndpoint {
 /// Order of the user-defined firewall policies between two zones.
 ///
 /// The system's own policies stay between the two lists.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyOrder {
     /// IDs of the policies that apply first.
@@ -177,7 +177,7 @@ pub struct PolicyOrder {
 }
 
 /// Settings of an access control rule for switches.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AclRuleSpec {
     /// `IPV4` or `MAC`.
@@ -272,7 +272,7 @@ impl AclRuleSpec {
 }
 
 /// Settings of a list of addresses or ports for firewall policies.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrafficMatchingListSpec {
     /// `PORTS`, `IPV4_ADDRESSES` or `IPV6_ADDRESSES`.
@@ -320,3 +320,12 @@ impl TrafficMatchingListSpec {
         Self::of("IPV6_ADDRESSES", name, items)
     }
 }
+
+crate::redact::redacted_debug!(
+    FirewallZoneSpec,
+    FirewallPolicySpec,
+    PolicyEndpoint,
+    PolicyOrder,
+    AclRuleSpec,
+    TrafficMatchingListSpec
+);

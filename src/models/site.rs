@@ -283,7 +283,7 @@ impl SystemLogPage {
 }
 
 /// Entry of the system log.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SystemLogEntry {
     /// Entry ID.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -313,6 +313,8 @@ pub struct SystemLogEntry {
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
+
+crate::redact::redacted_debug!(SystemLogEntry);
 
 #[cfg(test)]
 mod tests {

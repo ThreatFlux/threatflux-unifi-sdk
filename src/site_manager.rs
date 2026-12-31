@@ -261,7 +261,7 @@ struct Envelope<T> {
 }
 
 /// A console or self-hosted server.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Host {
     /// ID, which is also the console ID for the cloud connector.
@@ -298,7 +298,7 @@ pub struct Host {
 }
 
 /// A site of a console.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedSite {
     /// ID of the site.
@@ -313,7 +313,7 @@ pub struct ManagedSite {
 }
 
 /// Devices of a console.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostDevices {
     /// ID of the console.
@@ -384,7 +384,7 @@ pub struct MetricQuery {
 }
 
 /// Internet metrics of a site.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IspMetrics {
     /// Length of the periods.
@@ -403,7 +403,7 @@ pub struct IspMetrics {
 }
 
 /// An SD-WAN configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SdWanConfig {
     /// ID.
@@ -421,3 +421,5 @@ pub struct SdWanConfig {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+
+crate::redact::redacted_debug!(Host, ManagedSite, HostDevices, IspMetrics, SdWanConfig);

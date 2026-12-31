@@ -17,7 +17,7 @@ pub use hotspot::*;
 pub use networks::*;
 
 /// Where a resource comes from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
     /// `USER_DEFINED`, `SYSTEM_DEFINED`, `DERIVED` or `ORCHESTRATED`.
@@ -29,7 +29,7 @@ pub struct Metadata {
 }
 
 /// The Network application.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApplicationInfo {
     /// Version, such as `11.1.65`.
@@ -41,7 +41,7 @@ pub struct ApplicationInfo {
 }
 
 /// A site.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SiteOverview {
     /// ID.
@@ -62,7 +62,7 @@ pub struct SiteOverview {
 ///
 /// Lists of networks, WiFi and traffic matching lists leave settings out. Get
 /// the resource by ID before you change it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Overview {
     /// ID.
@@ -85,7 +85,7 @@ pub struct Overview {
 }
 
 /// A resource that this API only lists, such as a WAN or a VPN server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reference {
     /// ID.
@@ -113,7 +113,7 @@ pub struct Reference {
 }
 
 /// A country.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Country {
     /// Two-letter code.
@@ -128,7 +128,7 @@ pub struct Country {
 }
 
 /// An application, or a category of them, that traffic inspection knows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DpiEntry {
     /// ID.
@@ -141,3 +141,13 @@ pub struct DpiEntry {
     #[serde(flatten)]
     pub extra: Extra,
 }
+
+crate::redact::redacted_debug!(
+    Metadata,
+    ApplicationInfo,
+    SiteOverview,
+    Overview,
+    Reference,
+    Country,
+    DpiEntry
+);

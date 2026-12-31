@@ -26,7 +26,7 @@ use crate::models::de::lenient_int;
 use crate::types::DnsRecordType;
 
 /// Local DNS record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DnsRecord {
     /// Unique identifier.
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -125,6 +125,8 @@ impl DnsRecord {
         self
     }
 }
+
+crate::redact::redacted_debug!(DnsRecord);
 
 #[cfg(test)]
 mod tests {

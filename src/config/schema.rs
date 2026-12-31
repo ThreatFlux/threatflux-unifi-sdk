@@ -542,7 +542,7 @@ pub struct DnsConfig {
     pub filtering: Option<DnsFilteringConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsRecordConfig {
     pub key: String,
@@ -614,5 +614,6 @@ crate::redact::redacted_debug!(
     UnifiConnectionConfig,
     NetworkConfig,
     WireGuardClientConfig,
-    SiteToSiteConfig
+    SiteToSiteConfig,
+    DnsRecordConfig
 );

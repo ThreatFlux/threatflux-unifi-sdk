@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 use crate::official::Extra;
 
 /// Limits for a guest. Without one, the site's own limit applies.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GuestAccess {
     /// Minutes of access.
@@ -31,7 +31,7 @@ pub struct GuestAccess {
 }
 
 /// A guest of the hotspot portal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HotspotGuest {
     /// ID.
@@ -54,7 +54,7 @@ pub struct HotspotGuest {
 }
 
 /// Vouchers to create.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VoucherRequest {
     /// Number of vouchers, up to 1000. The default is 1.
@@ -106,7 +106,7 @@ impl VoucherRequest {
 }
 
 /// A voucher of the hotspot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Voucher {
     /// ID.
@@ -138,4 +138,14 @@ pub struct Voucher {
     /// Fields that have no field here.
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+crate::redact::redacted_debug!(GuestAccess, HotspotGuest, VoucherRequest);
+
+// The code gives access to the guest network.
+impl std::fmt::Debug for Voucher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = Self { code: crate::redact::REDACTED.to_string(), ..self.clone() };
+        crate::redact::debug("Voucher", &shown, f)
+    }
 }

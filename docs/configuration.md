@@ -35,7 +35,9 @@ configuration can provide the same values.
 
 `Debug` output of `UnifiConfig` replaces the password with a placeholder, but
 the field is a public `String`. Do not log it, and do not retain the
-configuration longer than needed.
+configuration longer than needed. The output of a client leaves out its session
+token and cookies. The output of a record from the controller leaves out the
+fields whose names show that they hold a secret, which can miss one.
 
 ## TLS in production
 

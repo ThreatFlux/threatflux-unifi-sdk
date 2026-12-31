@@ -33,7 +33,7 @@ use crate::types::DayOfWeek;
 /// The API is not documented by Ubiquiti. If a controller rejects a rule,
 /// compare it with one made in the UniFi console and read back with
 /// `TrafficService::list`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TrafficRule {
     /// Unique identifier.
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -137,7 +137,7 @@ impl std::fmt::Display for TrafficAppId {
 }
 
 /// Domain that a rule matches.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrafficDomain {
     /// Domain name.
     pub domain: String,
@@ -165,7 +165,7 @@ impl TrafficDomain {
 }
 
 /// IP address or subnet that a rule matches.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrafficAddress {
     /// IP address or subnet in CIDR notation.
     pub ip_or_subnet: String,
@@ -206,7 +206,7 @@ impl TrafficAddress {
 }
 
 /// When a rule applies.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrafficSchedule {
     /// `ALWAYS`, `EVERY_DAY`, `EVERY_WEEK`, `ONE_TIME_ONLY` or `CUSTOM`.
     pub mode: String,
@@ -272,7 +272,7 @@ impl TrafficSchedule {
 }
 
 /// Target device specification.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TargetDevice {
     /// Target type (CLIENT, NETWORK, ALL_CLIENTS).
     #[serde(rename = "type")]
@@ -293,7 +293,7 @@ pub struct TargetDevice {
 }
 
 /// Bandwidth limit configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BandwidthLimit {
     /// Whether the limit applies. Controllers send a limit that is turned off
     /// with every other rule.
@@ -461,6 +461,15 @@ impl TrafficRule {
         self
     }
 }
+
+crate::redact::redacted_debug!(
+    TrafficRule,
+    TrafficDomain,
+    TrafficAddress,
+    TrafficSchedule,
+    TargetDevice,
+    BandwidthLimit
+);
 
 #[cfg(test)]
 mod tests {

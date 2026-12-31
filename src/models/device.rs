@@ -147,7 +147,7 @@ pub struct EthernetPort {
 }
 
 /// Port override configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PortOverride {
     /// Port index.
     #[serde(default)]
@@ -214,6 +214,8 @@ impl Device {
         self.name.as_deref().unwrap_or(&self.mac_address)
     }
 }
+
+crate::redact::redacted_debug!(PortOverride);
 
 #[cfg(test)]
 mod tests {

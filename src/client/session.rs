@@ -1,6 +1,7 @@
 //! Sign-in and the session that it starts.
 
 use std::collections::HashMap;
+use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{
@@ -15,12 +16,13 @@ use super::http::{connection_error, retry_after, status_error};
 use super::{ApiScope, Auth, ControllerType, UnifiClient};
 use crate::error::{Result, UnifiError};
 use crate::official::ApplicationInfo;
+use crate::redact::REDACTED;
 
 /// Status UniFi OS answers a login with when a two-factor code is missing.
 const STATUS_TWO_FACTOR: u16 = 499;
 
 /// Session state for the UniFi client.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct SessionState {
     /// CSRF token for mutations.
     csrf_token: Option<String>,
@@ -28,6 +30,16 @@ pub(super) struct SessionState {
     pub(super) authenticated: bool,
     /// Session cookies (name -> value).
     cookies: HashMap<String, String>,
+}
+
+impl fmt::Debug for SessionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionState")
+            .field("csrf_token", &self.csrf_token.as_ref().map(|_| REDACTED))
+            .field("authenticated", &self.authenticated)
+            .field("cookies", &self.cookies.keys())
+            .finish()
+    }
 }
 
 impl SessionState {
@@ -327,7 +339,12 @@ impl UnifiClient {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::RwLock;
+
     use super::*;
+    use crate::client::UnifiConfig;
 
     #[test]
     fn csrf_token_comes_from_the_session_token_claim() {
@@ -340,5 +357,20 @@ mod tests {
         assert_eq!(session.csrf_token.as_deref(), Some("csrf-1"));
         session.store_cookie("csrf_token=classic-1");
         assert_eq!(session.csrf_token.as_deref(), Some("classic-1"));
+    }
+
+    #[test]
+    fn debug_output_of_a_client_hides_its_credentials() {
+        let mut session = SessionState::default();
+        session.store_cookie("TOKEN=sentinel-1");
+        session.store_cookie("csrf_token=sentinel-2");
+        let output = format!("{session:?}");
+        assert!(output.contains("TOKEN") && !output.contains("sentinel"), "{output}");
+
+        let config = UnifiConfig::new("https://host", "user", "sentinel-3");
+        let mut client = UnifiClient::new_disconnected(config).unwrap();
+        client.session = Arc::new(RwLock::new(session));
+        let output = format!("{client:?}");
+        assert!(output.contains("csrf_token") && !output.contains("sentinel"), "{output}");
     }
 }

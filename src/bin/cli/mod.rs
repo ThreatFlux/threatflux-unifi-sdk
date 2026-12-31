@@ -9,7 +9,8 @@ use threatflux_unifi_sdk::{UnifiClient, UnifiConfig};
 
 use self::verify_ssl::{VerifySsl, VerifySslParser};
 
-#[derive(Debug, Parser)]
+// No `Debug`, because the arguments hold credentials.
+#[derive(Parser)]
 #[command(name = "unifi-cli")]
 #[command(about = "UniFi automation CLI for UDM Pro and UniFi OS devices", version)]
 pub struct Cli {
@@ -20,7 +21,7 @@ pub struct Cli {
     pub command: UnifiCommand,
 }
 
-#[derive(Debug, Args, Clone)]
+#[derive(Args, Clone)]
 pub struct ConnectionArgs {
     /// `UniFi` controller host (IP or hostname)
     #[arg(long, env = "UNIFI_HOST")]

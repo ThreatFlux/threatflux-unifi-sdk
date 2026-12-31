@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::types::Protocol;
 
 /// Port forwarding rule configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PortForward {
     /// Unique identifier (read-only).
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -169,6 +169,8 @@ impl Default for PortForward {
         Self::new("Default", "80", "192.168.1.100", "80")
     }
 }
+
+crate::redact::redacted_debug!(PortForward);
 
 #[cfg(test)]
 mod tests {
