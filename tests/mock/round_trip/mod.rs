@@ -27,8 +27,8 @@ struct Site {
 }
 
 impl Site {
-    /// Serve collections by name. One that is missing is empty, and a number
-    /// is sent as a status.
+    /// Serve collections by name. One that is missing is empty, a number is
+    /// sent as a status, and null leaves the collection to the test.
     ///
     /// Writes succeed, except for updates of an ID that starts with `gone`,
     /// which get the reply for a record that no longer exists. The peers of the
@@ -79,6 +79,9 @@ async fn serve(server: &MockServer, collections: &Value) {
         "setting/dns",
     ] {
         let body = data(name);
+        if body.is_null() {
+            continue;
+        }
         let body = if body.is_number() { body } else { envelope(body) };
         get(format!("{SITE}/rest/{name}"), body).await;
     }

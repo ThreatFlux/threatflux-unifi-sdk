@@ -127,7 +127,9 @@ async fn sync_reservation(
             collect_references(current.to_stored()?, &mut run.in_use);
             Ok(())
         }
-        Found::Changed { update, .. } => change_client(run, SyncAction::Update, update).await,
+        // Not what the list's record would become, because that has the network
+        // and name of a moment ago in the fields that the config leaves out.
+        Found::Changed { .. } => change_client(run, SyncAction::Update, desired).await,
         Found::Missing => change_client(run, SyncAction::Create, desired).await,
     }
 }

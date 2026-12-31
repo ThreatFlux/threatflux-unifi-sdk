@@ -82,6 +82,55 @@ async fn a_prune_spares_the_network_that_a_client_moves_to_meanwhile() {
 }
 
 #[tokio::test]
+async fn a_new_address_leaves_a_client_in_the_network_it_moved_to() {
+    let network = |id: &str| json!({ "_id": id, "name": id, "purpose": "corporate" });
+    let mac = "aa:bb:cc:00:00:01";
+    let config = json!({ "dhcp_reservations": [{ "mac": mac, "ip": "10.0.0.4" }] });
+    // The plan and the apply each read the list, the client, and the list. The
+    // client moves and is renamed before the read of that number.
+    for moves_at in 0..=6 {
+        let networks = [network("a"), network("b")];
+        let site = Site::new(json!({ "networkconf": networks, "user": null })).await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        for path in [format!("{SITE}/rest/user"), format!("{SITE}/stat/user/{mac}")] {
+            let reads = Arc::clone(&reads);
+            site.server
+                .mock_async(move |when, then| {
+                    when.method(GET).path(path);
+                    then.respond_with(move |_| {
+                        let moved = reads.fetch_add(1, Ordering::SeqCst) >= moves_at;
+                        let at = if moved { "b" } else { "a" };
+                        let client = json!([{ "_id": "u1", "mac": mac, "name": at, "network_id": at,
+                                              "use_fixedip": true, "fixed_ip": "10.0.0.9" }]);
+                        let body = envelope(client).to_string();
+                        HttpMockResponse::builder().status(200).body(body).build()
+                    });
+                })
+                .await;
+        }
+        let client = connect(&site.server).await;
+        let result = apply(&client, &load(config.clone()).unwrap(), PRUNE).await;
+        // It moved between the two reads that the change is based on.
+        if [2, 5].contains(&moves_at) {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("more than one network_id"), "{error}");
+            assert_eq!(site.writes(), []);
+            continue;
+        }
+        let (kept, other) = if moves_at == 6 { ("a", "b") } else { ("b", "a") };
+        let change = json!({ "fixed_ip": "10.0.0.4", "use_fixedip": true, "network_id": kept });
+        let delete = format!("DELETE rest/networkconf/{other}");
+        let expected = [("PUT rest/user/u1".to_string(), change), (delete, Value::Null)];
+        assert_eq!(site.writes(), expected, "{moves_at}");
+
+        result.unwrap().rollback(&client).await.unwrap();
+        let writes = site.writes();
+        let (_, undo) = writes.iter().find(|(path, _)| path == "PUT rest/user/u1").unwrap();
+        assert_eq!((&undo["network_id"], &undo["fixed_ip"]), (&json!(kept), &json!("10.0.0.9")));
+    }
+}
+
+#[tokio::test]
 async fn a_network_that_a_reply_assigns_is_spared_and_undone() {
     let network = |id: &str| json!({ "_id": id, "name": id, "purpose": "corporate" });
     let reserved = |fields: Value| {
