@@ -33,21 +33,27 @@ async fn tells_the_two_firewalls_apart() {
 
 #[tokio::test]
 async fn an_unclear_answer_refuses_the_rule() {
-    let server = unifi_os().await;
-    let info = envelope(json!([{ "version": "10.6.106" }]));
-    reply(&server, GET, format!("{SITE}/stat/sysinfo"), info).await;
-    reply(&server, GET, format!("{SITE_V2}/site-feature-migration"), json!([])).await;
-    server
-        .mock_async(|when, then| {
-            when.method(GET).path(format!("{SITE_V2}/firewall/zone"));
-            then.status(500);
-        })
-        .await;
-    let create = reply(&server, POST, format!("{SITE}/rest/firewallrule"), json!({})).await;
-    let client = connect(&server).await;
-    let rule = FirewallRule::drop("r", FirewallRuleset::WanIn);
-    FirewallService::new(&client).create_rule(&rule).await.unwrap_err();
-    assert_eq!(create.calls_async().await, 0);
+    let not_configured = "api.err.zone-based-firewall-not-configured";
+    // A server error doesn't tell that there are no zones, whatever its code.
+    for (status, code, created) in
+        [(500, "", 0), (502, not_configured, 0), (503, not_configured, 0), (400, not_configured, 1)]
+    {
+        let server = unifi_os().await;
+        let info = json!([{ "version": "10.6.106" }]);
+        let zones = json!({ "code": code, "message": "no zones" });
+        no_zone_resources(&server, info, status, zones).await;
+        let stored = json!([{ "_id": "r1", "name": "r", "ruleset": "WAN_IN" }]);
+        let path = format!("{SITE}/rest/firewallrule");
+        let create = reply(&server, POST, path, envelope(stored)).await;
+        let client = connect(&server).await;
+        let rule = FirewallRule::drop("r", FirewallRuleset::WanIn);
+        let result = FirewallService::new(&client).create_rule(&rule).await;
+        let is_server_error =
+            matches!(&result, Err(UnifiError::ServerError { status: s, .. }) if *s == status);
+        assert_eq!(is_server_error, created == 0, "{status}: {result:?}");
+        assert_eq!(result.is_ok(), created == 1, "{status}: {result:?}");
+        assert_eq!(create.calls_async().await, created);
+    }
 }
 
 /// Answer the requests that tell which firewall a site uses with errors.

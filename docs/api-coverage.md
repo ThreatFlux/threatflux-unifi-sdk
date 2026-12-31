@@ -175,9 +175,9 @@ After `UnreadableReply`, the change may be made or not. It isn't in
 `SyncReport::rollback` undoes it, so look at both, not only at the changes, before
 you run `sync` again or roll back. `sync::apply_into` keeps the report, and
 `sync::apply` returns only the error. If the request got no reply, for example
-because of a timeout, or a server error such as 502, the controller may have made
-the change too. It is then in `uncertain`, but `rollback` can't undo it. After
-any other error, the change that failed is in none of them.
+because of a timeout, or `ServerError`, for a status such as 502, the controller
+may have made the change too. It is then in `uncertain`, but `rollback` can't undo
+it. After any other error, the change that failed is in none of them.
 
 A rollback can't delete a new record whose ID the controller didn't send. It
 returns an error, and the record has to be removed by hand if it exists. A DHCP

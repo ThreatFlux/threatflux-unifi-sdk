@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Map, Value};
 
 use crate::client::UnifiClient;
-use crate::client::attempt::watch;
 use crate::error::{Result, UnifiError};
 use crate::models::{
     ClientGroup, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, Network, PortForward,
@@ -197,12 +196,9 @@ pub(super) async fn write_back<T: Record>(
     payload: &Value,
 ) -> Result<Option<String>> {
     if let Some(id) = record_id(payload) {
-        let record = T::from_stored(payload.clone())?;
-        // A server error can quote the same code, but doesn't tell for sure.
-        let (result, may_exist) = watch(record.update(client, id)).await;
-        match result {
+        match T::from_stored(payload.clone())?.update(client, id).await {
             Ok(()) => return Ok(None),
-            Err(error) if !may_exist && is_missing(&error) => {}
+            Err(error) if is_missing(&error) => {}
             Err(error) => return Err(error),
         }
     }

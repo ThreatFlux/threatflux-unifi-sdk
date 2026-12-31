@@ -3,7 +3,6 @@
 use serde_json::Value;
 use tracing::instrument;
 
-use crate::client::attempt::watch;
 use crate::client::{UnifiClient, written};
 use crate::error::{Result, UnifiError};
 use crate::models::{FirewallGroup, FirewallRule};
@@ -136,11 +135,8 @@ impl<'a> FirewallService<'a> {
 
     /// Create a rule on a site that is known to use the legacy firewall.
     pub(crate) async fn create_legacy_rule(&self, rule: &FirewallRule) -> Result<FirewallRule> {
-        let (mut result, may_exist) = watch(self.client.post("rest/firewallrule", rule)).await;
-        // A server error can come after the rule was made. Sending it again
-        // would then make a second one.
-        if !may_exist
-            && let Err(UnifiError::ApiError { message, .. }) = &result
+        let mut result = self.client.post("rest/firewallrule", rule).await;
+        if let Err(UnifiError::ApiError { message, .. }) = &result
             && message.contains("api.err.FirewallRuleIndexOutOfRange")
             && let Some(rule_index) = current_rule_index(rule.rule_index)
         {

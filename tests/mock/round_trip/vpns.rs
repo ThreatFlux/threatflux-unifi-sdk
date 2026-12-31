@@ -1,6 +1,7 @@
 use super::undo::silent_server;
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use threatflux_unifi_sdk::sync::RollbackAction;
 
 #[tokio::test]
 async fn a_protected_peer_or_one_of_another_server_is_not_pruned() {
@@ -406,4 +407,32 @@ async fn only_a_change_that_was_sent_is_undone() {
     assert_eq!(writes[0].0, "PUT wireguard/silent/users/batch");
     assert_eq!(writes[0].1[0]["interface_ip"], "10.9.0.2");
     assert_eq!(writes[0].1[0]["preshared_key"], "sentinel");
+}
+
+/// A failed read before the update doesn't tell that the peer is gone.
+#[tokio::test]
+async fn an_undo_creates_a_peer_only_if_its_server_has_none() {
+    let peer = json!({ "_id": "p1", "networkId": "s1", "name": "Phone", "public_key": "k" });
+    let missing = json!({ "code": "api.err.IdInvalid", "message": "no such peer" });
+    for (status, body, writes) in [
+        (200, json!([]), vec!["POST wireguard/s1/users/batch"]),
+        (200, json!([peer]), vec!["PUT wireguard/s1/users/batch"]),
+        (502, missing, vec![]),
+        (502, json!("api.err.NotFound"), vec![]),
+    ] {
+        let site = Site::new(json!({})).await;
+        let resource = ResourceKind::WireGuardPeer;
+        let undo = RollbackAction::Upsert { resource, payload: peer.clone() };
+        let report = SyncReport { rollback: vec![undo], ..SyncReport::default() };
+        site.server
+            .mock_async(|when, then| {
+                when.method(GET).path(format!("{SITE_V2}/wireguard/s1/users"));
+                then.status(status).json_body(body);
+            })
+            .await;
+        let result = report.rollback(&connect(&site.server).await).await;
+        assert_eq!(result.is_err(), status == 502, "{result:?}");
+        let paths: Vec<_> = site.writes().into_iter().map(|(path, _)| path).collect();
+        assert_eq!(paths, writes, "{status}");
+    }
 }

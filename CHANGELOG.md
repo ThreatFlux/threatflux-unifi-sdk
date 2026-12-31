@@ -95,6 +95,10 @@ This file records changes that need more context than a commit subject.
   VPN records, which hold private keys, from the networks section.
 - **Breaking:** `UnifiError` is `#[non_exhaustive]`. Add a `_` arm where you
   match on it.
+- **Breaking:** a status from 500 to 599 is a `UnifiError::ServerError` with the
+  status, and no longer an `ApiError`. Its text or code isn't taken for an answer
+  of the controller, such as that a record is missing, so nothing is written
+  because of it.
 - Until 1.0.0, Auto Release proposes the next minor version for a breaking
   change, not a new major one.
 

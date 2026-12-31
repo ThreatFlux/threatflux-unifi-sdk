@@ -141,12 +141,28 @@ pub async fn status_error<T>(response: Response) -> Result<T> {
             let body = response.text().await.unwrap_or_default();
             // The v2 and official APIs describe the error with their own code.
             let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            match (parsed["code"].as_str(), parsed["message"].as_str()) {
-                (Some(code), message) => UnifiError::api_error(code, message.unwrap_or(&body)),
-                _ => UnifiError::api_error(status.as_str(), body),
+            let code = parsed["code"].as_str();
+            let message = parsed["message"].as_str().filter(|_| code.is_some()).unwrap_or(&body);
+            if status.is_server_error() {
+                server_error(status, code, message)
+            } else {
+                UnifiError::api_error(code.unwrap_or(status.as_str()), message)
             }
         }
     })
+}
+
+/// An error that is not taken for an answer of the controller, although it can
+/// have a code like one.
+fn server_error(status: StatusCode, code: Option<&str>, message: &str) -> UnifiError {
+    let mut message = message.trim().to_string();
+    if message.is_empty() {
+        message = status.canonical_reason().unwrap_or("no details").to_string();
+    }
+    if let Some(code) = code {
+        message = format!("{message} (code: {code})");
+    }
+    UnifiError::ServerError { status: status.as_u16(), message }
 }
 
 /// Describe a reply that can't be read, without the reply itself, because it

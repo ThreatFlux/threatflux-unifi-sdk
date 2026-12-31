@@ -35,12 +35,24 @@ pub enum UnifiError {
     #[error("invalid URL: {0}")]
     InvalidUrl(#[from] url::ParseError),
 
-    /// API returned an error response.
+    /// API returned an error response, which refuses the request.
     #[error("API error: {message} (code: {code})")]
     ApiError {
         /// Error code from the API.
         code: String,
         /// Error message from the API.
+        message: String,
+    },
+
+    /// The server failed, with a status such as 502.
+    ///
+    /// This says nothing about the request, whatever the text or code in the
+    /// reply: a write may be made, and what a read asked for may exist.
+    #[error("server error {status}: {message}")]
+    ServerError {
+        /// HTTP status, from 500 to 599.
+        status: u16,
+        /// Text of the reply, with its code if it has one.
         message: String,
     },
 
