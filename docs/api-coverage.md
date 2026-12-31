@@ -133,7 +133,10 @@ being switched off, is exported under the controller's name for it, so that a
 network that is created from the file has it too.
 
 An export fails if a list can't be read, also on an old release that doesn't
-have it. An empty section would let a later prune delete the records.
+have it. An empty section would let a later prune delete the records. For the same
+reason it looks up each client whose record in the list doesn't say whether it has
+a reservation and is blocked. That is a request for each such client, up to eight
+at a time, and the export fails if it can't tell whether there is a reservation.
 
 These are left out of an export, with a warning, because a file can't describe
 them, and they are never pruned:

@@ -4,7 +4,6 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
-use crate::client::UnifiClient;
 use crate::config::convert::{checked_mac, is_same_mac, normal_mac};
 use crate::config::schema::DhcpReservationConfig;
 use crate::error::{Result, UnifiError};
@@ -336,7 +335,7 @@ fn is_protected(client: &Value) -> bool {
 
 /// Whether the records of a client show a reservation or a part of one. An
 /// address alone is a part, unless a record says that it isn't in use.
-fn may_be_reserved(records: &[Value]) -> bool {
+pub(super) fn may_be_reserved(records: &[Value]) -> bool {
     let is_denied = || records.iter().any(|record| record["use_fixedip"] == false);
     let has_address =
         || records.iter().any(|record| !record["fixed_ip"].is_null() && record["fixed_ip"] != "");
@@ -347,56 +346,6 @@ fn may_be_reserved(records: &[Value]) -> bool {
 /// on, because that changes less.
 fn is_marked(record: &Value, field: &str) -> bool {
     !record[field].is_null() && record[field] != false
-}
-
-/// The reservations for an export.
-///
-/// Fails if the controller tells only a part of one. If the export left it out,
-/// a later prune would release it.
-pub(super) async fn exported_reservations(client: &UnifiClient) -> Result<Vec<DhcpReservation>> {
-    let mut reservations = Vec::new();
-    for listed in DhcpService::new(client).client_records().await? {
-        let record = if has_reservation(&listed) {
-            Some(listed)
-        } else if may_be_reserved(std::slice::from_ref(&listed)) {
-            completed_reservation(client, listed).await?
-        } else {
-            None
-        };
-        reservations.extend(record.map(serde_json::from_value::<DhcpReservation>).transpose()?);
-    }
-    Ok(reservations)
-}
-
-/// Look up what the list left out of a reservation. Returns none if there is no
-/// reservation after all.
-async fn completed_reservation(client: &UnifiClient, listed: Value) -> Result<Option<Value>> {
-    let mac = listed["mac"].as_str().unwrap_or_default().to_string();
-    let incomplete = |_: &str| {
-        UnifiError::InvalidResponse(format!(
-            "can't export the DHCP reservation of the client {mac:?}, because the controller \
-             sends only a part of it or different ones"
-        ))
-    };
-    if mac.is_empty() {
-        return Err(incomplete("mac"));
-    }
-    let mut records = ClientService::new(client).look_up(&mac).await?;
-    let mut completed = listed.clone();
-    records.push(listed);
-    for field in ["use_fixedip", "fixed_ip", "network_id"] {
-        completed[field] = common_value(&records, field).map_err(incomplete)?.clone();
-    }
-    if let Some(name) = records.iter().map(|record| &record["name"]).find(|it| it.is_string()) {
-        completed["name"] = name.clone();
-    }
-    if completed["use_fixedip"] == false || completed["fixed_ip"] == "" {
-        return Ok(None);
-    }
-    if !has_reservation(&completed) {
-        return Err(incomplete("fixed_ip"));
-    }
-    Ok(Some(completed))
 }
 
 /// The MAC address of a client in its usual spelling.
@@ -444,7 +393,7 @@ fn known_fields(desired: &DhcpReservation, records: &[Value]) -> Result<Value> {
 
 /// What the records that have a field have in it, or null if none has it. Fails
 /// with the name of the field if they differ.
-fn common_value<'a>(
+pub(super) fn common_value<'a>(
     records: &'a [Value],
     field: &'a str,
 ) -> std::result::Result<&'a Value, &'a str> {

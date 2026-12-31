@@ -65,11 +65,31 @@ impl<'a> ClientService<'a> {
         Ok(found.into_iter().next().map(serde_json::from_value).transpose()?)
     }
 
-    /// The records that the controller finds by a MAC address.
+    /// The records that the controller finds by a MAC address. Fails if one is of
+    /// another client, because a change would reach that.
     pub(crate) async fn look_up(&self, mac: &str) -> Result<Vec<Value>> {
-        // Controllers store MAC addresses in lower case and with colons.
+        // Controllers store MAC addresses in lower case and with colons. One in
+        // another spelling may only be found by that.
         let usual = normal_mac(mac).unwrap_or_else(|| mac.to_lowercase());
-        let path = format!("stat/user/{}", path_segment(&usual)?);
+        let mut found = self.look_up_exactly(&usual).await?;
+        if found.is_empty() && usual != mac {
+            found = self.look_up_exactly(mac).await?;
+        }
+        let is_other = |client: &Value| {
+            let other = &client["mac"];
+            !other.is_null() && !other.as_str().is_some_and(|other| is_same_mac(other, mac))
+        };
+        if found.iter().any(is_other) {
+            return Err(UnifiError::InvalidResponse(format!(
+                "the controller sent another client than the one with the MAC address {mac}"
+            )));
+        }
+        Ok(found)
+    }
+
+    /// What the controller finds by a MAC address in this spelling.
+    async fn look_up_exactly(&self, mac: &str) -> Result<Vec<Value>> {
+        let path = format!("stat/user/{}", path_segment(mac)?);
         match self.client.get(&path).await {
             Err(UnifiError::NotFound(_)) => Ok(Vec::new()),
             Err(UnifiError::ApiError { message, .. })

@@ -1,3 +1,4 @@
+use super::pruning::{site_with_changing_list, without};
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use threatflux_unifi_sdk::services::{ClientService, DhcpService};
@@ -400,5 +401,81 @@ async fn a_client_whose_records_differ_is_not_changed() {
             assert!(error.contains(&format!("more than one {field}")), "{error}");
             assert_eq!(site.writes(), []);
         }
+    }
+}
+
+/// The list may leave out that a client has a reservation or is blocked. A prune
+/// would undo both if the export had none of it.
+#[tokio::test]
+async fn an_export_looks_up_what_the_list_leaves_out_of_a_client() {
+    let mac = "aa:bb:cc:00:00:01";
+    let bare = json!({ "_id": "u1", "mac": mac });
+    let whole = with(
+        bare.clone(),
+        &json!({ "use_fixedip": true, "fixed_ip": "10.0.0.4", "network_id": "kept",
+                 "blocked": true, "note": "lost" }),
+    );
+    let blocked = with(bare.clone(), &json!({ "use_fixedip": false, "blocked": true }));
+    let reserved = with(whole.clone(), &json!({ "blocked": false }));
+    for (listed, client, counts) in [
+        (&bare, &whole, (1, 1)),
+        (&without(whole.clone(), &["blocked"]), &whole, (1, 1)),
+        (&without(whole.clone(), &["use_fixedip", "fixed_ip"]), &whole, (1, 1)),
+        (&bare, &reserved, (1, 0)),
+        (&bare, &blocked, (0, 1)),
+        (&bare, &bare, (0, 0)),
+    ] {
+        // Only the export gets the short list.
+        let site = site_with_changing_list(listed, 1, client, client).await;
+        let connected = connect(&site.server).await;
+        let (config, _) = export_with_warnings(&connected).await.unwrap();
+        let clients = config.clients.as_ref().unwrap();
+        assert_eq!((config.dhcp_reservations.len(), clients.blocked.len()), counts, "{listed}");
+        let loaded = parse_yaml(&serde_saphyr::to_string(&config).unwrap()).unwrap();
+        let report = apply(&connected, &loaded, PRUNE).await.unwrap();
+        assert!(report.changes.is_empty(), "{listed} {client}: {:?}", report.changes);
+        assert_eq!(site.writes(), []);
+    }
+    // Nothing tells whether this one has a reservation.
+    let site = site_with_changing_list(&bare, 1, &whole, &json!(null)).await;
+    let error = export_with_warnings(&connect(&site.server).await).await.unwrap_err();
+    assert!(error.to_string().contains("can't tell whether the client"), "{error}");
+}
+
+#[tokio::test]
+async fn a_client_with_another_address_than_the_one_looked_up_is_not_changed() {
+    let (mac, dashed) = ("aa:bb:cc:00:00:01", "AA-BB-CC-00-00-01");
+    for (found, is_same) in [
+        (json!("aa:bb:cc:00:00:02"), false),
+        (json!("aa-bb-cc-00-00-02"), false),
+        (json!(""), false),
+        (json!(1), false),
+        (json!(mac), true),
+        (json!(dashed), true),
+    ] {
+        let site = Site::new(json!({})).await;
+        let client = json!({ "_id": "u1", "mac": found });
+        reply(&site.server, GET, format!("{SITE}/stat/user/{mac}"), envelope(json!([client])))
+            .await;
+        let connected = connect(&site.server).await;
+        let (dhcp, clients) = (DhcpService::new(&connected), ClientService::new(&connected));
+        for mac in [mac, dashed] {
+            let reservation = json!({ "mac": mac, "ip": "10.0.0.4" });
+            let config = load(json!({ "dhcp_reservations": [reservation] })).unwrap();
+            for result in [
+                clients.set_name(mac, "x").await,
+                dhcp.delete_reservation(mac).await,
+                dhcp.reserve_ip(mac, "10.0.0.4", None, None).await.map(drop),
+                apply(&connected, &config, APPLY).await.map(drop),
+            ] {
+                assert_eq!(result.is_ok(), is_same, "{found}: {result:?}");
+                if let Err(error) = result {
+                    assert!(error.to_string().contains("sent another client"), "{error}");
+                }
+            }
+        }
+        let writes = site.writes();
+        assert_eq!(writes.len(), if is_same { 8 } else { 0 }, "{found}: {writes:?}");
+        assert!(writes.iter().all(|(path, _)| path == "PUT rest/user/u1"), "{writes:?}");
     }
 }

@@ -53,7 +53,7 @@ fn unreserved() -> Value {
     json!({ "_id": "u1", "mac": NEW, "use_fixedip": false, "network_id": "kept" })
 }
 
-fn without(mut client: Value, fields: &[&str]) -> Value {
+pub(super) fn without(mut client: Value, fields: &[&str]) -> Value {
     client.as_object_mut().unwrap().retain(|field, _| !fields.contains(&field.as_str()));
     client
 }

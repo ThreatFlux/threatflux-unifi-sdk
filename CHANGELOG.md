@@ -226,8 +226,11 @@ This file records changes that need more context than a commit subject.
   would delete.
 - `sync --prune` keeps the network of a client whose DHCP reservation the
   controller sends only in part, and all networks if it doesn't say which one
-  that is. An export looks up the rest of such a reservation, and fails if it
-  can't be told, instead of leaving it out.
+  that is. An export looks up each client that the list tells too little of, also
+  one without any sign of a reservation or block, because a prune would undo what
+  is missing. It fails if it can't tell whether there is a reservation.
+- A change to a client is refused if the controller answers the lookup of its MAC
+  address with another client.
 - `sync` refuses to change the DHCP reservation of a client if the controller
   leaves out what the client has, because an undo would clear it. A prune keeps
   such a reservation.

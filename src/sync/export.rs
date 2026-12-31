@@ -3,6 +3,7 @@
 //! A record that a config can't describe is left out, because the config would
 //! describe a different one. Such records are not pruned either.
 
+mod clients;
 mod networks;
 mod traffic;
 
@@ -26,10 +27,10 @@ use crate::services::{
 };
 use crate::types::{DnsFilterLevel, FirewallRuleset, OpenEnum};
 
+use self::clients::exported_clients;
 use self::networks::export_networks;
 use self::traffic::export_traffic_rules;
 pub(super) use self::traffic::{describes_traffic_rule, has_same_devices, has_same_targets};
-use super::clients::exported_reservations;
 use super::dns::{dns_filtering, dns_settings, dns_upstream};
 use super::record_id;
 use super::references::References;
@@ -53,7 +54,6 @@ pub async fn export_with_warnings(
 ) -> Result<(UnifiDeclarativeConfig, Vec<String>)> {
     let firewall_service = FirewallService::new(client);
     let vpn_service = VpnService::new(client);
-    let client_service = ClientService::new(client);
     let mut warnings = Vec::new();
 
     let (networks, network_configs) = export_networks(client).await?;
@@ -70,12 +70,11 @@ pub async fn export_with_warnings(
     let traffic_rules = exported("traffic rules", traffic_rules)?;
     let wireguard = export_wireguard(&vpn_service, &mut warnings).await?;
     let site_vpns = vpn_service.list_site_vpns().await?;
-    let dhcp_reservations = exported_reservations(client).await?;
+    let clients = exported_clients(client).await?;
     let dns_records = DnsService::new(client).list().await;
     let dns_records = exported("DNS records", dns_records)?;
     let dns_settings = dns_settings(client).await?;
-    let client_groups = client_service.list_groups().await?;
-    let blocked_clients = client_service.list_blocked().await?;
+    let client_groups = ClientService::new(client).list_groups().await?;
 
     let network_names = References::to_networks(&networks);
     let group_names = References::to_groups(&firewall_groups);
@@ -91,9 +90,9 @@ pub async fn export_with_warnings(
             wireguard,
             site_to_site: export_site_vpns(site_vpns, &mut warnings),
         }),
-        dhcp_reservations: export_dhcp_reservations(dhcp_reservations, &network_names),
+        dhcp_reservations: export_dhcp_reservations(clients.reservations, &network_names),
         dns: Some(export_dns(dns_records, dns_settings.as_ref(), &mut warnings)),
-        clients: Some(export_clients(client_groups, blocked_clients)),
+        clients: Some(export_clients(client_groups, clients.blocked)),
     };
     Ok((config, warnings))
 }
