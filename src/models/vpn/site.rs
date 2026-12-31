@@ -218,7 +218,7 @@ impl VpnRecord for SiteVpn {
         Ok(Self {
             id: record.text("_id"),
             name: record.text("name").unwrap_or_default(),
-            enabled: record.flag("enabled").unwrap_or(true),
+            enabled: record.flag("enabled")?.unwrap_or(true),
             vpn_type,
             remote_host,
             remote_subnets: record.list("remote_vpn_subnets")?,

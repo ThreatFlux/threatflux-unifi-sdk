@@ -137,7 +137,8 @@ have it. An empty section would let a later prune delete the records. For the sa
 reason it looks up each client whose record in the list doesn't say whether it has
 a reservation and is blocked. That is a request for each such client, up to eight
 at a time. The export fails if the client isn't found, if the two answers differ,
-or if they tell only a part of a reservation.
+if one has a value that it can't read, or if they tell only a part of a
+reservation.
 
 These are left out of an export, with a warning, because a file can't describe
 them, and they are never pruned:

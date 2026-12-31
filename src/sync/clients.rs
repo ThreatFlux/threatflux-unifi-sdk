@@ -344,7 +344,7 @@ pub(super) fn may_be_reserved(records: &[Value]) -> bool {
 
 /// Whether a field is there and not off. Any other value than a flag is taken as
 /// on, because that changes less.
-fn is_marked(record: &Value, field: &str) -> bool {
+pub(super) fn is_marked(record: &Value, field: &str) -> bool {
     !record[field].is_null() && record[field] != false
 }
 

@@ -447,9 +447,19 @@ async fn an_export_fails_if_the_controller_is_unclear_about_a_client() {
     let fixed = |ip: &str| json!({ "use_fixedip": true, "fixed_ip": ip, "network_id": "kept" });
     let whole = client(with(fixed("10.0.0.4"), &json!({ "blocked": true })));
     let (none, lost) = (json!(null), "doesn't find it by its MAC address");
+    let (bare, told) = (client(json!({})), client(json!({ "use_fixedip": false })));
+    let odd = |field: &str, value: Value| client(with(fixed("10.0.0.4"), &json!({ field: value })));
+    let (no_flag, no_text) = ("gives isn't true or false", "gives isn't a text");
     for (listed, found, reason) in [
-        (client(json!({})), &none, lost),
-        (client(json!({ "use_fixedip": false })), &none, lost),
+        (bare.clone(), &none, lost),
+        (told.clone(), &none, lost),
+        (told, &client(json!({ "blocked": "true" })), no_flag),
+        (bare.clone(), &client(json!({ "blocked": null })), no_flag),
+        (odd("blocked", json!(1)), &bare, no_flag),
+        (client(json!({ "blocked": false })), &odd("use_fixedip", json!("true")), no_flag),
+        (client(json!({ "blocked": false })), &client(json!({ "use_fixedip": null })), no_flag),
+        (bare.clone(), &odd("fixed_ip", json!(4)), no_text),
+        (bare.clone(), &odd("network_id", json!(["kept"])), no_text),
         (client(json!({ "blocked": false })), &none, lost),
         (client(fixed("10.0.0.4")), &none, lost),
         (client(json!({ "use_fixedip": false })), &whole, "more than one use_fixedip"),

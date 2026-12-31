@@ -229,7 +229,10 @@ This file records changes that need more context than a commit subject.
   that is. An export looks up each client that the list tells too little of, also
   one without any sign of a reservation or block, because a prune would undo what
   is missing. It fails if the controller doesn't find such a client, says
-  something else of it than the list, or tells only a part of its reservation.
+  something else of it than the list, has a value that the SDK can't read, or
+  tells only a part of its reservation.
+- A record that the controller marks as not deletable in any other way than with
+  `true` is never pruned. A VPN whose switch is neither on nor off is an error.
 - A change to a client is refused if the controller answers the lookup of its MAC
   address with another client.
 - `sync` refuses to change the DHCP reservation of a client if the controller

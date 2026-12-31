@@ -83,8 +83,22 @@ impl Record {
         }
     }
 
-    fn flag(&mut self, field: &str) -> Option<bool> {
-        self.0.remove(field)?.as_bool()
+    fn flag(&mut self, field: &str) -> Result<Option<bool>> {
+        let flag = flag_of(&self.0, field);
+        self.0.remove(field);
+        flag
+    }
+}
+
+/// Whether a switch of a record is on. Fails if it is neither on nor off,
+/// because either guess could be written back.
+fn flag_of(record: &Map<String, Value>, field: &str) -> Result<Option<bool>> {
+    match record.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(*flag)),
+        Some(_) => {
+            Err(UnifiError::InvalidResponse(format!("{field} of a VPN record isn't true or false")))
+        }
     }
 }
 

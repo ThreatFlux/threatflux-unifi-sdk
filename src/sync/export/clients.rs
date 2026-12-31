@@ -28,8 +28,8 @@ pub(super) struct ExportedClients {
 /// blocked may have none either. The list can also leave out the fields of one
 /// that is, and a later prune would then release or unblock it. So the clients
 /// that the list tells too little of are looked up. This fails if one isn't
-/// found, if the list and the lookup differ, or if a reservation is still told
-/// only in part.
+/// found, if the list and the lookup differ, if a field has a value of another
+/// kind than usual, or if a reservation is still told only in part.
 pub(super) async fn exported_clients(client: &UnifiClient) -> Result<ExportedClients> {
     let listed = DhcpService::new(client).client_records().await?;
     let mut clients = stream::iter(listed)
@@ -76,8 +76,21 @@ async fn look_up(client: &UnifiClient, listed: &Value) -> Result<Vec<Value>> {
     Ok(found)
 }
 
-/// The value that the records of a client have in a field. Fails if they differ.
+/// The value that the records of a client have in a field. Fails if they
+/// differ, or if one isn't of the kind that the field has. Not knowing how to
+/// read it isn't the same as the client not having it.
 fn exported_value<'a>(records: &'a [Value], field: &'a str) -> Result<&'a Value> {
+    let is_flag = ["blocked", "use_fixedip"].contains(&field);
+    let is_usual = |value: &Value| if is_flag { value.is_boolean() } else { value.is_string() };
+    let sent = records.iter().filter_map(|record| record.get(field));
+    // Only a text may be null, like one that was never set.
+    if sent.into_iter().any(|value| !is_usual(value) && (is_flag || !value.is_null())) {
+        return Err(UnifiError::InvalidResponse(format!(
+            "can't export the client {}, because the {field} that the controller gives isn't {}",
+            listed(records)["mac"],
+            if is_flag { "true or false" } else { "a text" }
+        )));
+    }
     common_value(records, field).map_err(|field| {
         UnifiError::InvalidResponse(format!(
             "can't export the client {}, because the controller gives more than one {field} for it",
@@ -111,6 +124,7 @@ fn blocked_client(records: &[Value]) -> Result<Option<Value>> {
 
 /// The record of a client with its whole reservation, or none if it has none.
 fn whole_reservation(records: &[Value]) -> Result<Option<Value>> {
+    exported_value(records, "use_fixedip")?;
     if !may_be_reserved(records) {
         return Ok(None);
     }

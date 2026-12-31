@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use crate::redact::{REDACTED, without_secrets};
 
-use super::{Record, VpnRecord, default_true, set_fields};
+use super::{Record, VpnRecord, default_true, flag_of, set_fields};
 use crate::error::{Result, UnifiError};
 use crate::models::DHCP_DNS_FIELDS;
 
@@ -111,16 +111,16 @@ impl WireGuardServer {
 }
 
 /// The DNS servers that a network record gives to clients.
-fn dns_servers(record: &Map<String, Value>) -> Vec<String> {
-    if record.get("dhcpd_dns_enabled").and_then(Value::as_bool) != Some(true) {
-        return Vec::new();
+fn dns_servers(record: &Map<String, Value>) -> Result<Vec<String>> {
+    if flag_of(record, "dhcpd_dns_enabled")? != Some(true) {
+        return Ok(Vec::new());
     }
-    DHCP_DNS_FIELDS
+    Ok(DHCP_DNS_FIELDS
         .iter()
         .filter_map(|field| record.get(*field)?.as_str())
         .filter(|server| !server.is_empty())
         .map(str::to_string)
-        .collect()
+        .collect())
 }
 
 impl fmt::Debug for WireGuardServer {
@@ -166,7 +166,7 @@ impl VpnRecord for WireGuardServer {
             ],
         );
         // Servers that are stored but turned off stay as they are.
-        if self.dns_servers != dns_servers(&self.extra) {
+        if self.dns_servers != dns_servers(&self.extra)? {
             record.insert("dhcpd_dns_enabled".to_string(), (!self.dns_servers.is_empty()).into());
             let mut servers = self.dns_servers.iter();
             for field in DHCP_DNS_FIELDS {
@@ -184,7 +184,7 @@ impl VpnRecord for WireGuardServer {
         Ok(Self {
             id: record.text("_id"),
             name: record.text("name").unwrap_or_default(),
-            enabled: record.flag("enabled").unwrap_or(true),
+            enabled: record.flag("enabled")?.unwrap_or(true),
             address: record.text("ip_subnet").unwrap_or_default(),
             port: record
                 .text("local_port")
@@ -193,7 +193,7 @@ impl VpnRecord for WireGuardServer {
             private_key: record.text("x_wireguard_private_key"),
             public_key: record.text("wireguard_public_key"),
             // Kept in `extra` too, which shows whether the caller changed them.
-            dns_servers: dns_servers(&record.0),
+            dns_servers: dns_servers(&record.0)?,
             allowed_networks: Vec::new(),
             site_id: record.text("site_id"),
             extra: record.0,
@@ -403,7 +403,7 @@ impl VpnRecord for WireGuardPeer {
     fn from_record(record: Value) -> Result<Self> {
         let mut record = Record::new(record)?;
         // Kept in `extra` too, which shows that the controller has the switch.
-        let enabled = record.0.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let enabled = flag_of(&record.0, "enabled")?.unwrap_or(true);
         Ok(Self {
             id: record.text("_id"),
             name: record.text("name").unwrap_or_default(),

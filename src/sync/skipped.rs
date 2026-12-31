@@ -1,5 +1,6 @@
 //! What a prune leaves in place, with the reasons for the report.
 
+use super::clients::is_marked;
 use super::records::Record;
 use super::{ResourceKind, Run, SyncAction, record_change};
 
@@ -61,5 +62,5 @@ pub(super) fn deletable<T: Record>(record: &T) -> bool {
 
 fn is_protected<T: Record>(record: &T) -> bool {
     let record = serde_json::to_value(record).unwrap_or_default();
-    record["attr_no_delete"] == true || record["extra"]["attr_no_delete"] == true
+    [&record, &record["extra"]].into_iter().any(|fields| is_marked(fields, "attr_no_delete"))
 }

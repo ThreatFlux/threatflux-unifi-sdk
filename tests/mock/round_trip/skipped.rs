@@ -77,6 +77,8 @@ async fn a_reservation_that_an_undo_could_not_restore_is_kept_with_a_warning() {
 #[tokio::test]
 async fn what_the_controller_protects_or_another_record_uses_is_kept_with_a_warning() {
     let marked = json!({ "attr_no_delete": true });
+    // It isn't known what this one means, so it is taken as set.
+    let odd = json!({ "attr_no_delete": "true" });
     let client = json!({ "_id": "u1", "mac": MAC, "use_fixedip": true, "fixed_ip": "10.0.0.4",
                          "network_id": "used", "attr_no_delete": true });
     let group = json!({ "_id": "g", "name": "g", "group_type": "address-group",
@@ -89,7 +91,7 @@ async fn what_the_controller_protects_or_another_record_uses_is_kept_with_a_warn
         "firewallgroup": [group],
         "firewallrule": [rule(other)],
         "user": [client],
-        "usergroup": [with(json!({ "_id": "c", "name": "Default" }), &marked)]
+        "usergroup": [with(json!({ "_id": "c", "name": "Default" }), &odd)]
     }))
     .await;
     let protected = "the controller marks it as not deletable";

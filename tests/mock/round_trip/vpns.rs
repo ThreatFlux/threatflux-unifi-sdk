@@ -26,6 +26,31 @@ async fn a_protected_peer_or_one_of_another_server_is_not_pruned() {
     assert_eq!(writes[0].1, json!(["old"]));
 }
 
+/// A guess would be written back by a sync with the export.
+#[tokio::test]
+async fn a_vpn_switch_that_is_neither_on_nor_off_is_refused() {
+    let odd = |field: &str| json!({ field: "false" });
+    let server = json!({ "_id": "wg", "name": "wg", "purpose": "remote-user-vpn",
+        "vpn_type": "wireguard-server", "ip_subnet": "10.9.0.1/24", "local_port": 51820 });
+    let tunnel = json!({ "_id": "s", "name": "s", "purpose": "site-vpn", "vpn_type": "ipsec-vpn",
+        "ipsec_peer_ip": "198.51.100.1", "remote_vpn_subnets": ["10.8.0.0/24"] });
+    let peer = json!({ "_id": "p", "networkId": "wg", "name": "p", "public_key": "p",
+        "interface_ip": "10.9.0.2", "allowed_ips": [] });
+    for (network, peer) in [
+        (with(server.clone(), &odd("enabled")), peer.clone()),
+        (with(server.clone(), &odd("dhcpd_dns_enabled")), peer.clone()),
+        (with(tunnel, &odd("enabled")), peer.clone()),
+        (server, with(peer, &odd("enabled"))),
+    ] {
+        let site = Site::new(json!({ "networkconf": [network], "wireguard/users": [peer] })).await;
+        let error = export_with_warnings(&connect(&site.server).await).await.unwrap_err();
+        // A record of a network is read as such first.
+        let reasons = ["isn't true or false", "expected a boolean"];
+        let error = error.to_string();
+        assert!(reasons.iter().any(|it| error.contains(it)), "{network} {peer}: {error}");
+    }
+}
+
 #[tokio::test]
 async fn a_name_that_two_wireguard_servers_have_is_refused_and_not_exported() {
     let server = |id: &str, name: &str| {
