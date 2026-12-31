@@ -2,7 +2,7 @@
 
 use tracing::instrument;
 
-use crate::client::UnifiClient;
+use crate::client::{UnifiClient, written};
 use crate::error::Result;
 use crate::models::Network;
 
@@ -45,9 +45,7 @@ impl<'a> NetworkService<'a> {
     #[instrument(skip(self, network))]
     pub async fn create(&self, network: &Network) -> Result<Network> {
         let networks: Vec<Network> = self.client.post("rest/networkconf", network).await?;
-        networks.into_iter().next().ok_or_else(|| {
-            crate::error::UnifiError::InvalidResponse("No network returned".to_string())
-        })
+        written(networks)
     }
 
     /// Update an existing network.
@@ -55,9 +53,7 @@ impl<'a> NetworkService<'a> {
     pub async fn update(&self, id: &str, network: &Network) -> Result<Network> {
         let networks: Vec<Network> =
             self.client.put(&format!("rest/networkconf/{id}"), network).await?;
-        networks.into_iter().next().ok_or_else(|| {
-            crate::error::UnifiError::InvalidResponse("No network returned".to_string())
-        })
+        written(networks)
     }
 
     /// Delete a network.

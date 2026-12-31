@@ -18,12 +18,15 @@
 //! assert_eq!(cname.key, "www.local");
 //! ```
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::models::de::lenient_int;
 use crate::types::DnsRecordType;
 
 /// Local DNS record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DnsRecord {
     /// Unique identifier.
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -44,12 +47,29 @@ pub struct DnsRecord {
     pub enabled: bool,
 
     /// TTL in seconds.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "lenient_int", skip_serializing_if = "Option::is_none")]
     pub ttl: Option<u32>,
+
+    /// Priority of an MX or SRV record.
+    #[serde(default, deserialize_with = "lenient_int", skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u16>,
+
+    /// Weight of an SRV record.
+    #[serde(default, deserialize_with = "lenient_int", skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u16>,
+
+    /// Port of an SRV record.
+    #[serde(default, deserialize_with = "lenient_int", skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 
     /// Site ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub site_id: Option<String>,
+
+    /// Controller fields that have no field here. They are written back
+    /// unchanged.
+    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 const fn default_true() -> bool {
@@ -57,32 +77,38 @@ const fn default_true() -> bool {
 }
 
 impl DnsRecord {
+    /// Create a new record of any type.
+    #[must_use]
+    pub fn new(
+        key: impl Into<String>,
+        record_type: DnsRecordType,
+        value: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: None,
+            key: key.into(),
+            value: value.into(),
+            record_type,
+            enabled: true,
+            ttl: None,
+            priority: None,
+            weight: None,
+            port: None,
+            site_id: None,
+            extra: HashMap::new(),
+        }
+    }
+
     /// Create a new A record.
     #[must_use]
     pub fn a_record(hostname: impl Into<String>, ip: impl Into<String>) -> Self {
-        Self {
-            id: None,
-            key: hostname.into(),
-            value: ip.into(),
-            record_type: DnsRecordType::A,
-            enabled: true,
-            ttl: None,
-            site_id: None,
-        }
+        Self::new(hostname, DnsRecordType::A, ip)
     }
 
     /// Create a new CNAME record.
     #[must_use]
     pub fn cname_record(alias: impl Into<String>, target: impl Into<String>) -> Self {
-        Self {
-            id: None,
-            key: alias.into(),
-            value: target.into(),
-            record_type: DnsRecordType::Cname,
-            enabled: true,
-            ttl: None,
-            site_id: None,
-        }
+        Self::new(alias, DnsRecordType::Cname, target)
     }
 
     /// Set TTL.
@@ -99,6 +125,8 @@ impl DnsRecord {
         self
     }
 }
+
+crate::redact::redacted_debug!(DnsRecord);
 
 #[cfg(test)]
 mod tests {

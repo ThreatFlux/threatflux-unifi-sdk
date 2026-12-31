@@ -1,8 +1,9 @@
 //! DNS management service.
 
+use reqwest::Method;
 use tracing::instrument;
 
-use crate::client::UnifiClient;
+use crate::client::{UnifiClient, path_segment, written};
 use crate::error::{Result, UnifiError};
 use crate::models::dns::DnsRecord;
 use crate::types::DnsFilterLevel;
@@ -22,16 +23,17 @@ impl<'a> DnsService<'a> {
     /// List all DNS records.
     #[instrument(skip(self))]
     pub async fn list(&self) -> Result<Vec<DnsRecord>> {
-        self.client.get("rest/dnsrecord").await
+        self.client.get_v2("static-dns").await
     }
 
     /// Get a DNS record by ID.
     #[instrument(skip(self))]
     pub async fn get(&self, id: &str) -> Result<DnsRecord> {
-        let records: Vec<DnsRecord> = self.client.get(&format!("rest/dnsrecord/{id}")).await?;
-        records
+        // The API has no path for reading one record.
+        self.list()
+            .await?
             .into_iter()
-            .next()
+            .find(|record| record.id.as_deref() == Some(id))
             .ok_or_else(|| UnifiError::NotFound(format!("DNS record {id} not found")))
     }
 
@@ -45,28 +47,24 @@ impl<'a> DnsService<'a> {
     /// Create a DNS record.
     #[instrument(skip(self, record))]
     pub async fn create(&self, record: &DnsRecord) -> Result<DnsRecord> {
-        let records: Vec<DnsRecord> = self.client.post("rest/dnsrecord", record).await?;
-        records
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No record returned".to_string()))
+        let body = serde_json::to_value(record)?;
+        written(self.client.write_v2(Method::POST, "static-dns", &body).await?)
     }
 
     /// Update a DNS record.
     #[instrument(skip(self, record))]
     pub async fn update(&self, id: &str, record: &DnsRecord) -> Result<DnsRecord> {
-        let records: Vec<DnsRecord> =
-            self.client.put(&format!("rest/dnsrecord/{id}"), record).await?;
-        records
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No record returned".to_string()))
+        let mut record = record.clone();
+        record.id = Some(id.to_string());
+        let path = format!("static-dns/{}", path_segment(id)?);
+        let body = serde_json::to_value(&record)?;
+        Ok(self.client.write_v2(Method::PUT, &path, &body).await?.unwrap_or(record))
     }
 
     /// Delete a DNS record.
     #[instrument(skip(self))]
     pub async fn delete(&self, id: &str) -> Result<()> {
-        self.client.delete(&format!("rest/dnsrecord/{id}")).await
+        self.client.delete_v2(&format!("static-dns/{}", path_segment(id)?)).await
     }
 
     /// Create an A record.
@@ -118,10 +116,7 @@ impl<'a> DnsService<'a> {
             .ok_or_else(|| UnifiError::InvalidResponse("DNS settings missing _id".to_string()))?;
         let updated: Vec<serde_json::Value> =
             self.client.put(&format!("rest/setting/dns/{id}"), settings).await?;
-        updated
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No DNS settings returned".to_string()))
+        written(updated)
     }
 
     /// Set upstream DNS servers.

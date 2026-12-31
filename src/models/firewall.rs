@@ -1,11 +1,14 @@
 //! Firewall rule and group models.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::models::de::lenient_int_or_default;
 use crate::types::{FirewallAction, FirewallGroupType, FirewallRuleset, IpsecMatch, Protocol};
 
 /// Firewall rule configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FirewallRule {
     /// Unique identifier (read-only).
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -19,7 +22,7 @@ pub struct FirewallRule {
     pub enabled: bool,
 
     /// Rule index for ordering (lower = higher priority).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_int_or_default")]
     pub rule_index: i32,
 
     /// Ruleset this rule belongs to.
@@ -34,7 +37,7 @@ pub struct FirewallRule {
     pub protocol: Protocol,
 
     /// Source firewall group IDs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub src_firewallgroup_ids: Vec<String>,
 
     /// Source IP address or CIDR.
@@ -58,7 +61,7 @@ pub struct FirewallRule {
     pub src_port: Option<String>,
 
     /// Destination firewall group IDs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub dst_firewallgroup_ids: Vec<String>,
 
     /// Destination IP address or CIDR.
@@ -108,6 +111,11 @@ pub struct FirewallRule {
     /// ICMP type name (for ICMP protocol).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icmp_typename: Option<String>,
+
+    /// Controller fields that have no field here. They are written back
+    /// unchanged.
+    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 const fn default_true() -> bool {
@@ -145,6 +153,7 @@ impl FirewallRule {
             ipsec: None,
             site_id: None,
             icmp_typename: None,
+            extra: HashMap::new(),
         }
     }
 
@@ -262,7 +271,7 @@ impl FirewallRule {
 }
 
 /// Firewall group (address group or port group).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FirewallGroup {
     /// Unique identifier (read-only).
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -282,6 +291,11 @@ pub struct FirewallGroup {
     /// Site ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub site_id: Option<String>,
+
+    /// Controller fields that have no field here. They are written back
+    /// unchanged.
+    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 impl FirewallGroup {
@@ -294,6 +308,7 @@ impl FirewallGroup {
             group_type: FirewallGroupType::AddressGroup,
             group_members: members,
             site_id: None,
+            extra: HashMap::new(),
         }
     }
 
@@ -306,6 +321,7 @@ impl FirewallGroup {
             group_type: FirewallGroupType::Ipv6AddressGroup,
             group_members: members,
             site_id: None,
+            extra: HashMap::new(),
         }
     }
 
@@ -318,6 +334,7 @@ impl FirewallGroup {
             group_type: FirewallGroupType::PortGroup,
             group_members: ports,
             site_id: None,
+            extra: HashMap::new(),
         }
     }
 
@@ -328,6 +345,8 @@ impl FirewallGroup {
         self
     }
 }
+
+crate::redact::redacted_debug!(FirewallRule, FirewallGroup);
 
 #[cfg(test)]
 mod tests {
@@ -393,5 +412,15 @@ mod tests {
         let json = serde_json::to_string(&rule).unwrap();
         assert!(json.contains("\"name\":\"Test\""));
         assert!(json.contains("\"action\":\"accept\""));
+    }
+
+    #[test]
+    fn a_group_keeps_unknown_fields() {
+        let record = serde_json::json!({
+            "_id": "g1", "name": "Web", "group_type": "port-group", "group_members": ["80"],
+            "site_id": "s1", "external_id": "kept"
+        });
+        let group: FirewallGroup = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(serde_json::to_value(group).unwrap(), record);
     }
 }

@@ -5,13 +5,12 @@ accuracy, and the extra care required for controller-mutating tests.
 
 ## Getting started
 
-1. Fork the repository.
-2. Clone your fork:
+1. Fork and clone the repository:
    `gh repo fork ThreatFlux/threatflux-unifi-sdk --clone`.
-3. Create a branch: `git checkout -b feat/your-change`.
-4. Make the change and update relevant tests and documentation.
-5. Run `make ci`.
-6. Open a pull request using a conventional-commit title.
+2. Create a branch: `git checkout -b feat/your-change`.
+3. Make the change and update relevant tests and documentation.
+4. Run `make ci`.
+5. Open a pull request using a conventional-commit title.
 
 ## Development setup
 
@@ -36,6 +35,17 @@ make docs-check
 make docs
 cargo package --locked --allow-dirty
 ```
+
+### Development container
+
+`.devcontainer` runs a self-hosted UniFi Network application next to the Rust
+toolchain. It installs the application from Ubiquiti's legacy Debian repository
+and MongoDB 7.0, on Debian Bookworm. That repository's package index has been
+empty, and then the container build fails at this step. Ubiquiti's
+[current self-hosting platform](https://ui.com/download/unifi), UniFi OS Server,
+needs host services such as systemd and Podman, so it does not replace the
+package in a container. Work on the host instead, and use an existing controller
+for the credentialed tests below.
 
 ## Code guidelines
 
@@ -62,10 +72,17 @@ Public claims must be traceable to source or tests:
   `cfg(feature)` exists and is validated.
 - Qualify controller compatibility by the tested controller/version evidence;
   an implemented endpoint is not a universal support guarantee.
+- Put security-sensitive defaults before the first copyable example, and show
+  the secure override explicitly.
+- Keep library configuration apart from CLI flags and environment variables.
+- Install guidance uses `cargo add`, without a crates.io version number.
 
 `make docs-check` validates MSRV/version claims, the exact Cargo feature table,
-quickstart synchronization, TLS guidance, local links, and template
-placeholders.
+quickstart synchronization, install and TLS guidance, the security support
+policy, required and obsolete README text, local links, and template
+placeholders. The Documentation workflow also lints the Markdown, checks external
+links, compiles the quickstart on the MSRV and stable Rust, runs the doctests,
+and builds rustdoc with warnings denied.
 
 ## Tests
 
@@ -138,8 +155,8 @@ only when someone other than its author who has write access to the
 repository approved the exact head commit, and
 the merge keeps that commit's base and tree.
 
-This change to the release check does not by itself tag a version that already
-merged untagged. To recover from an untagged version, use one of these:
+The release check does not by itself tag a version that already merged untagged.
+To recover from an untagged version, use one of these:
 
 - Revert the stale bump through a reviewed PR, as described above, so Auto
   Release proposes a fresh version.

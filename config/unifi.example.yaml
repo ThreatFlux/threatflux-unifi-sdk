@@ -2,6 +2,8 @@ unifi:
   host: "${UNIFI_HOST}"
   username: "${UNIFI_USERNAME}"
   password: "${UNIFI_PASSWORD}"
+  # To use an API key, remove username and password and add:
+  # api_key: "${UNIFI_API_KEY}"
   site: default
   # Keep certificate verification enabled outside an isolated development lab.
   verify_ssl: true
@@ -85,6 +87,9 @@ firewall_groups:
       - "3000"
       - "5432"
 
+# Legacy firewall rules. A site with the zone-based firewall, which includes
+# every site from UniFi Network 11 on, has none: remove this section there, or
+# sync stops before it changes anything.
 firewall:
   wan_in:
     - name: Allow Established/Related
@@ -107,7 +112,7 @@ firewall:
       protocol: all
       src_network: IoT
       dst_address: "!192.168.0.0/16"
-      rule_index: 3001
+      rule_index: 2011
 
     - name: Block IoT to LAN
       action: drop
@@ -115,13 +120,13 @@ firewall:
       src_network: IoT
       dst_firewallgroup:
         - RFC1918
-      rule_index: 3002
+      rule_index: 2012
 
     - name: Allow Servers to All
       action: accept
       protocol: all
       src_network: Servers
-      rule_index: 3003
+      rule_index: 2013
 
   inter_vlan:
     - name: Allow LAN to Servers
@@ -171,7 +176,8 @@ traffic_rules:
     action: block
     matching_target:
       app_category:
-        category_id: social-network
+        # Numeric ID from the controller's application catalogue.
+        category_id: "24"
     target_devices:
       network:
         network: IoT
@@ -192,29 +198,25 @@ vpn:
     name: ThreatFlux VPN
     enabled: true
     port: 51820
-    network: 10.10.10.0/24
+    network: 10.10.10.1/24
     dns:
       - 1.1.1.1
     clients:
       - name: Mobile Phone
         public_key: "abc123..."
         assigned_ip: 10.10.10.2/32
-        allowed_ips:
-          - 192.168.0.0/16
       - name: Laptop
         public_key: "def456..."
         assigned_ip: 10.10.10.3/32
+        # Networks behind this client that the site should reach.
         allowed_ips:
-          - 0.0.0.0/0
+          - 192.168.77.0/24
   site_to_site:
     - name: Office VPN
       enabled: true
       remote_ip: 203.0.113.1
       remote_subnets:
         - 10.0.0.0/24
-      local_subnets:
-        - 192.168.20.0/24
-
 
 dhcp_reservations:
   - name: ThreatFlux API Server
@@ -231,10 +233,10 @@ dns:
   records:
     - key: api.threatflux.local
       value: 192.168.20.10
-      record_type: a
+      record_type: A
     - key: db.threatflux.local
       value: 192.168.20.11
-      record_type: a
+      record_type: A
   upstream:
     - 1.1.1.1
     - 8.8.8.8

@@ -1,11 +1,13 @@
 //! Port forwarding models.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::types::Protocol;
 
 /// Port forwarding rule configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PortForward {
     /// Unique identifier (read-only).
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -49,6 +51,11 @@ pub struct PortForward {
     /// Site ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub site_id: Option<String>,
+
+    /// Controller fields that have no field here. They are written back
+    /// unchanged.
+    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 const fn default_true() -> bool {
@@ -84,6 +91,7 @@ impl PortForward {
             log: false,
             interface: "wan".to_string(),
             site_id: None,
+            extra: HashMap::new(),
         }
     }
 
@@ -161,6 +169,8 @@ impl Default for PortForward {
         Self::new("Default", "80", "192.168.1.100", "80")
     }
 }
+
+crate::redact::redacted_debug!(PortForward);
 
 #[cfg(test)]
 mod tests {

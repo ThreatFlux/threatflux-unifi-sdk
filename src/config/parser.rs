@@ -1,12 +1,12 @@
 //! Config parser with environment substitution.
 
-use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
 use serde_json::Value as JsonValue;
 
 use crate::error::{Result, UnifiError};
+use crate::redact::{without_quoted_value, without_value};
 
 use super::schema::UnifiDeclarativeConfig;
 
@@ -30,8 +30,10 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<UnifiDeclarativeConfig> {
 /// `password: 0XFF` into the integer 255. `${NAME}` placeholders in string
 /// values are substituted afterwards.
 pub fn parse_yaml(contents: &str) -> Result<UnifiDeclarativeConfig> {
-    let config: UnifiDeclarativeConfig =
-        serde_saphyr::from_str(contents).map_err(|e| UnifiError::ConfigError(e.to_string()))?;
+    // The lines around an error can hold a password.
+    let options = serde_saphyr::options! { with_snippet: false };
+    let config: UnifiDeclarativeConfig = serde_saphyr::from_str_with_options(contents, options)
+        .map_err(|e| UnifiError::ConfigError(without_quoted_value(&e.to_string())))?;
     let value = serde_json::to_value(config).map_err(|e| UnifiError::ConfigError(e.to_string()))?;
     parse_json_value(value)
 }
@@ -40,12 +42,27 @@ pub fn parse_yaml(contents: &str) -> Result<UnifiDeclarativeConfig> {
 pub fn parse_json(contents: &str) -> Result<UnifiDeclarativeConfig> {
     let value: JsonValue =
         serde_json::from_str(contents).map_err(|e| UnifiError::ConfigError(e.to_string()))?;
-    parse_json_value(value)
+    parse_json_value(value).map_err(|error| locate(error, contents))
+}
+
+/// Add the line and column to an error about a JSON file.
+///
+/// The values were read without them. The file itself is only read again for
+/// the position, because its placeholders are not substituted.
+fn locate(error: UnifiError, contents: &str) -> UnifiError {
+    let UnifiError::ConfigError(message) = &error else { return error };
+    match serde_json::from_str::<UnifiDeclarativeConfig>(contents).map_err(without_value) {
+        Err(located) if located.to_string().starts_with(&format!("{message} at line ")) => {
+            UnifiError::ConfigError(located.to_string())
+        }
+        _ => error,
+    }
 }
 
 fn parse_json_value(value: JsonValue) -> Result<UnifiDeclarativeConfig> {
     let resolved = resolve_env(value);
-    serde_json::from_value(resolved).map_err(|e| UnifiError::ConfigError(e.to_string()))
+    serde_json::from_value(resolved)
+        .map_err(|e| UnifiError::ConfigError(without_value(e).to_string()))
 }
 
 fn resolve_env(value: JsonValue) -> JsonValue {
@@ -59,33 +76,23 @@ fn resolve_env(value: JsonValue) -> JsonValue {
     }
 }
 
+/// Replace each `${NAME}` whose variable is set. Everything else stays as it is.
 fn substitute_env(input: &str) -> String {
     let mut output = String::new();
-    let mut chars = input.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '$' && chars.peek() == Some(&'{') {
-            chars.next();
-            let mut var = String::new();
-            for next in chars.by_ref() {
-                if next == '}' {
-                    break;
-                }
-                var.push(next);
-            }
-            if var.is_empty() {
-                output.push_str("${}");
-            } else if let Ok(value) = std::env::var(&var) {
-                output.push_str(&value);
-            } else {
-                let _ = write!(output, "${{{var}}}");
-            }
-        } else {
-            output.push(ch);
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        let Some(length) = rest[start..].find('}') else {
+            break;
+        };
+        let end = start + length;
+        output.push_str(&rest[..start]);
+        match std::env::var(&rest[start + 2..end]) {
+            Ok(value) => output.push_str(&value),
+            Err(_) => output.push_str(&rest[start..=end]),
         }
+        rest = &rest[end + 1..];
     }
-
-    output
+    output + rest
 }
 
 #[cfg(test)]
@@ -157,10 +164,65 @@ networks:
     }
 
     #[test]
+    fn text_that_is_no_variable_stays_as_it_is() {
+        for text in ["", "ps${k", "${", "a${}b", "$PATH}", "é${é", "${TF_ROLLUP_UNSET}${"] {
+            assert_eq!(substitute_env(text), text);
+        }
+        if let Ok(path) = std::env::var("PATH") {
+            assert_eq!(substitute_env("a${PATH}b${"), format!("a{path}b${{"));
+        }
+    }
+
+    /// A misspelled condition or section must not be read as one left out.
+    #[test]
+    fn unknown_keys_are_refused() {
+        let load = |sections: &str| {
+            parse_yaml(&format!("unifi: {{host: h, username: u, password: p}}\n{sections}"))
+        };
+        for (sections, key) in [
+            ("firewall: {lan_in: [{name: r, action: accept, src_netwrok: LAN}]}", "src_netwrok"),
+            ("firewall: {lan_inn: []}", "lan_inn"),
+            ("portforward: []", "portforward"),
+            ("networks: [{name: LAN, dhcp: {enabled: true, dsn: []}}]", "dsn"),
+            (
+                "port_forward: [{name: a, dst_port: '1', fwd: b, fwd_port: '1', \
+                 src: {limited: {ip: 1.2.3.4}}}]",
+                "ip",
+            ),
+            ("traffic_rules: [{description: d, target_devices: {client: {mca: a}}}]", "mca"),
+            ("dns: {upstraem: []}", "upstraem"),
+        ] {
+            let error = load(sections).unwrap_err().to_string();
+            assert!(error.contains(&format!("`{key}`")), "{sections}: {error}");
+        }
+        assert!(parse_json(r#"{"unifi": {"host": "h", "apikey": "k"}}"#).is_err());
+        // Networks take any field of the controller's record.
+        let config = load("networks: [{name: LAN, x_other: 1}]").unwrap();
+        assert_eq!(config.networks[0].extra["x_other"], 1);
+    }
+
+    #[test]
     fn substitute_env_keeps_unknown() {
         // SAFETY: This test runs in isolation; no other thread reads TF_TEST_ENV.
         unsafe { std::env::remove_var("TF_TEST_ENV") };
         let result = substitute_env("${TF_TEST_ENV}");
         assert_eq!(result, "${TF_TEST_ENV}");
+    }
+
+    #[test]
+    fn errors_do_not_print_the_file() {
+        for line in ["verify_ssl: yess", "timeout_secs: pw", "sites: a"] {
+            let yaml = format!("unifi:\n  host: h\n  password: pw\n  {line}\n");
+            let error = parse_yaml(&yaml).unwrap_err().to_string();
+            assert!(error.contains("line 4") && !error.contains("pw"), "{error}");
+        }
+        for (fields, expected) in [
+            ("\"password\": \"pw\",\n\"verify_ssl\": \"pw\"", "expected a boolean at line 2"),
+            ("\"password\": \"pw\"\n\"verify_ssl\": true", "expected `,` or `}` at line 2"),
+        ] {
+            let json = format!("{{ \"unifi\": {{ \"host\": \"h\", {fields} }} }}");
+            let error = parse_json(&json).unwrap_err().to_string();
+            assert!(error.contains(expected) && !error.contains("pw"), "{error}");
+        }
     }
 }

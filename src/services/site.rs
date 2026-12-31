@@ -1,10 +1,15 @@
 //! Site management service.
 
+use reqwest::Method;
+use serde::de::DeserializeOwned;
+use std::collections::HashSet;
+
+use serde_json::Value;
 use tracing::instrument;
 
-use crate::client::UnifiClient;
+use crate::client::{ApiScope, UnifiClient, only_read, written};
 use crate::error::{Result, UnifiError};
-use crate::models::site::{Site, SiteStats, SystemInfo};
+use crate::models::site::{Site, SiteHealth, SiteStats, SystemInfo, SystemLogPage, SystemLogQuery};
 
 /// Service for managing sites and getting statistics.
 pub struct SiteService<'a> {
@@ -18,12 +23,15 @@ impl<'a> SiteService<'a> {
         Self { client }
     }
 
-    /// List all sites accessible by the current user.
-    /// Note: This uses the stat/sites endpoint which returns site info for the current site.
-    /// For multi-site listing, the controller API at /api/self/sites would be needed.
+    /// List all sites that the account can access.
     #[instrument(skip(self))]
     pub async fn list(&self) -> Result<Vec<Site>> {
-        self.client.get("stat/sites").await
+        self.controller("api/self/sites").await
+    }
+
+    /// Read a resource that belongs to the controller, not to one site.
+    async fn controller<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.client.request(Method::GET, ApiScope::Application, path, &[], None).await
     }
 
     /// Get the current site.
@@ -44,14 +52,33 @@ impl<'a> SiteService<'a> {
         Ok(sites.into_iter().find(|s| s.name == name))
     }
 
-    /// Get site statistics.
+    /// Get statistics of the current site.
+    ///
+    /// Only the numbers that the controller reports for the site as a whole are
+    /// set: clients, guests and the WAN rates.
     #[instrument(skip(self))]
     pub async fn get_stats(&self) -> Result<SiteStats> {
-        let stats: Vec<SiteStats> = self.client.get("stat/sites").await?;
-        stats
+        let current_site = self.client.site();
+        let sites: Vec<Site> = self.controller("api/stat/sites").await?;
+        let site = sites
             .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No stats returned".to_string()))
+            .find(|site| site.name == current_site)
+            .ok_or_else(|| UnifiError::NotFound(format!("Site {current_site} not found")))?;
+        let health = site.health.unwrap_or_default();
+        let total = |count: fn(&SiteHealth) -> u32| health.iter().map(count).sum();
+        let wan = health.iter().find(|entry| entry.subsystem == "wan");
+        Ok(SiteStats {
+            site_id: site.id.unwrap_or_default(),
+            num_clients: total(|entry| entry.num_user + entry.num_guest + entry.num_iot),
+            num_users: total(|entry| entry.num_user),
+            num_guests: total(|entry| entry.num_guest),
+            wan_rx_bytes: wan.map_or(0, |entry| entry.rx_bytes_rate),
+            wan_tx_bytes: wan.map_or(0, |entry| entry.tx_bytes_rate),
+            rx_bytes: 0,
+            tx_bytes: 0,
+            lan_rx_bytes: 0,
+            lan_tx_bytes: 0,
+        })
     }
 
     /// Get system information.
@@ -63,14 +90,26 @@ impl<'a> SiteService<'a> {
             .ok_or_else(|| UnifiError::InvalidResponse("No system info returned".to_string()))
     }
 
-    /// Get site health.
+    /// Get the current site with the health of its subsystems.
+    ///
+    /// Only `name` and `health` are set. See [`Self::list_health`].
     #[instrument(skip(self))]
     pub async fn get_health(&self) -> Result<Site> {
-        let sites: Vec<Site> = self.client.get("stat/health").await?;
-        sites
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No health data returned".to_string()))
+        Ok(Site {
+            id: None,
+            name: self.client.site().to_string(),
+            description: None,
+            attr_hidden: false,
+            attr_no_delete: false,
+            role: None,
+            health: Some(self.list_health().await?),
+        })
+    }
+
+    /// List the health of the current site's subsystems.
+    #[instrument(skip(self))]
+    pub async fn list_health(&self) -> Result<Vec<SiteHealth>> {
+        self.client.get("stat/health").await
     }
 
     /// Create a new site.
@@ -82,10 +121,7 @@ impl<'a> SiteService<'a> {
             "desc": description
         });
         let sites: Vec<Site> = self.client.command("sitemgr", &payload).await?;
-        sites
-            .into_iter()
-            .next()
-            .ok_or_else(|| UnifiError::InvalidResponse("No site returned".to_string()))
+        written(sites)
     }
 
     /// Update site description.
@@ -109,21 +145,74 @@ impl<'a> SiteService<'a> {
             "cmd": "delete-site",
             "site": site_name
         });
-        let _: serde_json::Value = self.client.command("sitemgr", &payload).await?;
+        let _: Value = self.client.command("sitemgr", &payload).await?;
         Ok(())
     }
 
     /// Get events for the site.
+    ///
+    /// Current controllers have no event list. This then returns the newest
+    /// system log entries of the last 30 days, which have other fields. Use
+    /// [`Self::system_log`] to choose them yourself.
     #[instrument(skip(self))]
-    pub async fn get_events(&self, limit: Option<u32>) -> Result<Vec<serde_json::Value>> {
+    pub async fn get_events(&self, limit: Option<u32>) -> Result<Vec<Value>> {
         let limit = limit.unwrap_or(100);
-        self.client.get(&format!("stat/event?_limit={limit}")).await
+        let events =
+            self.client.get_with_query("stat/event", &[("_limit", limit.to_string())]).await;
+        self.or_system_log(events, SystemLogQuery::default(), limit as usize).await
     }
 
     /// Get alarms for the site.
+    ///
+    /// Current controllers have no alarm list. This then returns the system log
+    /// entries of the last 30 days with a high severity.
     #[instrument(skip(self))]
-    pub async fn get_alarms(&self) -> Result<Vec<serde_json::Value>> {
-        self.client.get("stat/alarm").await
+    pub async fn get_alarms(&self) -> Result<Vec<Value>> {
+        let query = SystemLogQuery {
+            severities: vec!["HIGH".to_string(), "VERY_HIGH".to_string()],
+            ..SystemLogQuery::default()
+        };
+        self.or_system_log(self.client.get("stat/alarm").await, query, usize::MAX).await
+    }
+
+    /// Read up to `limit` entries of the system log if there is no legacy list.
+    async fn or_system_log(
+        &self,
+        legacy: Result<Vec<Value>>,
+        mut query: SystemLogQuery,
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        if !matches!(legacy, Err(UnifiError::NotFound(_))) {
+            return legacy;
+        }
+        let mut entries = Vec::new();
+        let mut ids = HashSet::new();
+        // The time range of `query` is fixed, so new entries don't move the pages.
+        while entries.len() < limit {
+            let page = self.system_log(&query).await?;
+            let more = page.has_more(&query);
+            for entry in page.data {
+                if entry.id.as_ref().is_none_or(|id| ids.insert(id.clone())) {
+                    entries.push(serde_json::to_value(entry)?);
+                }
+            }
+            if !more {
+                break;
+            }
+            query.page_number += 1;
+        }
+        entries.truncate(limit);
+        Ok(entries)
+    }
+
+    /// Search the system log, which replaces events and alarms.
+    #[instrument(skip(self))]
+    pub async fn system_log(&self, query: &SystemLogQuery) -> Result<SystemLogPage> {
+        let body = serde_json::to_value(query)?;
+        self.client
+            .request(Method::POST, ApiScope::SiteV2, "system-log/all", &[], Some(&body))
+            .await
+            .map_err(only_read)
     }
 
     /// Archive all alarms.
@@ -132,13 +221,13 @@ impl<'a> SiteService<'a> {
         let payload = serde_json::json!({
             "cmd": "archive-all-alarms"
         });
-        let _: serde_json::Value = self.client.command("evtmgr", &payload).await?;
+        let _: Value = self.client.command("evtmgr", &payload).await?;
         Ok(())
     }
 
     /// Get DPI (Deep Packet Inspection) stats.
     #[instrument(skip(self))]
-    pub async fn get_dpi_stats(&self) -> Result<Vec<serde_json::Value>> {
+    pub async fn get_dpi_stats(&self) -> Result<Vec<Value>> {
         self.client.get("stat/sitedpi").await
     }
 
@@ -148,7 +237,7 @@ impl<'a> SiteService<'a> {
         let payload = serde_json::json!({
             "cmd": "force-provision"
         });
-        let _: serde_json::Value = self.client.command("devmgr", &payload).await?;
+        let _: Value = self.client.command("devmgr", &payload).await?;
         Ok(())
     }
 }

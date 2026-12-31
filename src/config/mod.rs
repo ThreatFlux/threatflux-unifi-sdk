@@ -1,5 +1,6 @@
 //! Declarative configuration support.
 
+pub(crate) mod convert;
 pub mod parser;
 pub mod schema;
 

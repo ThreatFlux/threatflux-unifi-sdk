@@ -2,6 +2,7 @@
 
 pub mod backup;
 pub mod client;
+mod de;
 pub mod device;
 pub mod dhcp;
 pub mod dns;

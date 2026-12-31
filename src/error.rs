@@ -2,11 +2,14 @@
 
 use thiserror::Error;
 
+use crate::redact::without_value;
+
 /// Result type alias for UniFi SDK operations.
 pub type Result<T> = std::result::Result<T, UnifiError>;
 
 /// Errors that can occur when interacting with the UniFi controller.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum UnifiError {
     /// Authentication failed (invalid credentials or session expired).
     #[error("authentication failed: {0}")]
@@ -15,6 +18,10 @@ pub enum UnifiError {
     /// Session has expired and needs re-authentication.
     #[error("session expired")]
     SessionExpired,
+
+    /// The account needs a two-factor code to sign in.
+    #[error("two-factor code required")]
+    TwoFactorRequired,
 
     /// CSRF token is missing or invalid.
     #[error("CSRF token error: {0}")]
@@ -28,12 +35,41 @@ pub enum UnifiError {
     #[error("invalid URL: {0}")]
     InvalidUrl(#[from] url::ParseError),
 
-    /// API returned an error response.
+    /// API returned an error response, which refuses the request.
+    ///
+    /// The reply can repeat private values, so an error has only the codes in it
+    /// that the SDK knows, and the name of a field that was sent. Which of the
+    /// two fields has the code depends on the API:
+    ///
+    /// | API | `code` | `message` |
+    /// | --- | --- | --- |
+    /// | Private, failed status | The status, such as `400` | `api.err.InvalidValue (field: name)` |
+    /// | Private, status 200 | `error` | The same |
+    /// | v2, official and Site Manager | `api.err.InvalidKey` | The meaning of the status, such as `Bad Request` |
+    ///
+    /// So a code of the private API is the first word of `message`, and one of
+    /// the others is `code`. A v2 reply can have a code in both.
     #[error("API error: {message} (code: {code})")]
     ApiError {
-        /// Error code from the API.
+        /// The code beside the message of the reply. Without a known one, it is
+        /// the HTTP status, or `error` for a refusal with status 200.
         code: String,
-        /// Error message from the API.
+        /// The message of the reply if that is a known code, with the field that
+        /// was refused. Otherwise the meaning of the HTTP status, with a note
+        /// that the reply is left out.
+        message: String,
+    },
+
+    /// The server failed, with a status such as 502.
+    ///
+    /// This says nothing about the request, whatever the text or code in the
+    /// reply: a write may be made, and what a read asked for may exist.
+    #[error("server error {status}: {message}")]
+    ServerError {
+        /// HTTP status, from 500 to 599.
+        status: u16,
+        /// As the message of [`Self::ApiError`]. There is no field for the code:
+        /// a known one that is beside the message of the reply is at the end.
         message: String,
     },
 
@@ -45,9 +81,14 @@ pub enum UnifiError {
     #[error("invalid response: {0}")]
     InvalidResponse(String),
 
+    /// The controller accepted a request that can change something, but its
+    /// reply can't be read or lacks the record. The change may be made.
+    #[error("the request was accepted, but its reply can't be used: {0}")]
+    UnreadableReply(String),
+
     /// JSON serialization/deserialization error.
     #[error("JSON error: {0}")]
-    JsonError(#[from] serde_json::Error),
+    JsonError(#[source] serde_json::Error),
 
     /// Configuration error.
     #[error("configuration error: {0}")]
@@ -85,6 +126,14 @@ pub enum UnifiError {
     NotSupported(String),
 }
 
+impl From<serde_json::Error> for UnifiError {
+    /// The value that has the wrong type is left out, because it can be a
+    /// secret.
+    fn from(error: serde_json::Error) -> Self {
+        Self::JsonError(without_value(error))
+    }
+}
+
 impl UnifiError {
     /// Create an API error from code and message.
     #[must_use]
@@ -107,7 +156,10 @@ impl UnifiError {
     /// Check if this error indicates authentication is needed.
     #[must_use]
     pub const fn needs_auth(&self) -> bool {
-        matches!(self, Self::AuthenticationFailed(_) | Self::SessionExpired)
+        matches!(
+            self,
+            Self::AuthenticationFailed(_) | Self::SessionExpired | Self::TwoFactorRequired
+        )
     }
 }
 

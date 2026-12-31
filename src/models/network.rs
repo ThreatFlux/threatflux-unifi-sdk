@@ -4,10 +4,15 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::models::de::lenient_int;
 use crate::types::NetworkPurpose;
 
+/// Fields of a network record for the DNS servers that DHCP hands out.
+pub(crate) const DHCP_DNS_FIELDS: [&str; 4] =
+    ["dhcpd_dns_1", "dhcpd_dns_2", "dhcpd_dns_3", "dhcpd_dns_4"];
+
 /// Network/VLAN configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Network {
     /// Unique identifier (read-only, assigned by controller).
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -25,7 +30,7 @@ pub struct Network {
     pub vlan_enabled: bool,
 
     /// VLAN ID (1-4094).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "lenient_int", skip_serializing_if = "Option::is_none")]
     pub vlan: Option<u16>,
 
     /// Network subnet in CIDR notation (e.g., "192.168.1.0/24").
@@ -49,7 +54,12 @@ pub struct Network {
     pub dhcp_stop: Option<String>,
 
     /// DHCP lease time in seconds.
-    #[serde(rename = "dhcpd_leasetime", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "dhcpd_leasetime",
+        default,
+        deserialize_with = "lenient_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub dhcp_lease: Option<u32>,
 
     /// Domain name for this network.
@@ -112,6 +122,9 @@ pub struct Network {
     #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
     pub extra: HashMap<String, serde_json::Value>,
 }
+
+// The list also has VPN records, which hold private keys.
+crate::redact::redacted_debug!(Network);
 
 fn default_networkgroup() -> String {
     "LAN".to_string()

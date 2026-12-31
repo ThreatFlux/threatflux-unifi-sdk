@@ -2,7 +2,7 @@
 
 use tracing::instrument;
 
-use crate::client::UnifiClient;
+use crate::client::{ApiScope, UnifiClient, only_read, path_segment};
 use crate::error::{Result, UnifiError};
 use crate::models::backup::{Backup, BackupSettings};
 
@@ -24,7 +24,7 @@ impl<'a> BackupService<'a> {
         let cmd = serde_json::json!({
             "cmd": "list-backups"
         });
-        self.client.command("backup", &cmd).await
+        self.client.command("backup", &cmd).await.map_err(only_read)
     }
 
     /// Create a new backup.
@@ -63,10 +63,22 @@ impl<'a> BackupService<'a> {
         Ok(())
     }
 
-    /// Download backup file contents.
+    /// Download backup file contents as text.
+    ///
+    /// Backups are binary, so this fails for real ones.
+    #[deprecated(since = "0.8.0", note = "backups are binary; use `download_bytes`")]
     #[instrument(skip(self))]
     pub async fn download(&self, filename: &str) -> Result<String> {
-        self.client.get_raw(&format!("dl/backup/{filename}")).await
+        String::from_utf8(self.download_bytes(filename).await?).map_err(|_| {
+            UnifiError::InvalidResponse("the backup is binary; use download_bytes".to_string())
+        })
+    }
+
+    /// Download a backup file.
+    #[instrument(skip(self))]
+    pub async fn download_bytes(&self, filename: &str) -> Result<Vec<u8>> {
+        let path = format!("dl/autobackup/{}", path_segment(filename)?);
+        self.client.get_bytes(ApiScope::Application, &path).await
     }
 
     /// Get the latest backup.

@@ -96,12 +96,14 @@ impl Default for BackupSettings {
 }
 
 /// Site configuration export.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SiteConfig {
     /// Configuration data (JSON).
     #[serde(flatten)]
     pub data: serde_json::Value,
 }
+
+crate::redact::redacted_debug!(SiteConfig);
 
 #[cfg(test)]
 mod tests {

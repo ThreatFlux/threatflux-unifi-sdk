@@ -13,8 +13,12 @@
 //!
 //! It provides a low-level [`UnifiClient`], typed service modules, models, a
 //! declarative configuration/sync engine, and the packaged `unifi-cli`
-//! binary. Controller endpoints are partly undocumented or reverse-engineered
+//! binary. Their controller endpoints are undocumented or reverse-engineered
 //! and can change independently of this crate.
+//!
+//! For the APIs that Ubiquiti documents, use [`official::NetworkApi`] and
+//! [`site_manager::SiteManagerClient`]. Network 11 and later manage the
+//! firewall only through the former.
 //!
 //! ## Security-sensitive TLS default
 //!
@@ -22,7 +26,8 @@
 //! compatibility with self-signed controllers. This is unsafe on an untrusted
 //! network. Configure a certificate trusted by the client runtime and call
 //! [`UnifiConfig::with_verify_ssl(true)`](UnifiConfig::with_verify_ssl) in
-//! production. Changing the default requires a separate compatibility plan.
+//! production. [`UnifiConfig::for_api_key`] verifies certificates. Changing the
+//! default requires a separate compatibility plan.
 //!
 //! ## Quick start
 //!
@@ -57,13 +62,12 @@
 //!
 //! ## Runtime boundaries
 //!
-//! - Controller-type detection is a login-endpoint heuristic, not version
-//!   negotiation.
+//! - Controller-type detection is a heuristic, not version negotiation. It asks
+//!   the login endpoint and, if that is inconclusive, the root page.
 //! - The SDK has no automatic request replay or backoff policy.
-//! - Typed GET/POST/PUT and raw GET paths return
-//!   [`UnifiError::SessionExpired`] on 401 without replaying the failed
-//!   request. A caller retry causes login before the next request. DELETE uses
-//!   a separate error path and does not clear session state on 401.
+//! - Every request returns [`UnifiError::SessionExpired`] on 401 without
+//!   being replayed. A caller retry causes login before the next request. With
+//!   an API key, 401 is [`UnifiError::AuthenticationFailed`] instead.
 //! - Service-name Cargo features are compatibility markers and do not currently
 //!   gate modules or dependencies.
 
@@ -71,11 +75,14 @@ pub mod client;
 pub mod config;
 pub mod error;
 pub mod models;
+pub mod official;
+mod redact;
 pub mod services;
+pub mod site_manager;
 pub mod sync;
 pub mod types;
 
-pub use client::{ControllerType, UnifiClient, UnifiConfig};
+pub use client::{ApiScope, ControllerType, UnifiClient, UnifiConfig};
 pub use config::{UnifiConnectionConfig, UnifiDeclarativeConfig, load_config};
 pub use error::{ApiResponse, ApiResponseMeta, Result, UnifiError};
 pub use models::{
@@ -83,6 +90,7 @@ pub use models::{
     DnsRecord, FirewallGroup, FirewallRule, Network, PortForward, RouteTableEntry, Site, SiteStats,
     SiteVpn, StaticRoute, SystemInfo, TrafficRule, WireGuardPeer, WireGuardServer,
 };
+pub use reqwest::Method;
 pub use services::{
     BackupService, ClientService, DeviceService, DhcpService, DnsService, FirewallService,
     NetworkService, PortForwardService, RoutingService, SiteService, TrafficService, VpnService,
