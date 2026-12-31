@@ -43,6 +43,26 @@ pub fn without_secrets(fields: &Map<String, Value>) -> Map<String, Value> {
         .collect()
 }
 
+/// Leave the value out of an error about its type, which quotes it.
+pub fn without_value(error: serde_json::Error) -> serde_json::Error {
+    let message = error.to_string();
+    let shorter = without_quoted_value(&message);
+    // A new error reads the position out of its message.
+    if shorter == message { error } else { serde::de::Error::custom(shorter) }
+}
+
+/// Leave the value out of the message of such an error.
+pub fn without_quoted_value(message: &str) -> String {
+    let quoted = ["invalid type: ", "invalid value: "].iter().find_map(|kind| {
+        let start = message.find(kind)? + kind.len();
+        let end = start + message.get(start..)?.rfind(", expected ")?;
+        // The kind of the value comes first, as in: string "abc", integer `1`.
+        let quote = start + message.get(start..end)?.find(['"', '`'])?;
+        Some((message.get(..quote)?.trim_end(), message.get(end..)?))
+    });
+    quoted.map_or_else(|| message.to_string(), |(before, after)| format!("{before}{after}"))
+}
+
 /// Print a value without its secrets, with the field names that it is stored
 /// with.
 pub fn debug<T: Serialize>(name: &str, value: &T, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -71,10 +91,41 @@ pub(crate) use redacted_debug;
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
+    use super::without_value;
     use crate::config::UnifiConnectionConfig;
+    use crate::error::UnifiError;
     use crate::models::Network;
+
+    #[test]
+    fn errors_name_the_type_but_not_the_value() {
+        let text = r#"pw", expected `pw`"#;
+        for (value, kind) in [
+            (json!(text), "string"),
+            (json!([text]), "string"),
+            (json!(1234), "integer"),
+            (json!([12.34]), "floating point"),
+        ] {
+            let error = match &value {
+                Value::Array(_) => serde_json::from_value::<Vec<bool>>(value).unwrap_err(),
+                _ => serde_json::from_value::<bool>(value).unwrap_err(),
+            };
+            assert!(error.to_string().contains("12") || error.to_string().contains("pw"));
+            let error = UnifiError::from(error);
+            let expected = format!("JSON error: invalid type: {kind}, expected a boolean");
+            assert_eq!(error.to_string(), expected);
+            // The parts of the error have it neither.
+            let output = format!("{error:?} {:?}", std::error::Error::source(&error));
+            assert!(!output.contains("pw") && !output.contains("12"), "{output}");
+        }
+        let error = serde_json::from_str::<bool>("{\n\"a\": 1}").unwrap_err();
+        let expected = error.to_string();
+        assert_eq!(without_value(error).to_string(), expected);
+        let error = serde_json::from_str::<Vec<bool>>("[true,\n\"pw\"]").unwrap_err();
+        let error = without_value(error);
+        assert_eq!((error.line(), error.column()), (2, 4));
+    }
 
     #[test]
     fn debug_output_hides_secrets() {

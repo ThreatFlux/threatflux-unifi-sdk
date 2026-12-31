@@ -33,6 +33,9 @@ This file records changes that need more context than a commit subject.
 - `SyncReport::uncertain` is a change that failed but that the controller may
   have made. A `unifi-cli sync` that fails names it, and tells the changes that
   were made from those that a dry run only planned.
+- Errors about a value of the wrong type name its type but not the value, which
+  can be a secret, and errors in a YAML file no longer print the lines around
+  them.
 - `dhcp.dns` in a config file takes up to four servers.
 - `UnifiClient::connect_with_api_key` signs in with an `X-API-KEY` header
   instead of a session. It needs HTTPS, except on this computer. Username and

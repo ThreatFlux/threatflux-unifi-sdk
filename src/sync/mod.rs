@@ -20,6 +20,7 @@ use std::fmt;
 use tracing::warn;
 
 use crate::client::UnifiClient;
+use crate::client::attempt::watch;
 use crate::config::UnifiDeclarativeConfig;
 use crate::error::{Result, UnifiError};
 use crate::models::Network;
@@ -158,8 +159,9 @@ impl fmt::Debug for RollbackAction {
 /// the site still differs from the config, even without any changes.
 ///
 /// `uncertain` is the change that an apply failed at, if the controller may have
-/// made it all the same, because its reply couldn't be read or never came. Look
-/// at that record on the controller before the next apply.
+/// made it all the same: it was sent, and its reply couldn't be read, never came
+/// or was a server error such as 502. Look at that record on the controller
+/// before the next apply.
 #[derive(Debug, Default)]
 pub struct SyncReport {
     pub changes: Vec<SyncChange>,
@@ -431,11 +433,11 @@ impl Run<'_> {
     ) -> Result<Option<R>> {
         let mut written = None;
         if !self.options.dry_run {
-            let result = write.await;
+            let (result, may_have_changed) = watch(write).await;
             if may_be_made(&result) {
                 self.report.rollback.push(undo);
             }
-            if is_uncertain(&result) {
+            if may_have_changed && result.is_err() {
                 self.report.uncertain = Some(change.clone());
             }
             written = Some(result?);
@@ -452,13 +454,14 @@ impl Run<'_> {
         let created = if self.options.dry_run {
             None
         } else {
-            let result = desired.create_beside(self.client, &mut self.seen.peer_ids).await;
+            let write = desired.create_beside(self.client, &mut self.seen.peer_ids);
+            let (result, may_have_changed) = watch(write).await;
             if may_be_made(&result) {
                 let id = result.as_ref().ok().cloned().flatten();
                 self.report.rollback.push(desired.undo_create(id.clone(), &self.seen.peer_ids));
                 self.seen.peer_ids.extend(id.filter(|_| T::KIND == ResourceKind::WireGuardPeer));
             }
-            if is_uncertain(&result) {
+            if may_have_changed && result.is_err() {
                 self.report.uncertain = Some(change.clone());
             }
             result?
@@ -473,22 +476,6 @@ impl Run<'_> {
 /// doesn't tell. An unreadable reply to a read before the change is neither.
 const fn may_be_made<R>(result: &Result<R>) -> bool {
     matches!(result, Ok(_) | Err(UnifiError::UnreadableReply(_)))
-}
-
-/// Whether a write failed without telling that the controller refused it: its
-/// reply can't be read, there was none, or a server on the way sent the error.
-fn is_uncertain<R>(result: &Result<R>) -> bool {
-    match result {
-        Err(UnifiError::ApiError { code, .. }) => code.len() == 3 && code.starts_with('5'),
-        Err(error) => matches!(
-            error,
-            UnifiError::UnreadableReply(_)
-                | UnifiError::ConnectionError(_)
-                | UnifiError::HttpError(_)
-                | UnifiError::Timeout
-        ),
-        Ok(_) => false,
-    }
 }
 
 const fn change(resource: ResourceKind, action: SyncAction, name: String) -> SyncChange {

@@ -13,6 +13,7 @@ use crate::models::{
     ClientGroup, DHCP_DNS_FIELDS, DhcpReservation, DnsRecord, FirewallGroup, FirewallRule, Network,
     PortForward, SiteVpn, TrafficRule, WireGuardPeer, WireGuardServer,
 };
+use crate::redact::without_value;
 use crate::types::{FirewallRuleset, SiteVpnType};
 
 /// A MAC address in the form that controllers store: lowercase, with colons.
@@ -85,7 +86,8 @@ impl NetworkConfig {
         for (field, value) in &self.extra {
             record[field] = value.clone();
         }
-        serde_json::from_value(record).map_err(|error| self.invalid(&error.to_string()))
+        serde_json::from_value(record)
+            .map_err(|error| self.invalid(&without_value(error).to_string()))
     }
 
     fn invalid(&self, reason: &str) -> UnifiError {

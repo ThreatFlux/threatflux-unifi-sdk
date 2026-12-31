@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use crate::redact::without_value;
+
 /// Result type alias for UniFi SDK operations.
 pub type Result<T> = std::result::Result<T, UnifiError>;
 
@@ -57,7 +59,7 @@ pub enum UnifiError {
 
     /// JSON serialization/deserialization error.
     #[error("JSON error: {0}")]
-    JsonError(#[from] serde_json::Error),
+    JsonError(#[source] serde_json::Error),
 
     /// Configuration error.
     #[error("configuration error: {0}")]
@@ -93,6 +95,14 @@ pub enum UnifiError {
     /// Operation not supported on this controller version.
     #[error("operation not supported: {0}")]
     NotSupported(String),
+}
+
+impl From<serde_json::Error> for UnifiError {
+    /// The value that has the wrong type is left out, because it can be a
+    /// secret.
+    fn from(error: serde_json::Error) -> Self {
+        Self::JsonError(without_value(error))
+    }
 }
 
 impl UnifiError {

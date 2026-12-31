@@ -26,6 +26,7 @@ mod wireguard;
 use serde_json::{Map, Value};
 
 use crate::error::{Result, UnifiError};
+use crate::redact::without_value;
 
 pub use site::SiteVpn;
 pub use wireguard::{WireGuardPeer, WireGuardServer};
@@ -76,6 +77,7 @@ impl Record {
             None | Some(Value::Null) => Ok(Vec::new()),
             Some(Value::String(text)) if text.is_empty() => Ok(Vec::new()),
             Some(items) => serde_json::from_value(items).map_err(|error| {
+                let error = without_value(error);
                 UnifiError::InvalidResponse(format!("{field} of a VPN record: {error}"))
             }),
         }

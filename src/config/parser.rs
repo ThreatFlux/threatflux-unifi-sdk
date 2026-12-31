@@ -6,6 +6,7 @@ use std::path::Path;
 use serde_json::Value as JsonValue;
 
 use crate::error::{Result, UnifiError};
+use crate::redact::{without_quoted_value, without_value};
 
 use super::schema::UnifiDeclarativeConfig;
 
@@ -29,8 +30,10 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<UnifiDeclarativeConfig> {
 /// `password: 0XFF` into the integer 255. `${NAME}` placeholders in string
 /// values are substituted afterwards.
 pub fn parse_yaml(contents: &str) -> Result<UnifiDeclarativeConfig> {
-    let config: UnifiDeclarativeConfig =
-        serde_saphyr::from_str(contents).map_err(|e| UnifiError::ConfigError(e.to_string()))?;
+    // The lines around an error can hold a password.
+    let options = serde_saphyr::options! { with_snippet: false };
+    let config: UnifiDeclarativeConfig = serde_saphyr::from_str_with_options(contents, options)
+        .map_err(|e| UnifiError::ConfigError(without_quoted_value(&e.to_string())))?;
     let value = serde_json::to_value(config).map_err(|e| UnifiError::ConfigError(e.to_string()))?;
     parse_json_value(value)
 }
@@ -44,7 +47,8 @@ pub fn parse_json(contents: &str) -> Result<UnifiDeclarativeConfig> {
 
 fn parse_json_value(value: JsonValue) -> Result<UnifiDeclarativeConfig> {
     let resolved = resolve_env(value);
-    serde_json::from_value(resolved).map_err(|e| UnifiError::ConfigError(e.to_string()))
+    serde_json::from_value(resolved)
+        .map_err(|e| UnifiError::ConfigError(without_value(e).to_string()))
 }
 
 fn resolve_env(value: JsonValue) -> JsonValue {
@@ -189,5 +193,17 @@ networks:
         unsafe { std::env::remove_var("TF_TEST_ENV") };
         let result = substitute_env("${TF_TEST_ENV}");
         assert_eq!(result, "${TF_TEST_ENV}");
+    }
+
+    #[test]
+    fn errors_do_not_print_the_file() {
+        for line in ["verify_ssl: yess", "timeout_secs: pw", "sites: a"] {
+            let yaml = format!("unifi:\n  host: h\n  password: pw\n  {line}\n");
+            let error = parse_yaml(&yaml).unwrap_err().to_string();
+            assert!(error.contains("line 4") && !error.contains("pw"), "{error}");
+        }
+        let json = r#"{ "unifi": { "host": "h", "password": "pw", "verify_ssl": "pw" } }"#;
+        let error = parse_json(json).unwrap_err().to_string();
+        assert!(error.contains("expected a boolean") && !error.contains("pw"), "{error}");
     }
 }

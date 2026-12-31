@@ -110,7 +110,14 @@ async fn sync_names_a_change_that_the_controller_may_have_made() {
         (200, format!("<html>{vpn_key}</html>"), true),
         (200, envelope(json!(vpn_key)).to_string(), true),
         (502, "Bad gateway".to_string(), true),
+        (502, json!({ "code": "BAD_GATEWAY", "message": "Bad gateway" }).to_string(), true),
         (400, "Refused".to_string(), false),
+        (400, json!({ "code": "INVALID", "message": "Refused" }).to_string(), false),
+        (
+            200,
+            json!({ "meta": { "rc": "error", "msg": "Refused" }, "data": [] }).to_string(),
+            false,
+        ),
     ] {
         let server = site_with_an_old_network(json!([])).await;
         server
@@ -133,6 +140,25 @@ async fn sync_names_a_change_that_the_controller_may_have_made() {
         assert_eq!(stderr.contains("nothing was applied"), !is_uncertain, "{body}: {stderr}");
         assert!(!stderr.contains("secret"), "{stderr}");
     }
+}
+
+/// The v2 API's records are read in two steps, and the second one checks types.
+#[tokio::test]
+async fn sync_does_not_print_a_value_of_the_wrong_type() {
+    let server = site_with_an_old_network(json!([])).await;
+    let stored = json!({ "_id": "t1", "description": "New", "enabled": "reply-secret" });
+    reply(&server, POST, format!("{SITE_V2}/trafficrules"), stored).await;
+    let content = json!({
+        "unifi": { "host": server.base_url(), "username": "u", "password": "p" },
+        "traffic_rules": [{ "description": "New", "action": "block", "enabled": true }]
+    });
+    let config = config_file("wrong-type", &content);
+    let args = ["sync", "--config", config.to_str().unwrap()];
+    let (ok, _, stderr) = run_with(&server, &[], &args).await;
+    std::fs::remove_file(&config).unwrap();
+    assert!(!ok && !stderr.contains("reply-secret"), "{stderr}");
+    assert!(stderr.contains("uncertain: Create TrafficRule: New: the controller may"), "{stderr}");
+    assert!(stderr.contains("invalid type: string, expected"), "{stderr}");
 }
 
 /// A site with the network `Old` and these clients.

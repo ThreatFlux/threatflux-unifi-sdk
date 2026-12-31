@@ -11,7 +11,9 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::{Host, Url};
 
+use super::attempt::note_change;
 use crate::error::{Result, UnifiError};
+use crate::redact::without_value;
 
 /// Build the HTTP client.
 ///
@@ -149,15 +151,9 @@ pub async fn status_error<T>(response: Response) -> Result<T> {
 
 /// Describe a reply that can't be read, without the reply itself, because it
 /// can hold passphrases and keys.
-fn invalid_reply(error: &serde_json::Error) -> UnifiError {
-    let mut message = error.to_string();
-    // A value of the wrong type is quoted in the error.
-    if let Some(start) = message.find("string \"")
-        && let Some(end) = message.rfind("\", expected ").filter(|end| *end > start)
-    {
-        message.replace_range(start..=end, "string");
-    }
-    UnifiError::InvalidResponse(format!("Failed to parse response: {message}"))
+fn invalid_reply(error: serde_json::Error) -> UnifiError {
+    let error = without_value(error);
+    UnifiError::InvalidResponse(format!("Failed to parse response: {error}"))
 }
 
 /// Return code in the envelope of the private API.
@@ -171,7 +167,7 @@ pub(super) fn parse_reply(body: &str) -> Result<Value> {
     if body.trim().is_empty() {
         return Ok(Value::Null);
     }
-    let reply: Value = serde_json::from_str(body).map_err(|e| invalid_reply(&e))?;
+    let reply: Value = serde_json::from_str(body).map_err(invalid_reply)?;
     match return_code(&reply) {
         Some(rc) if rc != "ok" => {
             let message = reply.pointer("/meta/msg").and_then(Value::as_str);
@@ -186,7 +182,7 @@ pub fn take_field<T: DeserializeOwned>(mut reply: Value, field: &str) -> Result<
     let value = reply.get_mut(field).map(Value::take).ok_or_else(|| {
         UnifiError::InvalidResponse(format!("the reply does not have the field {field}"))
     })?;
-    serde_json::from_value(value).map_err(|e| invalid_reply(&e))
+    serde_json::from_value(value).map_err(invalid_reply)
 }
 
 /// Parse a successful reply, removing the private API's envelope.
@@ -197,13 +193,22 @@ pub fn parse_body<T: DeserializeOwned>(body: &str) -> Result<T> {
             UnifiError::InvalidResponse("response marked ok but no data present".to_string())
         })?;
     }
-    serde_json::from_value(value).map_err(|e| invalid_reply(&e))
+    serde_json::from_value(value).map_err(invalid_reply)
 }
 
 /// Read a successful reply to a request with this method.
 pub async fn read_reply<T: DeserializeOwned>(method: &Method, response: Response) -> Result<T> {
     let reply = read_text(response).await.and_then(|body| parse_body(&body));
-    if *method == Method::GET { reply } else { reply.map_err(unreadable) }
+    if *method == Method::GET { reply } else { accepted(reply) }
+}
+
+/// Take the reply to a write that came with a successful status, and note the
+/// change unless the reply is an error.
+pub fn accepted<T>(reply: Result<T>) -> Result<T> {
+    if !matches!(reply, Err(UnifiError::ApiError { .. })) {
+        note_change();
+    }
+    reply.map_err(unreadable)
 }
 
 pub async fn read_text(response: Response) -> Result<String> {
@@ -252,9 +257,5 @@ mod tests {
         let err = parse_body::<Vec<String>>(r#"{"meta":{"rc":"ok"},"data":{"x_passphrase":"pw"}}"#)
             .unwrap_err();
         assert!(!err.to_string().contains("pw"));
-        let err = parse_body::<Vec<u8>>(r#"{"meta":{"rc":"ok"},"data":["a\", expected pw"]}"#)
-            .unwrap_err()
-            .to_string();
-        assert!(err.ends_with("invalid type: string, expected u8"), "{err}");
     }
 }

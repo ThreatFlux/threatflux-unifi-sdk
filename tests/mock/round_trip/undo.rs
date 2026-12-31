@@ -169,7 +169,7 @@ async fn a_prune_deletes_only_vpns_that_an_undo_can_create_again() {
     assert_eq!(paths(writes), ["POST rest/networkconf"]);
 }
 
-fn silent_server() -> Value {
+pub(super) fn silent_server() -> Value {
     json!({ "_id": "silent", "name": "WireGuard", "purpose": "remote-user-vpn",
             "vpn_type": "wireguard-server", "enabled": true, "ip_subnet": "10.9.0.1/24" })
 }
@@ -423,59 +423,6 @@ async fn a_change_with_an_unreadable_reply_can_be_undone_or_is_reported() {
         let domains: Vec<_> = writes.iter().map(|(_, body)| body["domain_name"].as_str()).collect();
         assert_eq!(domains, undo.map(Some).into_iter().collect::<Vec<_>>());
     }
-}
-
-/// Change the address of the listed peer `name`, which fails. If `broken_list`
-/// is set, the list isn't JSON from the third time on, right before the change.
-async fn fail_to_update_a_peer(site: &Site, name: &str, broken_list: bool) -> SyncReport {
-    let peer = json!({ "_id": "p1", "name": name, "public_key": "k", "networkId": "silent",
-                       "interface_ip": "10.9.0.2", "preshared_key": "sentinel" });
-    let reads = AtomicUsize::new(0);
-    site.server
-        .mock_async(move |when, then| {
-            when.method(GET).path(format!("{SITE_V2}/wireguard/silent/users"));
-            then.respond_with(move |_| {
-                let broken = broken_list && reads.fetch_add(1, Ordering::SeqCst) >= 2;
-                let body = if broken { "not JSON".to_string() } else { json!([peer]).to_string() };
-                HttpMockResponse::builder().status(200).body(body).build()
-            });
-        })
-        .await;
-    let config = load(json!({ "vpn": { "wireguard": {
-        "enabled": true, "network": "10.9.0.1/24",
-        "clients": [{ "name": name, "public_key": "k", "assigned_ip": "10.9.0.3" }]
-    } } }))
-    .unwrap();
-    let client = connect(&site.server).await;
-    let mut report = SyncReport::default();
-    let error = apply_into(&client, &config, APPLY, &mut report).await.unwrap_err();
-    assert_eq!(matches!(error, UnifiError::InvalidResponse(_)), broken_list, "{error}");
-    assert_eq!(matches!(error, UnifiError::UnreadableReply(_)), !broken_list, "{error}");
-    assert!(report.changes.is_empty());
-    report
-}
-
-#[tokio::test]
-async fn only_a_change_that_was_sent_is_undone() {
-    let site = Site::new(json!({ "networkconf": [silent_server()] })).await;
-    let report = fail_to_update_a_peer(&site, "Phone", true).await;
-    assert!(report.rollback.is_empty(), "{report:?}");
-    assert_eq!(site.writes(), []);
-
-    let site = Site::new(json!({ "networkconf": [silent_server()] })).await;
-    let report = fail_to_update_a_peer(&site, "garbled", false).await;
-    assert_eq!(report.rollback.len(), 1);
-    assert_eq!(site.writes().len(), 1);
-    // The undo holds the key, but doesn't print it.
-    for output in [format!("{report:?}"), format!("{:#?}", report.rollback[0])] {
-        assert!(output.contains("garbled") && !output.contains("sentinel"), "{output}");
-    }
-    let client = connect(&site.server).await;
-    report.rollback(&client).await.unwrap_err();
-    let writes = site.writes();
-    assert_eq!(writes[0].0, "PUT wireguard/silent/users/batch");
-    assert_eq!(writes[0].1[0]["interface_ip"], "10.9.0.2");
-    assert_eq!(writes[0].1[0]["preshared_key"], "sentinel");
 }
 
 #[tokio::test]

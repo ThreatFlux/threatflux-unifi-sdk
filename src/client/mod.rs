@@ -1,5 +1,6 @@
 //! UniFi controller client implementation.
 
+pub(crate) mod attempt;
 mod config;
 mod http;
 mod session;
@@ -16,11 +17,11 @@ use url::Url;
 use crate::error::{Result, UnifiError};
 
 pub use config::UnifiConfig;
+use http::{accepted, parse_reply, read_text};
 pub(crate) use http::{
     api_key_header, connection_error, http_client, join_below, only_read, path_segment, read_reply,
     require_https, status_error, take_field, unreadable, with_query, written,
 };
-use http::{parse_reply, read_text};
 use session::SessionState;
 
 /// Controller type detection.
@@ -213,11 +214,21 @@ impl UnifiClient {
     /// Send a request and record any session data in the reply.
     async fn send(&self, method: Method, url: Url, body: Option<Vec<u8>>) -> Result<Response> {
         debug!("{method} {url}");
+        let is_write = !method.is_safe();
         let mut request = self.client.request(method, url).headers(self.build_headers().await);
         if let Some(body) = body {
             request = request.body(body);
         }
-        let response = request.send().await.map_err(connection_error)?;
+        let result = request.send().await;
+        let is_unanswered = match &result {
+            // A success is judged by the reply, which can still be an error.
+            Ok(response) => response.status().is_server_error(),
+            Err(error) => !error.is_connect() && !error.is_builder(),
+        };
+        if is_write && is_unanswered {
+            attempt::note_change();
+        }
+        let response = result.map_err(connection_error)?;
         if !self.uses_api_key() {
             self.session.write().await.store(response.headers());
         }
@@ -304,7 +315,7 @@ impl UnifiClient {
         let response = self.send(Method::DELETE, url, None).await?;
         let response = self.check_status(response).await?;
         let reply = read_text(response).await.and_then(|body| parse_reply(&body));
-        reply.map(drop).map_err(unreadable)
+        accepted(reply.map(drop))
     }
 
     /// Download a file, such as a backup archive.
