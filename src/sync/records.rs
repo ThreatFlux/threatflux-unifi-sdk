@@ -53,6 +53,21 @@ pub(super) trait Record: Serialize + DeserializeOwned + Send + Sync {
     /// Create this record and return its ID.
     fn create(&self, client: &UnifiClient) -> impl Future<Output = Result<Option<String>>> + Send;
 
+    /// Create a record again that was stored for an undo and is gone. Returns
+    /// its new ID.
+    fn recreate(
+        client: &UnifiClient,
+        payload: &Value,
+    ) -> impl Future<Output = Result<Option<String>>> + Send {
+        async {
+            let mut payload = payload.clone();
+            if let Some(fields) = payload.as_object_mut() {
+                fields.remove("_id");
+            }
+            Self::from_stored(payload)?.create(client).await
+        }
+    }
+
     fn update(&self, client: &UnifiClient, id: &str) -> impl Future<Output = Result<()>> + Send;
 
     fn delete(client: &UnifiClient, id: &str) -> impl Future<Output = Result<()>> + Send;
@@ -177,6 +192,11 @@ vpn_record!(
 );
 vpn_record!(
     WireGuardPeer, create_wireguard_peer, update_wireguard_peer, delete_wireguard_peer
+
+    /// With the tunnel addresses and routes that it had.
+    async fn recreate(client: &UnifiClient, payload: &Value) -> Result<Option<String>> {
+        VpnService::new(client).recreate_peer(&Self::from_record(payload.clone())?).await
+    }
 
     /// Only from the server it was listed for.
     async fn prune(&self, client: &UnifiClient, id: &str) -> Result<()> {

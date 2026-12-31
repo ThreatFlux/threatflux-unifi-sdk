@@ -292,3 +292,52 @@ async fn a_peer_with_a_new_key_is_found_by_its_address() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_peer_that_an_undo_creates_again_keeps_its_routes() {
+    let peer = |id: &str, fields: Value| {
+        let peer = json!({ "_id": id, "networkId": "away", "name": id, "public_key": id });
+        with(peer, &fields)
+    };
+    let peers = [
+        peer("ipv4", json!({ "allowed_ips": ["10.7.0.5/32", "10.8.0.0/24"] })),
+        peer("ipv6", json!({ "allowed_ips": ["fd00:7::5/128"] })),
+        peer("both", json!({ "allowed_ips": ["fd00:7::6/128", "10.7.0.6/32"] })),
+        peer("own", json!({ "interface_ip": "10.9.0.2", "allowed_ips": ["fd00:7::7/128"] })),
+    ];
+    let site = Site::new(json!({ "networkconf": [{ "_id": "away", "name": "WireGuard",
+        "purpose": "remote-user-vpn", "vpn_type": "wireguard-server", "enabled": true,
+        "ip_subnet": "10.9.0.1/24" }] }))
+    .await;
+    // The peers are gone after the first write.
+    let (listed, writes) = (json!(peers), Arc::clone(&site.writes));
+    site.server
+        .mock_async(move |when, then| {
+            when.method(GET).path(format!("{SITE_V2}/wireguard/away/users"));
+            then.respond_with(move |_| {
+                let pruned = !writes.lock().unwrap().is_empty();
+                let body = if pruned { "[]".to_string() } else { listed.to_string() };
+                HttpMockResponse::builder().status(200).body(body).build()
+            });
+        })
+        .await;
+    let config = json!({ "vpn": { "wireguard": { "enabled": true, "network": "10.9.0.1/24" } } });
+    let client = connect(&site.server).await;
+    let report = apply(&client, &load(config).unwrap(), PRUNE).await.unwrap();
+    assert_eq!(report.changes.len(), peers.len());
+
+    report.rollback(&client).await.unwrap();
+    let mut created: Vec<Value> = site
+        .writes()
+        .into_iter()
+        .filter(|(path, _)| path == "POST wireguard/away/users/batch")
+        .map(|(_, body)| body[0].clone())
+        .collect();
+    created.sort_by_key(|peer| peer["name"].to_string());
+    let mut expected = peers.to_vec();
+    expected.sort_by_key(|peer| peer["name"].to_string());
+    for peer in &mut expected {
+        peer.as_object_mut().unwrap().remove("_id");
+    }
+    assert_eq!(created, expected);
+}

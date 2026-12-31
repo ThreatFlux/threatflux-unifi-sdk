@@ -159,18 +159,40 @@ impl<'a> VpnService<'a> {
     /// and it can't be found in the server's list.
     #[instrument(skip(self, peer))]
     pub async fn create_wireguard_peer(&self, peer: &WireGuardPeer) -> Result<WireGuardPeer> {
-        let server_id = peer_server(peer)?;
-        let path = format!("wireguard/{}/users/batch", path_segment(server_id)?);
-        let created: Option<Value> = self
-            .client
-            .write_v2(Method::POST, &path, &Value::Array(vec![peer.to_record()?]))
-            .await?;
-        let record = match created {
+        let record = self.create_peer_record(peer, peer.to_record()?).await?;
+        stored_peer(peer, record)
+    }
+
+    /// Create a peer that was deleted again, as it was: unlike a new one, it
+    /// gets no tunnel address from its `allowed_ips`. Returns its new ID, if
+    /// that is known.
+    pub(crate) async fn recreate_peer(&self, peer: &WireGuardPeer) -> Result<Option<String>> {
+        // An ID marks a peer that isn't new.
+        let mut stored = peer.clone();
+        stored.id.get_or_insert_default();
+        let mut record = stored.to_record()?;
+        if let Some(fields) = record.as_object_mut() {
+            fields.remove("_id");
+        }
+        let created = self.create_peer_record(peer, record).await?;
+        Ok(created.and_then(|record| record["_id"].as_str().map(str::to_string)))
+    }
+
+    /// Create the record of a peer. Returns the one that the controller made,
+    /// if it can be found.
+    async fn create_peer_record(
+        &self,
+        peer: &WireGuardPeer,
+        record: Value,
+    ) -> Result<Option<Value>> {
+        let path = format!("wireguard/{}/users/batch", path_segment(peer_server(peer)?)?);
+        let created: Option<Value> =
+            self.client.write_v2(Method::POST, &path, &Value::Array(vec![record])).await?;
+        Ok(match created {
             Some(record) => Some(record),
             // The peer is made, so a failure to find it is no error.
             None => self.find_created_peer(peer).await.ok().flatten(),
-        };
-        stored_peer(peer, record)
+        })
     }
 
     /// Update a WireGuard peer.

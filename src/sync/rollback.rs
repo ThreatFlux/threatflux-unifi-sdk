@@ -195,20 +195,14 @@ pub(super) async fn write_back<T: Record>(
     client: &UnifiClient,
     payload: &Value,
 ) -> Result<Option<String>> {
-    let old = T::from_stored(payload.clone())?;
-    let mut new = payload.clone();
-    if let Some(fields) = new.as_object_mut() {
-        fields.remove("_id");
-    }
-    let new = T::from_stored(new)?;
     if let Some(id) = record_id(payload) {
-        match old.update(client, id).await {
+        match T::from_stored(payload.clone())?.update(client, id).await {
             Ok(()) => return Ok(None),
             Err(error) if is_missing(&error) => {}
             Err(error) => return Err(error),
         }
     }
-    new.create(client).await
+    T::recreate(client, payload).await
 }
 
 /// Whether the controller says that it has no such record.

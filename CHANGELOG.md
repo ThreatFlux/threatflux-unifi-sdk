@@ -192,6 +192,8 @@ This file records changes that need more context than a commit subject.
   peers and for records that the controller created without sending their ID. A
   rollback looks for such a peer by its key and name, and returns an error for
   what it can't delete. It also covers a change whose reply couldn't be read.
+  A peer that it creates again keeps its tunnel addresses and routes. Only a new
+  peer gets an address from `allowed_ips`.
 - **Breaking:** a write that the controller accepted with a reply that can't be
   read, or that lacks the record, fails with `UnifiError::UnreadableReply`
   instead of `InvalidResponse`, because the change may be made.
