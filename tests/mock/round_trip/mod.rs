@@ -202,7 +202,7 @@ async fn refuse_with(collections: Value, sections: Value, options: SyncOptions) 
 }
 
 /// A record with some fields set.
-fn with(mut record: Value, fields: &Value) -> Value {
+pub(super) fn with(mut record: Value, fields: &Value) -> Value {
     record.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
     record
 }

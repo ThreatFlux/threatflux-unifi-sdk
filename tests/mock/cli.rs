@@ -1,3 +1,4 @@
+use super::round_trip::with;
 use super::*;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -94,7 +95,7 @@ async fn a_failed_dry_run_says_that_nothing_was_applied() {
         let args = [&["sync", "--config", path], options].concat();
         let (ok, stdout, stderr) = run_with(&server, &[], &args).await;
         assert!(!ok && stdout.is_empty(), "{stdout}");
-        let plan = "planned, not applied: Create Network: New\n";
+        let plan = "planned, not applied: Create Network: New (10.1.0.1/24)\n";
         assert_eq!(stderr.contains(plan), planned, "{stderr}");
         assert!(stderr.contains("nothing was applied\nError: "), "{stderr}");
         assert!(!stderr.contains("before the error"), "{stderr}");
@@ -136,7 +137,8 @@ async fn sync_names_a_change_that_the_controller_may_have_made() {
         let (ok, stdout, stderr) = run_with(&server, &[], &args).await;
         std::fs::remove_file(&config).unwrap();
         assert!(!ok && stdout.is_empty(), "{stdout}");
-        let uncertain = "uncertain: Create Network: New: the controller may have applied this";
+        let uncertain =
+            "uncertain: Create Network: New (10.1.0.1/24): the controller may have applied this";
         assert_eq!(stderr.contains(uncertain), is_uncertain, "{body}: {stderr}");
         assert_eq!(stderr.contains("nothing was applied"), !is_uncertain, "{body}: {stderr}");
         assert!(!stderr.contains("secret"), "{stderr}");
@@ -198,6 +200,93 @@ async fn sync_tells_records_of_one_name_apart() {
     }
 }
 
+/// A text can be a private token, so the ID or the place in the config tells
+/// these records apart.
+#[tokio::test]
+async fn sync_does_not_print_the_text_of_a_dns_record() {
+    let server = site_with_an_old_network(json!([])).await;
+    let path = format!("{SITE_V2}/static-dns");
+    let text = |id: &str, key: &str| {
+        json!({ "_id": id, "key": key, "record_type": "TXT", "value": format!("secret-{id}"),
+                "enabled": true })
+    };
+    let protected = with(text("d3", "old"), &json!({ "attr_no_delete": true }));
+    let records = json!([text("d1", "web"), text("d2", "old"), protected]);
+    reply(&server, GET, path.clone(), records).await;
+    reply(&server, PUT, format!("{path}/d1"), text("d1", "web")).await;
+    for (id, status) in [("d4", 200), ("d5", 502)] {
+        let value = json!({ "value": format!("secret-{id}") });
+        server
+            .mock_async(|when, then| {
+                when.method(POST).path(&path).json_body_includes(value.to_string());
+                then.status(status).json_body(text(id, "web"));
+            })
+            .await;
+    }
+    let record = |id: &str| json!({ "key": "web", "record_type": "TXT", "value": format!("secret-{id}"), "ttl": 60 });
+    let content = json!({
+        "unifi": { "host": server.base_url(), "username": "u", "password": "p" },
+        "dns": { "records": [record("d1"), record("d4"), record("d5")] }
+    });
+    let config = config_file("dns-text", &content);
+    let path = config.to_str().unwrap();
+    let (ok, plan, warnings) = run_with(&server, &[], &["diff", "--prune", "--config", path]).await;
+    let (is_synced, _, unfinished) = run_with(&server, &[], &["sync", "--config", path]).await;
+    std::fs::remove_file(&config).unwrap();
+    assert!(ok && !is_synced, "{warnings}");
+    let output = [plan, warnings, unfinished].concat();
+    assert!(!output.contains("secret"), "{output}");
+    for line in [
+        "\nCreate DnsRecord: web (TXT, 3 of 3 in the config)\n",
+        "\nDelete DnsRecord: old (TXT, ID d2)\n",
+        "warning: DnsRecord \"old\" (TXT, ID d3) not deleted: ",
+        "applied before the error: Update DnsRecord: web (TXT, ID d1)\n",
+        "applied before the error: Create DnsRecord: web (TXT, 2 of 3 in the config)\n",
+        "uncertain: Create DnsRecord: web (TXT, 3 of 3 in the config): the controller",
+        "Error: server error 502: the reply has no message",
+    ] {
+        assert!(output.contains(line), "{line} {output}");
+    }
+}
+
+/// Both networks are gone from the config, and only the first one is deleted.
+#[tokio::test]
+async fn sync_tells_which_network_of_one_name_was_deleted() {
+    let lan = json!({ "vlan": 10, "vlan_enabled": true, "ip_subnet": "10.1.0.1/24" });
+    let other_lan = json!({ "vlan": 20, "vlan_enabled": true });
+    for (fields, details) in [
+        ([lan, other_lan], ["VLAN 10, 10.1.0.1/24, ID n1", "VLAN 20, ID n2"]),
+        ([json!({}), json!({})], ["ID n1", "ID n2"]),
+    ] {
+        let [first, second] = fields;
+        let network = |id: &str, fields: &Value| {
+            with(json!({ "_id": id, "name": "Old", "purpose": "corporate" }), fields)
+        };
+        let networks = json!([network("n1", &first), network("n2", &second)]);
+        let server = site_with(networks, json!([])).await;
+        for (id, status) in [("n1", 200), ("n2", 502)] {
+            server
+                .mock_async(|when, then| {
+                    let path = format!("{SITE}/rest/networkconf/{id}");
+                    when.method(httpmock::Method::DELETE).path(path);
+                    then.status(status).json_body(envelope(json!([])));
+                })
+                .await;
+        }
+        let content =
+            json!({ "unifi": { "host": server.base_url(), "username": "u", "password": "p" } });
+        let config = config_file("one-network-name", &content);
+        let args = ["sync", "--prune", "--config", config.to_str().unwrap()];
+        let (ok, _, stderr) = run_with(&server, &[], &args).await;
+        std::fs::remove_file(&config).unwrap();
+        assert!(!ok);
+        for (start, details) in ["applied before the error", "uncertain"].iter().zip(details) {
+            let line = format!("{start}: Delete Network: Old ({details})");
+            assert!(stderr.contains(&line), "{line} {stderr}");
+        }
+    }
+}
+
 /// The controller may have made the rule before a server on the way failed, so
 /// it isn't sent again with another index.
 #[tokio::test]
@@ -245,8 +334,11 @@ async fn sync_does_not_print_a_value_of_the_wrong_type() {
 
 /// A site with the network `Old` and these clients.
 async fn site_with_an_old_network(clients: Value) -> MockServer {
+    site_with(json!([{ "_id": "n1", "name": "Old", "purpose": "corporate" }]), clients).await
+}
+
+async fn site_with(networks: Value, clients: Value) -> MockServer {
     let server = unifi_os().await;
-    let networks = json!([{ "_id": "n1", "name": "Old", "purpose": "corporate" }]);
     reply(&server, GET, format!("{SITE}/rest/networkconf"), envelope(networks)).await;
     reply(&server, GET, format!("{SITE}/rest/user"), envelope(clients)).await;
     for collection in ["firewallgroup", "firewallrule", "portforward"] {
@@ -275,7 +367,8 @@ async fn diff_and_sync_say_why_a_prune_skips_a_network() {
         json!({ "unifi": { "host": server.base_url(), "username": "u", "password": "p" } });
     let config = config_file("skipped", &content);
     let path = config.to_str().unwrap();
-    let warning = "warning: Network \"Old\" not deleted: the controller doesn't say which network";
+    let warning =
+        "warning: Network \"Old\" (ID n1) not deleted: the controller doesn't say which network";
     for (command, stdout) in [("diff", ""), ("sync", "0 changes (dry_run=false)\n")] {
         let args = [command, "--prune", "--config", path];
         let (ok, output, warnings) = run_with(&server, &[], &args).await;
@@ -298,7 +391,7 @@ async fn diff_with_prune_lists_deletions() {
     let pruned = run(&server, &["diff", "--prune", "--config", path]).await;
     let kept = run(&server, &["diff", "--config", path]).await;
     std::fs::remove_file(&config).unwrap();
-    assert_eq!(pruned, (true, "Delete Network: Old\n".to_string()));
+    assert_eq!(pruned, (true, "Delete Network: Old (ID n1)\n".to_string()));
     assert_eq!(kept, (true, String::new()));
 }
 

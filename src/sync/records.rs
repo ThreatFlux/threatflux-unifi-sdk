@@ -20,6 +20,7 @@ use crate::services::{
     TrafficService, VpnService,
 };
 
+use super::dns::has_host;
 use super::rollback::write_back;
 use super::{ResourceKind, RollbackAction};
 
@@ -33,7 +34,8 @@ pub(super) trait Record: Serialize + DeserializeOwned + Send + Sync {
     /// The name in a plan.
     fn name(&self) -> String;
 
-    /// What tells this record from others that may have the same name.
+    /// What tells this record from others that may have the same name, apart from
+    /// its ID. This is printed, so it holds nothing that may be private.
     fn details(&self) -> Option<String> {
         None
     }
@@ -179,7 +181,16 @@ macro_rules! vpn_record {
     };
 }
 
-record!(Network.name, NetworkService { create, update, delete });
+record!(
+    Network.name,
+    NetworkService { create, update, delete }
+
+    fn details(&self) -> Option<String> {
+        let vlan = self.vlan.filter(|_| self.vlan_enabled).map(|vlan| format!("VLAN {vlan}"));
+        let details: Vec<_> = vlan.into_iter().chain(self.subnet.clone()).collect();
+        (!details.is_empty()).then(|| details.join(", "))
+    }
+);
 record!(FirewallGroup.name, FirewallService { create_group, update_group, delete_group });
 record!(
     FirewallRule.name,
@@ -282,8 +293,10 @@ record!(
     DnsRecord.key,
     DnsService { create, update, delete }
 
+    /// Only a host may be printed. A text can be a private token.
     fn details(&self) -> Option<String> {
-        Some(format!("{} {}", self.record_type, self.value))
+        let host = has_host(self).then(|| format!(" {}", self.value));
+        Some(format!("{}{}", self.record_type, host.unwrap_or_default()))
     }
 );
 record!(ClientGroup.name, ClientService { create_group, update_group, delete_group });

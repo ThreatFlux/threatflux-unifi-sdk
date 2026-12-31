@@ -148,7 +148,7 @@ async fn sync_wireguard_server(
     let current = server_named(&existing, &desired.name)?;
     warn_kept_servers(run, existing.iter().filter(|server| server.name != desired.name));
     let Some(current) = current else {
-        let created = run.create(&desired).await?;
+        let created = run.create(&desired, None).await?;
         let id = created.as_ref().and_then(|(id, _)| id.clone());
         networks.add(created);
         return Ok(id);

@@ -102,7 +102,7 @@ async fn what_the_controller_protects_or_another_record_uses_is_kept_with_a_warn
             "FirewallRule \"r\" (WANv6_IN) not deleted: a config can't describe it",
             "DhcpReservation \"aa:bb:cc:00:00:01\" not deleted: the controller marks the client as \
              not deletable",
-            &format!("ClientGroup \"Default\" not deleted: {protected}"),
+            &format!("ClientGroup \"Default\" (ID c) not deleted: {protected}"),
             "FirewallGroup \"g\" not deleted: a client or another record that stays uses it",
             "Network \"used\" not deleted: a client or another record that stays uses it",
         ],

@@ -73,3 +73,30 @@ async fn errors_carry_the_controllers_code() {
         "{err}"
     );
 }
+
+/// The controller may send back what it refuses, and a text can be a token.
+#[tokio::test]
+async fn errors_leave_out_what_else_a_reply_holds() {
+    let refused = json!({ "value": "secret" });
+    let meta = json!({ "rc": "error", "msg": "api.err.InvalidValue",
+                       "validationError": { "field": "value", "pattern": "secret" } });
+    for (reply, message) in [
+        (json!({ "message": "Invalid value", "record": refused }), "Invalid value"),
+        (json!({ "meta": meta, "data": [refused] }), "api.err.InvalidValue (field: value)"),
+        (refused, "the reply has no message"),
+    ] {
+        for status in [400, 502] {
+            let server = unifi_os().await;
+            server
+                .mock_async(|when, then| {
+                    when.method(POST).path(format!("{SITE_V2}/static-dns"));
+                    then.status(status).json_body(reply.clone());
+                })
+                .await;
+            let client = connect(&server).await;
+            let err = DnsService::new(&client).create_a_record("a", "10.0.0.1").await.unwrap_err();
+            let text = format!("{err} {err:?}");
+            assert!(text.contains(message) && !text.contains("secret"), "{text}");
+        }
+    }
+}

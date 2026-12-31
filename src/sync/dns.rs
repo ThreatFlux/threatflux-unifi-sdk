@@ -15,6 +15,19 @@ use super::rollback::{is_missing, undo_payload};
 use super::spelling::is_same_host;
 use super::{ResourceKind, RollbackAction, Run, SyncAction, SyncChange, change, list_if_wanted};
 
+/// Whether the value is a host name or an address, and not a text.
+pub(super) const fn has_host(record: &DnsRecord) -> bool {
+    matches!(
+        record.record_type,
+        DnsRecordType::A
+            | DnsRecordType::Aaaa
+            | DnsRecordType::Cname
+            | DnsRecordType::Mx
+            | DnsRecordType::Ns
+            | DnsRecordType::Srv
+    )
+}
+
 /// How a record on the controller fits one of the config. A name can have several
 /// records of one type.
 fn dns_fit(desired: &DnsRecord, current: &DnsRecord) -> Option<Fit> {
@@ -27,15 +40,11 @@ fn dns_fit(desired: &DnsRecord, current: &DnsRecord) -> Option<Fit> {
     .into_iter()
     .filter_map(|(desired, current)| Some(desired? == current.unwrap_or_default()));
     let is_match = desired.key == current.key && desired.record_type == current.record_type;
-    let same_value = match desired.record_type {
-        DnsRecordType::A
-        | DnsRecordType::Aaaa
-        | DnsRecordType::Cname
-        | DnsRecordType::Mx
-        | DnsRecordType::Ns
-        | DnsRecordType::Srv => is_same_host(&desired.value, &current.value),
+    let same_value = if has_host(desired) {
+        is_same_host(&desired.value, &current.value)
+    } else {
         // Every character of a text counts.
-        _ => desired.value == current.value,
+        desired.value == current.value
     };
     is_match.then(|| Fit::named([Some(same_value), details.reduce(|all, is_same| all && is_same)]))
 }

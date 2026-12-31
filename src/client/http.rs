@@ -139,17 +139,29 @@ pub async fn status_error<T>(response: Response) -> Result<T> {
         ),
         _ => {
             let body = response.text().await.unwrap_or_default();
+            let parsed: Option<Value> = serde_json::from_str(&body).ok();
             // The v2 and official APIs describe the error with their own code.
-            let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            let code = parsed["code"].as_str();
-            let message = parsed["message"].as_str().filter(|_| code.is_some()).unwrap_or(&body);
+            let code = parsed.as_ref().and_then(|reply| reply["code"].as_str());
+            let message = parsed.as_ref().map_or(body, error_message);
             if status.is_server_error() {
-                server_error(status, code, message)
+                server_error(status, code, &message)
             } else {
                 UnifiError::api_error(code.unwrap_or(status.as_str()), message)
             }
         }
     })
+}
+
+/// What a JSON reply says about an error. The rest of it is left out, because it
+/// may repeat the request or hold a record, with private values in either.
+fn error_message(reply: &Value) -> String {
+    let messages = [reply.get("message"), reply.pointer("/meta/msg")];
+    let message = messages.into_iter().flatten().find_map(Value::as_str);
+    let message = message.unwrap_or("the reply has no message");
+    // The private API names the field that it refuses.
+    let field = reply.pointer("/meta/validationError/field").and_then(Value::as_str);
+    let field = field.map(|field| format!(" (field: {field})")).unwrap_or_default();
+    format!("{message}{field}")
 }
 
 /// An error that is not taken for an answer of the controller, although it can

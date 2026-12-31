@@ -78,8 +78,10 @@ pub struct SyncChange {
     pub resource: ResourceKind,
     pub name: String,
     pub action: SyncAction,
-    /// What tells the record from others that may have the same name, such as the
-    /// ruleset of a firewall rule, or which settings change.
+    /// What tells the record from others that may have the same name, or which
+    /// settings change. That is the ruleset of a firewall rule, for example, and
+    /// the ID of a record that is on the controller. New records that nothing
+    /// else tells apart have their place in the config.
     pub details: Option<String>,
 }
 
@@ -394,7 +396,7 @@ impl Run<'_> {
         found: Vec<Found<T>>,
     ) -> Result<Vec<(Option<String>, String)>> {
         let mut created = Vec::new();
-        for ((_, desired), found) in models.iter().zip(found) {
+        for (index, ((_, desired), found)) in models.iter().zip(found).enumerate() {
             let kept = match &found {
                 Found::Unchanged(current) => current,
                 Found::Changed { update, .. } => update,
@@ -404,7 +406,9 @@ impl Run<'_> {
             match found {
                 Found::Unchanged(_) => {}
                 Found::Changed { current, update } => self.update(&current, &update).await?,
-                Found::Missing => created.extend(self.create(desired).await?),
+                Found::Missing => {
+                    created.extend(self.create(desired, place(models, index)).await?);
+                }
             }
         }
         Ok(created)
@@ -465,9 +469,14 @@ impl Run<'_> {
 
     /// Plan a new record, or create it. Returns its ID and name, for others to
     /// refer to. One that is only planned has no ID.
-    async fn create<T: Record>(&mut self, desired: &T) -> Result<Option<(Option<String>, String)>> {
+    async fn create<T: Record>(
+        &mut self,
+        desired: &T,
+        place: Option<String>,
+    ) -> Result<Option<(Option<String>, String)>> {
         desired.check_new()?;
-        let change = record_change(SyncAction::Create, desired);
+        let details = join_details([desired.details(), place]);
+        let change = SyncChange { details, ..change(T::KIND, SyncAction::Create, desired.name()) };
         let created = if self.options.dry_run {
             None
         } else {
@@ -499,8 +508,25 @@ const fn change(resource: ResourceKind, action: SyncAction, name: String) -> Syn
     SyncChange { resource, name, action, details: None }
 }
 
+/// A change to a record that is on the controller, with its ID.
 fn record_change<T: Record>(action: SyncAction, record: &T) -> SyncChange {
-    SyncChange { details: record.details(), ..change(T::KIND, action, record.name()) }
+    let name = record.name();
+    let id = record.id().filter(|id| *id != name).map(|id| format!("ID {id}"));
+    SyncChange { details: join_details([record.details(), id]), ..change(T::KIND, action, name) }
+}
+
+fn join_details(details: [Option<String>; 2]) -> Option<String> {
+    details.into_iter().flatten().reduce(|all, next| format!("{all}, {next}"))
+}
+
+/// Where a record is in the config among those that read the same in a report,
+/// or `None` if no other one does.
+fn place<C, T: Record>(models: &[(C, T)], index: usize) -> Option<String> {
+    let text = |(_, record): &(C, T)| (record.name(), record.details());
+    let wanted = text(&models[index]);
+    let same: Vec<_> = (0..models.len()).filter(|at| text(&models[*at]) == wanted).collect();
+    let place = same.iter().position(|at| *at == index)? + 1;
+    (same.len() > 1).then(|| format!("{place} of {} in the config", same.len()))
 }
 
 /// The ID that a write needs.

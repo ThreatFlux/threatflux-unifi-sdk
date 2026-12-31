@@ -239,7 +239,7 @@ async fn a_port_forward_with_another_limit_is_left_out_and_not_pruned() {
         let report = apply(&client, &config, PRUNE).await.unwrap();
         assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
         assert!(
-            report.warnings[0].contains("\"ssh\" (22/tcp) not deleted"),
+            report.warnings[0].contains("\"ssh\" (22/tcp, ID p1) not deleted"),
             "{:?}",
             report.warnings
         );

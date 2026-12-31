@@ -81,14 +81,19 @@ unifi-cli diff --config config/unifi.example.yaml
 unifi-cli sync --config config/unifi.example.yaml --dry-run
 ```
 
-Each line of a plan has the action, the kind of record and its name. For records
-that may share a name, what tells them apart follows, such as the ruleset of a
-firewall rule or the port of a port forward:
+Each line of a plan has the action, the kind of record and its name. What tells
+it from others of that name follows in brackets, such as the ruleset of a firewall
+rule or the VLAN of a network. A record that is on the controller also has its ID
+there:
 
 ```text
 Create FirewallRule: Block cameras (LAN_IN)
-Update PortForward: web (443/tcp)
+Update PortForward: web (443/tcp, ID 65a1b2c3d4e5f60718293a4b)
+Create DnsRecord: example.com (TXT, 2 of 2 in the config)
 ```
+
+The text of a TXT record is never printed, because it can be a private token. New
+records that nothing else tells apart have their place among those in the file.
 
 `diff --prune` and `sync --dry-run --prune` also list what a prune would delete.
 With `--prune`, `diff` and `sync` print a warning on standard error for each
@@ -97,7 +102,7 @@ plan without changes but with warnings doesn't mean that the site matches the
 file:
 
 ```text
-warning: Network "Old lab" not deleted: a client or another record that stays uses it
+warning: Network "Old lab" (VLAN 30, ID 65a1b2c3d4e5f60718293a4c) not deleted: a client or another record that stays uses it
 ```
 
 After reviewing the plan, omit `--dry-run` to apply it:
