@@ -190,8 +190,8 @@ This file records changes that need more context than a commit subject.
   and an export reads the peers of a server from this list, as `sync` does.
 - `RollbackAction` is `#[non_exhaustive]` and has `DeleteCreated`, for WireGuard
   peers and for records that the controller created without sending their ID. A
-  rollback looks for such a peer by its key and name, and returns an error for
-  what it can't delete. It also covers a change whose reply couldn't be read.
+  rollback looks for such a peer by its key and name, never takes one that was
+  there before for it, and returns an error for what it can't delete. It also covers a change whose reply couldn't be read.
   A peer that it creates again keeps its tunnel addresses and routes. Only a new
   peer gets an address from `allowed_ips`.
 - **Breaking:** a write that the controller accepted with a reply that can't be

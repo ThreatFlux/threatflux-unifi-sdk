@@ -113,25 +113,43 @@ async fn a_peer_is_created_on_its_server() {
     create.assert_async().await;
 }
 
+/// Create a peer of a server without a reply, and only then list it.
+async fn create_silently(server: &MockServer, id: &str, listed: Value) {
+    let created = Arc::new(AtomicBool::new(false));
+    let is_created = Arc::clone(&created);
+    server
+        .mock_async(|when, then| {
+            when.method(POST).path(format!("{SITE_V2}/wireguard/{id}/users/batch"));
+            then.respond_with(move |_| {
+                created.store(true, Ordering::SeqCst);
+                HttpMockResponse::builder().status(204).build()
+            });
+        })
+        .await;
+    server
+        .mock_async(|when, then| {
+            when.method(GET).path(format!("{SITE_V2}/wireguard/{id}/users"));
+            then.respond_with(move |_| {
+                let peers =
+                    if is_created.load(Ordering::SeqCst) { json!([listed]) } else { json!([]) };
+                HttpMockResponse::builder().status(200).body(peers.to_string()).build()
+            });
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn a_peer_created_without_a_reply_keeps_its_client_settings() {
     let server = unifi_os().await;
     let mut listed = peer();
     listed.as_object_mut().unwrap().remove("preshared_key");
-    reply(&server, GET, format!("{SITE_V2}/wireguard/wg/users"), json!([listed])).await;
-    let create = server
-        .mock_async(|when, then| {
-            when.method(POST).path(format!("{SITE_V2}/wireguard/wg/users/batch"));
-            then.status(204);
-        })
-        .await;
+    create_silently(&server, "wg", listed).await;
     let client = connect(&server).await;
     let mut phone = WireGuardPeer::new("Phone", "peer-public");
     phone.server_id = Some("wg".to_string());
     phone.persistent_keepalive = Some(15);
     phone.preshared_key = Some("shared".to_string());
     let mut created = VpnService::new(&client).create_wireguard_peer(&phone).await.unwrap();
-    create.assert_async().await;
     assert_eq!(created.id.as_deref(), Some("p1"));
 
     created.private_key = Some("mine".to_string());
@@ -229,15 +247,13 @@ async fn a_listed_peer_only_replaces_the_fields_it_has() {
     let client = connect(&server).await;
     let vpn = VpnService::new(&client);
     for (id, listed, routes) in listings {
-        reply(&server, GET, format!("{SITE_V2}/wireguard/{id}/users"), json!([listed])).await;
-        for method in [POST, PUT] {
-            server
-                .mock_async(|when, then| {
-                    when.method(method).path(format!("{SITE_V2}/wireguard/{id}/users/batch"));
-                    then.status(204);
-                })
-                .await;
-        }
+        create_silently(&server, id, listed).await;
+        server
+            .mock_async(|when, then| {
+                when.method(PUT).path(format!("{SITE_V2}/wireguard/{id}/users/batch"));
+                then.status(204);
+            })
+            .await;
         let mut phone = WireGuardPeer::new("Phone", "peer-public")
             .with_allowed_ips(vec!["10.7.0.0/24".to_string()]);
         phone.server_id = Some(id.to_string());

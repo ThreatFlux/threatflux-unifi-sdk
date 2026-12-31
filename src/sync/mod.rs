@@ -235,6 +235,7 @@ async fn apply_all(
         report,
         in_use: HashSet::new(),
         unreserved_clients: Vec::new(),
+        peer_ids: Vec::new(),
     };
     let (mut networks, old_networks) = sync_networks(run).await?;
     // VPNs are networks too, so rules can refer to them.
@@ -266,6 +267,9 @@ struct Run<'a> {
     /// config. A lookup of one may tell more, but takes a request for each, so
     /// this is left until a network may be pruned.
     unreserved_clients: Vec<serde_json::Value>,
+    /// The WireGuard peers that the server is known to have. A new one whose ID
+    /// is unknown is told from them by not being in here.
+    peer_ids: Vec<String>,
 }
 
 impl Run<'_> {
@@ -389,7 +393,8 @@ impl Run<'_> {
             let result = desired.create(self.client).await;
             if may_be_made(&result) {
                 let id = result.as_ref().ok().cloned().flatten();
-                self.report.rollback.push(desired.undo_create(id));
+                self.report.rollback.push(desired.undo_create(id.clone(), &self.peer_ids));
+                self.peer_ids.extend(id.filter(|_| T::KIND == ResourceKind::WireGuardPeer));
             }
             result?
         };

@@ -72,8 +72,9 @@ pub(super) trait Record: Serialize + DeserializeOwned + Send + Sync {
 
     fn delete(client: &UnifiClient, id: &str) -> impl Future<Output = Result<()>> + Send;
 
-    /// The action that takes the creation of this record back.
-    fn undo_create(&self, id: Option<String>) -> RollbackAction {
+    /// The action that takes the creation of this record back. The records in
+    /// `older_ids` were there before, so it must not delete them.
+    fn undo_create(&self, id: Option<String>, _older_ids: &[String]) -> RollbackAction {
         let resource = Self::KIND;
         id.map_or_else(
             || RollbackAction::DeleteCreated { resource, payload: json!({ "name": self.name() }) },
@@ -204,9 +205,11 @@ vpn_record!(
     }
 
     /// With its server, which a list of all peers may leave out.
-    fn undo_create(&self, id: Option<String>) -> RollbackAction {
+    fn undo_create(&self, id: Option<String>, older_ids: &[String]) -> RollbackAction {
         let payload = json!({
             "_id": id,
+            // An undo also puts the new ID of a peer that it creates again here.
+            "older_ids": older_ids,
             "networkId": self.server_id,
             "public_key": self.public_key,
             "name": self.name,
@@ -216,10 +219,11 @@ vpn_record!(
 
     async fn delete_created(client: &UnifiClient, payload: &Value) -> Result<()> {
         let peer = Self::from_record(payload.clone())?;
-        match &peer.id {
-            Some(id) => peer.prune(client, id).await,
-            None => VpnService::new(client).delete_created_peer(&peer).await,
+        if let Some(id) = &peer.id {
+            return peer.prune(client, id).await;
         }
+        let older: Vec<String> = serde_json::from_value(payload["older_ids"].clone())?;
+        VpnService::new(client).delete_created_peer(&peer, &older).await
     }
 );
 vpn_record!(

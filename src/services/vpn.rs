@@ -118,11 +118,18 @@ impl<'a> VpnService<'a> {
     }
 
     /// Find a peer that was created without a reply by its key and name. None
-    /// is returned unless exactly one has both, because another may be older.
-    async fn find_created_peer(&self, peer: &WireGuardPeer) -> Result<Option<Value>> {
+    /// is returned unless exactly one has both. Those in `older` were there
+    /// before, and the list may show them without the new one.
+    async fn find_created_peer(
+        &self,
+        peer: &WireGuardPeer,
+        older: &[String],
+    ) -> Result<Option<Value>> {
         let mut records = self.peer_records(peer_server(peer)?).await?;
         records.retain(|record| {
-            record["public_key"] == peer.public_key && record["name"] == peer.name
+            record["public_key"] == peer.public_key
+                && record["name"] == peer.name
+                && !older.iter().any(|id| record["_id"] == *id)
         });
         Ok(records.pop().filter(|_| records.is_empty()))
     }
@@ -185,13 +192,21 @@ impl<'a> VpnService<'a> {
         peer: &WireGuardPeer,
         record: Value,
     ) -> Result<Option<Value>> {
-        let path = format!("wireguard/{}/users/batch", path_segment(peer_server(peer)?)?);
+        let server_id = peer_server(peer)?;
+        let path = format!("wireguard/{}/users/batch", path_segment(server_id)?);
+        // Without this list, the new peer can't be told from an older one.
+        let older = self.peer_records(server_id).await.ok();
         let created: Option<Value> =
             self.client.write_v2(Method::POST, &path, &Value::Array(vec![record])).await?;
-        Ok(match created {
-            Some(record) => Some(record),
+        Ok(match (created, older) {
+            (Some(record), _) => Some(record),
             // The peer is made, so a failure to find it is no error.
-            None => self.find_created_peer(peer).await.ok().flatten(),
+            (None, Some(older)) => {
+                let ids = older.iter().filter_map(|record| record["_id"].as_str());
+                let ids: Vec<String> = ids.map(str::to_string).collect();
+                self.find_created_peer(peer, &ids).await.ok().flatten()
+            }
+            (None, None) => None,
         })
     }
 
@@ -236,9 +251,14 @@ impl<'a> VpnService<'a> {
         self.delete_peer_of(peer_server(&peer)?, id).await
     }
 
-    /// Delete a peer that was created without learning its ID.
-    pub(crate) async fn delete_created_peer(&self, peer: &WireGuardPeer) -> Result<()> {
-        let record = self.find_created_peer(peer).await?;
+    /// Delete a peer that was created without learning its ID, but none of the
+    /// `older` ones.
+    pub(crate) async fn delete_created_peer(
+        &self,
+        peer: &WireGuardPeer,
+        older: &[String],
+    ) -> Result<()> {
+        let record = self.find_created_peer(peer, older).await?;
         let id = record.as_ref().and_then(|record| record["_id"].as_str()).ok_or_else(|| {
             UnifiError::NotFound(format!(
                 "the new WireGuard peer {:?} can't be told from the others by its key and name",

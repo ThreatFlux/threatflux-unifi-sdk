@@ -175,9 +175,9 @@ fn silent_server() -> Value {
 }
 
 /// A site with a WireGuard server whose peers are written without a reply.
-/// After the first write, it lists `listed` if `readable` is set, and fails to
+/// It lists `before`, and after the first write `listed` if `readable` is set, and fails to
 /// list them otherwise. The list of all peers doesn't name their server.
-async fn site_with_silent_peers(readable: Arc<AtomicBool>, listed: Value) -> Site {
+async fn site_with_silent_peers(readable: Arc<AtomicBool>, before: Value, listed: Value) -> Site {
     let site =
         Site::new(json!({ "networkconf": [silent_server()], "wireguard/users": listed })).await;
     let writes = Arc::clone(&site.writes);
@@ -188,7 +188,7 @@ async fn site_with_silent_peers(readable: Arc<AtomicBool>, listed: Value) -> Sit
             then.respond_with(move |_| {
                 written.fetch_or(!writes.lock().unwrap().is_empty(), Ordering::SeqCst);
                 let (status, body) = if !written.load(Ordering::SeqCst) {
-                    (200, json!([]))
+                    (200, before.clone())
                 } else if readable.load(Ordering::SeqCst) {
                     (200, listed.clone())
                 } else {
@@ -205,12 +205,15 @@ async fn site_with_silent_peers(readable: Arc<AtomicBool>, listed: Value) -> Sit
     site
 }
 
-/// Create the peer "Phone", which must be reported.
-async fn create_silent_peer(site: &Site, client: &UnifiClient) -> SyncReport {
+/// Sync a peer "Phone" for each address. One must be new and reported.
+async fn create_silent_peer(site: &Site, client: &UnifiClient, addresses: &[&str]) -> SyncReport {
+    let peer = |address: &&str| {
+        json!({ "name": "Phone", "public_key": "k", "assigned_ip": address,
+                "preshared_key": "sentinel" })
+    };
+    let peers: Vec<Value> = addresses.iter().map(peer).collect();
     let config = load(json!({ "vpn": { "wireguard": {
-        "enabled": true, "network": "10.9.0.1/24",
-        "clients": [{ "name": "Phone", "public_key": "k", "assigned_ip": "10.9.0.2",
-                      "preshared_key": "sentinel" }]
+        "enabled": true, "network": "10.9.0.1/24", "clients": peers
     } } }))
     .unwrap();
     let mut report = SyncReport::default();
@@ -238,9 +241,9 @@ async fn an_undo_finds_a_new_peer_whose_id_is_unknown() {
         (json!([]), None),
     ] {
         let readable = Arc::new(AtomicBool::new(false));
-        let site = site_with_silent_peers(Arc::clone(&readable), listed).await;
+        let site = site_with_silent_peers(Arc::clone(&readable), json!([]), listed).await;
         let client = connect(&site.server).await;
-        let report = create_silent_peer(&site, &client).await;
+        let report = create_silent_peer(&site, &client, &["10.9.0.2"]).await;
 
         // A rollback that can't find the peer says so and deletes nothing.
         report.rollback(&client).await.unwrap_err();
@@ -254,12 +257,37 @@ async fn an_undo_finds_a_new_peer_whose_id_is_unknown() {
 }
 
 #[tokio::test]
+async fn an_undo_never_takes_an_older_peer_for_the_new_one() {
+    let peer = |id: &str, address: &str| {
+        json!({ "_id": id, "networkId": "silent", "name": "Phone", "public_key": "k",
+                "interface_ip": address, "preshared_key": "sentinel" })
+    };
+    let (old, new) = (peer("old", "10.9.0.2"), peer("new", "10.9.0.3"));
+    // The list may lag behind, and be unreadable until the undo.
+    for (listed, deleted) in [(json!([old]), None), (json!([old, new]), Some("new"))] {
+        for at_once in [true, false] {
+            let readable = Arc::new(AtomicBool::new(at_once));
+            let site =
+                site_with_silent_peers(Arc::clone(&readable), json!([old]), listed.clone()).await;
+            let client = connect(&site.server).await;
+            let report = create_silent_peer(&site, &client, &["10.9.0.2", "10.9.0.3"]).await;
+
+            readable.store(true, Ordering::SeqCst);
+            let undone = report.rollback(&client).await;
+            assert_eq!(site.writes(), deleted.map(deletes_silent_peer).unwrap_or_default());
+            assert_eq!(undone.is_ok(), deleted.is_some(), "{undone:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_undo_deletes_a_new_peer_from_the_server_it_was_created_on() {
     for fields in [json!({}), json!({ "networkId": "" }), json!({ "allowed_ips": 5 })] {
         let peer = with(json!({ "_id": "new", "name": "Phone", "public_key": "k" }), &fields);
-        let site = site_with_silent_peers(Arc::new(AtomicBool::new(true)), json!([peer])).await;
+        let site =
+            site_with_silent_peers(Arc::new(AtomicBool::new(true)), json!([]), json!([peer])).await;
         let client = connect(&site.server).await;
-        let report = create_silent_peer(&site, &client).await;
+        let report = create_silent_peer(&site, &client, &["10.9.0.2"]).await;
         // The undo has no use for the peer's key.
         let RollbackAction::DeleteCreated { payload, .. } = &report.rollback[0] else {
             panic!("{report:?}");
@@ -375,7 +403,7 @@ async fn an_update_without_a_record_in_the_reply_counts_as_made() {
 
 #[tokio::test]
 async fn a_new_peer_with_an_unreadable_reply_stops_the_sync() {
-    let site = site_with_silent_peers(Arc::new(AtomicBool::new(true)), json!([])).await;
+    let site = site_with_silent_peers(Arc::new(AtomicBool::new(true)), json!([]), json!([])).await;
     let client = connect(&site.server).await;
     let peer = |name: &str, key: &str| json!({ "name": name, "public_key": key });
     let config = load(json!({ "vpn": { "wireguard": {
