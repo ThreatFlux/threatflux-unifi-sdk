@@ -73,7 +73,66 @@ async fn sync_names_the_changes_made_before_an_error() {
     let config = config_file("sync", &content);
     let (ok, output) = run(&server, &["sync", "--config", config.to_str().unwrap()]).await;
     std::fs::remove_file(&config).unwrap();
-    assert!(!ok && output.contains("before the error: Create Network: New"), "{output}");
+    assert!(!ok && output.contains("applied before the error: Create Network: New"), "{output}");
+    // The mock doesn't know the request, so it was refused.
+    assert!(!output.contains("uncertain") && !output.contains("nothing"), "{output}");
+}
+
+#[tokio::test]
+async fn a_failed_dry_run_says_that_nothing_was_applied() {
+    let server = site_with_an_old_network(json!([])).await;
+    let reservation = json!({ "mac": "aa:bb:cc:00:00:01", "ip": "10.1.0.5" });
+    let content = json!({
+        "unifi": { "host": server.base_url(), "username": "u", "password": "p" },
+        "networks": [{ "name": "New", "subnet": "10.1.0.1/24" }],
+        "dhcp_reservations": [reservation, reservation]
+    });
+    let config = config_file("dry-run", &content);
+    let path = config.to_str().unwrap();
+    for (options, planned) in [(&["--dry-run"][..], true), (&[], false)] {
+        let args = [&["sync", "--config", path], options].concat();
+        let (ok, stdout, stderr) = run_with(&server, &[], &args).await;
+        assert!(!ok && stdout.is_empty(), "{stdout}");
+        let plan = "planned, not applied: Create Network: New\n";
+        assert_eq!(stderr.contains(plan), planned, "{stderr}");
+        assert!(stderr.contains("nothing was applied\nError: "), "{stderr}");
+        assert!(!stderr.contains("before the error"), "{stderr}");
+    }
+    std::fs::remove_file(&config).unwrap();
+}
+
+#[tokio::test]
+async fn sync_names_a_change_that_the_controller_may_have_made() {
+    let vpn_key = "wg-secret";
+    // A page or a value of the wrong type in place of the record, and an error
+    // of a server on the way.
+    for (status, body, is_uncertain) in [
+        (200, format!("<html>{vpn_key}</html>"), true),
+        (200, envelope(json!(vpn_key)).to_string(), true),
+        (502, "Bad gateway".to_string(), true),
+        (400, "Refused".to_string(), false),
+    ] {
+        let server = site_with_an_old_network(json!([])).await;
+        server
+            .mock_async(|when, then| {
+                when.method(POST).path(format!("{SITE}/rest/networkconf"));
+                then.status(status).body(&body);
+            })
+            .await;
+        let content = json!({
+            "unifi": { "host": server.base_url(), "username": "u", "password": "login-secret" },
+            "networks": [{ "name": "New", "subnet": "10.1.0.1/24" }]
+        });
+        let config = config_file("uncertain", &content);
+        let args = ["sync", "--config", config.to_str().unwrap()];
+        let (ok, stdout, stderr) = run_with(&server, &[], &args).await;
+        std::fs::remove_file(&config).unwrap();
+        assert!(!ok && stdout.is_empty(), "{stdout}");
+        let uncertain = "uncertain: Create Network: New: the controller may have applied this";
+        assert_eq!(stderr.contains(uncertain), is_uncertain, "{body}: {stderr}");
+        assert_eq!(stderr.contains("nothing was applied"), !is_uncertain, "{body}: {stderr}");
+        assert!(!stderr.contains("secret"), "{stderr}");
+    }
 }
 
 /// A site with the network `Old` and these clients.

@@ -6,7 +6,7 @@ use serde::Serialize;
 use threatflux_unifi_sdk::config::load_config;
 use threatflux_unifi_sdk::official::{NetworkApi, SiteApi};
 use threatflux_unifi_sdk::sync::{
-    SyncOptions, SyncReport, apply, apply_into, export_with_warnings,
+    SyncChange, SyncOptions, SyncReport, apply, apply_into, export_with_warnings,
 };
 use threatflux_unifi_sdk::types::Timeframe;
 use threatflux_unifi_sdk::{
@@ -60,20 +60,36 @@ async fn handle_sync(args: SyncArgs) -> anyhow::Result<()> {
     let result = apply_into(&client, &config, options, &mut report).await;
     print_warnings(&report.warnings);
     if let Err(error) = result {
-        // These stay in place, so say what they are.
-        for change in &report.changes {
-            eprintln!(
-                "before the error: {:?} {:?}: {}",
-                change.action, change.resource, change.name
-            );
-        }
+        print_unfinished(&report, args.dry_run);
         return Err(error.into());
     }
     println!("{} changes (dry_run={})", report.changes.len(), args.dry_run);
-    for change in report.changes {
-        println!("{:?} {:?}: {}", change.action, change.resource, change.name);
+    for change in &report.changes {
+        println!("{}", describe(change));
     }
     Ok(())
+}
+
+fn describe(change: &SyncChange) -> String {
+    format!("{:?} {:?}: {}", change.action, change.resource, change.name)
+}
+
+/// Say on standard error what a sync that failed had done by then. Changes that
+/// were made stay in place.
+fn print_unfinished(report: &SyncReport, dry_run: bool) {
+    let state = if dry_run { "planned, not applied" } else { "applied before the error" };
+    for change in &report.changes {
+        eprintln!("{state}: {}", describe(change));
+    }
+    if let Some(change) = &report.uncertain {
+        eprintln!(
+            "uncertain: {}: the controller may have applied this, so check it there before you \
+             run sync again",
+            describe(change)
+        );
+    } else if dry_run || report.changes.is_empty() {
+        eprintln!("nothing was applied");
+    }
 }
 
 async fn handle_diff(args: SyncArgs) -> anyhow::Result<()> {
@@ -82,8 +98,8 @@ async fn handle_diff(args: SyncArgs) -> anyhow::Result<()> {
     let options = SyncOptions { dry_run: true, prune: args.prune };
     let plan = apply(&client, &config, options).await?;
     print_warnings(&plan.warnings);
-    for change in plan.changes {
-        println!("{:?} {:?}: {}", change.action, change.resource, change.name);
+    for change in &plan.changes {
+        println!("{}", describe(change));
     }
     Ok(())
 }

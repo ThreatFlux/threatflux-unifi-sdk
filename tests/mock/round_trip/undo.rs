@@ -412,6 +412,8 @@ async fn a_change_with_an_unreadable_reply_can_be_undone_or_is_reported() {
         let error = apply_into(&client, &config, APPLY, &mut report).await.unwrap_err();
         assert!(matches!(error, UnifiError::UnreadableReply(_)), "{error}");
         assert!(report.changes.is_empty());
+        let uncertain = report.uncertain.as_ref().unwrap();
+        assert_eq!((uncertain.resource, &*uncertain.name), (ResourceKind::Network, "unread"));
         assert_eq!(site.writes().len(), 1);
 
         // A new network without an ID can't be deleted, and the undo of an

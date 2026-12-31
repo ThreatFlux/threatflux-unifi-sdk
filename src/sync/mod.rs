@@ -156,11 +156,16 @@ impl fmt::Debug for RollbackAction {
 /// `warnings` has a line for each record that a prune leaves in place although
 /// its section of the config doesn't have it, with the reason. If there is one,
 /// the site still differs from the config, even without any changes.
+///
+/// `uncertain` is the change that an apply failed at, if the controller may have
+/// made it all the same, because its reply couldn't be read or never came. Look
+/// at that record on the controller before the next apply.
 #[derive(Debug, Default)]
 pub struct SyncReport {
     pub changes: Vec<SyncChange>,
     pub rollback: Vec<RollbackAction>,
     pub warnings: Vec<String>,
+    pub uncertain: Option<SyncChange>,
 }
 
 impl SyncReport {
@@ -210,7 +215,8 @@ pub async fn apply(
 /// change that failed is not in it, except after an
 /// [`UnreadableReply`](UnifiError::UnreadableReply): then the last entry of
 /// `rollback` undoes it. If the request got no reply, for example because
-/// of a timeout, the controller may have made the change all the same.
+/// of a timeout, the controller may have made the change all the same. In both
+/// cases it is in `uncertain`. In a dry run, `changes` are only planned.
 ///
 /// Every section is planned first, so a section that can't be read or is
 /// invalid fails before anything is written.
@@ -429,6 +435,9 @@ impl Run<'_> {
             if may_be_made(&result) {
                 self.report.rollback.push(undo);
             }
+            if is_uncertain(&result) {
+                self.report.uncertain = Some(change.clone());
+            }
             written = Some(result?);
         }
         self.report.changes.push(change);
@@ -439,6 +448,7 @@ impl Run<'_> {
     /// refer to. One that is only planned has no ID.
     async fn create<T: Record>(&mut self, desired: &T) -> Result<Option<(Option<String>, String)>> {
         desired.check_new()?;
+        let change = record_change(SyncAction::Create, desired);
         let created = if self.options.dry_run {
             None
         } else {
@@ -448,9 +458,12 @@ impl Run<'_> {
                 self.report.rollback.push(desired.undo_create(id.clone(), &self.seen.peer_ids));
                 self.seen.peer_ids.extend(id.filter(|_| T::KIND == ResourceKind::WireGuardPeer));
             }
+            if is_uncertain(&result) {
+                self.report.uncertain = Some(change.clone());
+            }
             result?
         };
-        self.report.changes.push(record_change(SyncAction::Create, desired));
+        self.report.changes.push(change);
         let known = created.is_some() || self.options.dry_run;
         Ok(known.then(|| (created, desired.name())))
     }
@@ -460,6 +473,22 @@ impl Run<'_> {
 /// doesn't tell. An unreadable reply to a read before the change is neither.
 const fn may_be_made<R>(result: &Result<R>) -> bool {
     matches!(result, Ok(_) | Err(UnifiError::UnreadableReply(_)))
+}
+
+/// Whether a write failed without telling that the controller refused it: its
+/// reply can't be read, there was none, or a server on the way sent the error.
+fn is_uncertain<R>(result: &Result<R>) -> bool {
+    match result {
+        Err(UnifiError::ApiError { code, .. }) => code.len() == 3 && code.starts_with('5'),
+        Err(error) => matches!(
+            error,
+            UnifiError::UnreadableReply(_)
+                | UnifiError::ConnectionError(_)
+                | UnifiError::HttpError(_)
+                | UnifiError::Timeout
+        ),
+        Ok(_) => false,
+    }
 }
 
 const fn change(resource: ResourceKind, action: SyncAction, name: String) -> SyncChange {

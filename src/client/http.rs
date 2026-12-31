@@ -150,7 +150,14 @@ pub async fn status_error<T>(response: Response) -> Result<T> {
 /// Describe a reply that can't be read, without the reply itself, because it
 /// can hold passphrases and keys.
 fn invalid_reply(error: &serde_json::Error) -> UnifiError {
-    UnifiError::InvalidResponse(format!("Failed to parse response: {error}"))
+    let mut message = error.to_string();
+    // A value of the wrong type is quoted in the error.
+    if let Some(start) = message.find("string \"")
+        && let Some(end) = message.rfind("\", expected ").filter(|end| *end > start)
+    {
+        message.replace_range(start..=end, "string");
+    }
+    UnifiError::InvalidResponse(format!("Failed to parse response: {message}"))
 }
 
 /// Return code in the envelope of the private API.
@@ -245,5 +252,9 @@ mod tests {
         let err = parse_body::<Vec<String>>(r#"{"meta":{"rc":"ok"},"data":{"x_passphrase":"pw"}}"#)
             .unwrap_err();
         assert!(!err.to_string().contains("pw"));
+        let err = parse_body::<Vec<u8>>(r#"{"meta":{"rc":"ok"},"data":["a\", expected pw"]}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.ends_with("invalid type: string, expected u8"), "{err}");
     }
 }

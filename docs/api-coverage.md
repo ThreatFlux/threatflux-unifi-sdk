@@ -171,12 +171,13 @@ A controller can accept a change and not say what it stored:
   `sync` with the same error, whatever the change was.
 
 After `UnreadableReply`, the change may be made or not. It isn't in
-`SyncReport::changes`, but the last entry of `SyncReport::rollback` undoes it, so
-look at that list, not only at the changes, before you run `sync` again or roll
-back. `sync::apply_into` keeps both lists, and `sync::apply` returns only the
-error. After any other error, the change that failed is in neither list. The
-controller may still have made it if the request got no reply, for example
-because of a timeout.
+`SyncReport::changes` but in `SyncReport::uncertain`, and the last entry of
+`SyncReport::rollback` undoes it, so look at both, not only at the changes, before
+you run `sync` again or roll back. `sync::apply_into` keeps the report, and
+`sync::apply` returns only the error. If the request got no reply, for example
+because of a timeout, or a server error such as 502, the controller may have made
+the change too. It is then in `uncertain`, but `rollback` can't undo it. After
+any other error, the change that failed is in none of them.
 
 A rollback can't delete a new record whose ID the controller didn't send. It
 returns an error, and the record has to be removed by hand if it exists. A DHCP

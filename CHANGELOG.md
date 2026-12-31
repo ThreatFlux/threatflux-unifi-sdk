@@ -30,6 +30,9 @@ This file records changes that need more context than a commit subject.
 - `SyncReport::warnings` names each record that a prune leaves in place although
   the file doesn't have it, and says why. `unifi-cli diff --prune` and
   `sync --prune` print them on standard error.
+- `SyncReport::uncertain` is a change that failed but that the controller may
+  have made. A `unifi-cli sync` that fails names it, and tells the changes that
+  were made from those that a dry run only planned.
 - `dhcp.dns` in a config file takes up to four servers.
 - `UnifiClient::connect_with_api_key` signs in with an `X-API-KEY` header
   instead of a session. It needs HTTPS, except on this computer. Username and
@@ -43,7 +46,7 @@ This file records changes that need more context than a commit subject.
 
 - **Breaking:** `UnifiConnectionConfig` has `api_key`, `WireGuardClientConfig`
   defaults to enabled, and `DnsRecordConfig` has `priority`, `weight` and
-  `port`. `SyncReport` has `warnings`. Add them to struct literals.
+  `port`. `SyncReport` has `warnings` and `uncertain`. Add them to struct literals.
 - `unifi-cli --verify-ssl` also takes a value, as in `--verify-ssl=false`, and is
   on by default with an API key. An empty `UNIFI_VERIFY_SSL`, `UNIFI_SITE` or
   other text variable counts as unset. `vpn wireguard add-client` finds the only
