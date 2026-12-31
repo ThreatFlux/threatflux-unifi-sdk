@@ -193,8 +193,10 @@ async fn site_with_silent_peers(
             then.respond_with(move |_| {
                 written.fetch_or(!writes.lock().unwrap().is_empty(), Ordering::SeqCst);
                 let (status, body) = if !written.load(Ordering::SeqCst) {
-                    let read = reads.fetch_add(1, Ordering::SeqCst);
-                    (200, before.get(read).cloned().unwrap_or_else(|| json!([])))
+                    let list = before.get(reads.fetch_add(1, Ordering::SeqCst)).cloned();
+                    // Null stands for a read that fails.
+                    let status = if list == Some(Value::Null) { 500 } else { 200 };
+                    (status, list.unwrap_or_else(|| json!([])))
                 } else if readable.load(Ordering::SeqCst) {
                     (200, listed.clone())
                 } else {
@@ -264,37 +266,102 @@ async fn an_undo_finds_a_new_peer_whose_id_is_unknown() {
 
 #[tokio::test]
 async fn an_undo_never_takes_an_older_peer_for_the_new_one() {
-    let peer = |id: &str, address: &str| {
+    let peer = |id: &Value, address: &str| {
         json!({ "_id": id, "networkId": "silent", "name": "Phone", "public_key": "k",
                 "interface_ip": address, "preshared_key": "sentinel" })
     };
-    let old = json!([peer("old", "10.9.0.2")]);
-    let both = json!([peer("old", "10.9.0.2"), peer("new", "10.9.0.3")]);
-    let none = json!([]);
-    // The plan, the sync and the creation each read a list, which may lag.
-    let reads = [
-        ([&old, &old, &old], &["10.9.0.2", "10.9.0.3"][..]),
-        ([&old, &old, &none], &["10.9.0.2", "10.9.0.3"]),
-        ([&none, &none, &old], &["10.9.0.3"]),
-        ([&old, &none, &none], &["10.9.0.3"]),
+    // The ID of the old peer before and after the creation. Without one, it
+    // can't be recognized, so nothing is deleted.
+    let ids = [
+        (json!("old"), json!("old"), true),
+        (json!(7), json!("7"), true),
+        (json!("7"), json!(7), true),
+        (json!(7), json!(7), true),
+        (json!(null), json!("7"), false),
+        (json!({ "id": 7 }), json!(7), false),
     ];
-    for (before, addresses) in reads {
-        for (listed, deleted) in [(&old, None), (&both, Some("new"))] {
-            for at_once in [true, false] {
-                let readable = Arc::new(AtomicBool::new(at_once));
-                let before = before.map(Value::clone).to_vec();
-                let site =
-                    site_with_silent_peers(Arc::clone(&readable), before, listed.clone()).await;
-                let client = connect(&site.server).await;
-                let report = create_silent_peer(&site, &client, addresses).await;
-
-                readable.store(true, Ordering::SeqCst);
-                let undone = report.rollback(&client).await;
-                assert_eq!(site.writes(), deleted.map(deletes_silent_peer).unwrap_or_default());
-                assert_eq!(undone.is_ok(), deleted.is_some(), "{undone:?}");
-            }
+    for (id, later_id, is_known) in ids {
+        let old = json!([peer(&id, "10.9.0.2")]);
+        let old_later = peer(&later_id, "10.9.0.2");
+        let new = peer(&json!("new"), "10.9.0.3");
+        for listed in [json!([old_later]), json!([old_later, new])] {
+            let deleted = (is_known && listed.as_array().unwrap().len() == 2).then_some("new");
+            undo_beside_an_older_peer(&old, &listed, deleted).await;
         }
     }
+}
+
+/// Create a peer beside the `old` one and undo that, which must delete
+/// `deleted`. The peers are listed as `listed` after the creation.
+async fn undo_beside_an_older_peer(old: &Value, listed: &Value, deleted: Option<&str>) {
+    let none = &json!([]);
+    // The plan, the sync and the creation each read a list, which may lag.
+    let mut reads = vec![
+        ([old, old, old], &["10.9.0.2", "10.9.0.3"][..]),
+        ([old, old, none], &["10.9.0.2", "10.9.0.3"]),
+        ([old, none, none], &["10.9.0.3"]),
+        ([none, none, old], &["10.9.0.3"]),
+    ];
+    if old[0]["_id"].is_null() || old[0]["_id"].is_object() {
+        // A plan refuses to change it.
+        reads.drain(..3);
+    }
+    for (before, addresses) in reads {
+        for at_once in [true, false] {
+            let readable = Arc::new(AtomicBool::new(at_once));
+            let before = before.map(Value::clone).to_vec();
+            let site = site_with_silent_peers(Arc::clone(&readable), before, listed.clone()).await;
+            let client = connect(&site.server).await;
+            let report = create_silent_peer(&site, &client, addresses).await;
+
+            readable.store(true, Ordering::SeqCst);
+            let undone = report.rollback(&client).await;
+            let expected = deleted.map(deletes_silent_peer).unwrap_or_default();
+            assert_eq!(site.writes(), expected, "{old} {listed}");
+            assert_eq!(undone.is_ok(), deleted.is_some(), "{undone:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_undo_without_a_list_from_before_deletes_nothing() {
+    let old = json!([{ "_id": "old", "name": "Phone", "public_key": "k" }]);
+    let before = vec![json!([]), json!([]), json!(null), old.clone()];
+    let site = site_with_silent_peers(Arc::new(AtomicBool::new(true)), before, old).await;
+    let client = connect(&site.server).await;
+    let report = create_silent_peer(&site, &client, &["10.9.0.3"]).await;
+    report.rollback(&client).await.unwrap_err();
+    assert_eq!(site.writes(), []);
+}
+
+#[tokio::test]
+async fn an_undo_spares_a_peer_that_it_created_again() {
+    let site = Site::new(json!({ "networkconf": [silent_server()] })).await;
+    let phone =
+        |id: &str| json!({ "_id": id, "networkId": "silent", "name": "Phone", "public_key": "k" });
+    // The peer is only listed after the undo looked for its new ID.
+    let (back, reads) = (phone("back"), AtomicUsize::new(0));
+    site.server
+        .mock_async(move |when, then| {
+            when.method(GET).path(format!("{SITE_V2}/wireguard/silent/users"));
+            then.respond_with(move |_| {
+                let late = reads.fetch_add(1, Ordering::SeqCst) >= 3;
+                let body = if late { json!([back]) } else { json!([]) };
+                HttpMockResponse::builder().status(200).body(body.to_string()).build()
+            });
+        })
+        .await;
+    let resource = ResourceKind::WireGuardPeer;
+    let created = with(phone(""), &json!({ "_id": null, "older_ids": ["old"] }));
+    let rollback = vec![
+        RollbackAction::DeleteCreated { resource, payload: created },
+        RollbackAction::Upsert { resource, payload: phone("old") },
+    ];
+    let client = connect(&site.server).await;
+    SyncReport { changes: vec![], rollback }.rollback(&client).await.unwrap_err();
+    let writes = site.writes();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0].0, "POST wireguard/silent/users/batch");
 }
 
 #[tokio::test]

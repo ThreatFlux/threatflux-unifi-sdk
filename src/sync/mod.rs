@@ -272,7 +272,7 @@ struct Run<'a> {
     unreserved_clients: Vec<serde_json::Value>,
     /// The WireGuard peers that any list so far had, because one may lag behind
     /// another. A new peer whose ID is unknown is told from them by not being
-    /// in here.
+    /// in here. An empty ID stands for a peer that was listed without one.
     peer_ids: &'a mut BTreeSet<String>,
 }
 

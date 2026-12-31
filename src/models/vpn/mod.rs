@@ -39,6 +39,16 @@ pub(crate) trait VpnRecord: Sized {
     fn from_record(record: Value) -> Result<Self>;
 }
 
+/// The text in a field of a record, which may be stored as a number. An empty
+/// one counts as none.
+pub(crate) fn text_of(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()).filter(|text| !text.is_empty()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
 /// Reads the fields that a model has and leaves the rest for `extra`.
 struct Record(Map<String, Value>);
 
@@ -56,11 +66,7 @@ impl Record {
         if self.0.get(field)?.as_str() == Some("") {
             return None;
         }
-        match self.0.remove(field)? {
-            Value::String(text) => Some(text),
-            Value::Number(number) => Some(number.to_string()),
-            _ => None,
-        }
+        text_of(&self.0.remove(field)?)
     }
 
     /// Take a list of texts. Fails on anything else, because a list that is

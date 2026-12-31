@@ -214,9 +214,11 @@ vpn_record!(
         Ok(VpnService::new(client).create_peer_beside(self, older_ids).await?.id)
     }
 
-    /// With the tunnel addresses and routes that it had.
+    /// With the tunnel addresses and routes that it had. An unknown ID is
+    /// empty, so that the undo of a creation doesn't take this for the new peer.
     async fn recreate(client: &UnifiClient, payload: &Value) -> Result<Option<String>> {
-        VpnService::new(client).recreate_peer(&Self::from_record(payload.clone())?).await
+        let peer = Self::from_record(payload.clone())?;
+        VpnService::new(client).recreate_peer(&peer).await.map(Some)
     }
 
     /// Only from the server it was listed for.

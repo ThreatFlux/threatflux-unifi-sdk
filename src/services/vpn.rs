@@ -9,7 +9,7 @@ use tracing::instrument;
 
 use crate::client::{ApiScope, UnifiClient, path_segment, unreadable, written};
 use crate::error::{Result, UnifiError};
-use crate::models::vpn::{SiteVpn, VpnRecord, WireGuardPeer, WireGuardServer};
+use crate::models::vpn::{SiteVpn, VpnRecord, WireGuardPeer, WireGuardServer, text_of};
 
 /// Service for managing VPN configurations.
 pub struct VpnService<'a> {
@@ -104,9 +104,9 @@ impl<'a> VpnService<'a> {
         let query = [("networkId", server_id.to_string())];
         let mut peers: Vec<Value> =
             self.client.request(Method::GET, ApiScope::SiteV2, &path, &query, None).await?;
-        peers.retain(|peer| match &peer["networkId"] {
-            Value::Null => true,
-            id => id == "" || id == server_id,
+        peers.retain(|peer| {
+            let id = &peer["networkId"];
+            id.is_null() || id == "" || text_of(id).as_deref() == Some(server_id)
         });
         Ok(peers)
     }
@@ -115,22 +115,26 @@ impl<'a> VpnService<'a> {
     /// leaves out isn't taken for an empty one.
     async fn find_peer_record(&self, server_id: &str, id: &str) -> Result<Option<Value>> {
         let records = self.peer_records(server_id).await?;
-        Ok(records.into_iter().find(|record| record["_id"] == id))
+        Ok(records.into_iter().find(|record| text_of(&record["_id"]).as_deref() == Some(id)))
     }
 
     /// Find a peer that was created without a reply by its key and name. None
     /// is returned unless exactly one has both. Those in `older` were there
-    /// before, and the list may show them without the new one.
+    /// before, and the list may show them without the new one. An empty ID in
+    /// it stands for one that can't be recognized, so none is returned then.
     async fn find_created_peer(
         &self,
         peer: &WireGuardPeer,
         older: &BTreeSet<String>,
     ) -> Result<Option<Value>> {
+        if older.contains("") {
+            return Ok(None);
+        }
         let mut records = self.peer_records(peer_server(peer)?).await?;
         records.retain(|record| {
-            record["public_key"] == peer.public_key
-                && record["name"] == peer.name
-                && !record["_id"].as_str().is_some_and(|id| older.contains(id))
+            let [id, name, public_key] = ["_id", "name", "public_key"]
+                .map(|field| text_of(&record[field]).unwrap_or_default());
+            public_key == peer.public_key && name == peer.name && !older.contains(&id)
         });
         Ok(records.pop().filter(|_| records.is_empty()))
     }
@@ -182,9 +186,9 @@ impl<'a> VpnService<'a> {
     }
 
     /// Create a peer that was deleted again, as it was: unlike a new one, it
-    /// gets no tunnel address from its `allowed_ips`. Returns its new ID, if
-    /// that is known.
-    pub(crate) async fn recreate_peer(&self, peer: &WireGuardPeer) -> Result<Option<String>> {
+    /// gets no tunnel address from its `allowed_ips`. Returns its new ID, which
+    /// is empty if it can't be told.
+    pub(crate) async fn recreate_peer(&self, peer: &WireGuardPeer) -> Result<String> {
         // An ID marks a peer that isn't new.
         let mut stored = peer.clone();
         stored.id.get_or_insert_default();
@@ -193,7 +197,7 @@ impl<'a> VpnService<'a> {
             fields.remove("_id");
         }
         let created = self.create_peer_record(peer, record, &mut BTreeSet::new()).await?;
-        Ok(created.and_then(|record| record["_id"].as_str().map(str::to_string)))
+        Ok(created.and_then(|record| text_of(&record["_id"])).unwrap_or_default())
     }
 
     /// Create the record of a peer. Returns the one that the controller made,
@@ -206,14 +210,15 @@ impl<'a> VpnService<'a> {
     ) -> Result<Option<Value>> {
         let server_id = peer_server(peer)?;
         let path = format!("wireguard/{}/users/batch", path_segment(server_id)?);
-        // Without this list, the new peer can't be told from an older one.
-        let listed = self.peer_records(server_id).await.ok();
-        for record in listed.iter().flatten() {
-            older.extend(record["_id"].as_str().map(str::to_string));
+        match self.peer_records(server_id).await {
+            Ok(records) => older
+                .extend(records.iter().map(|record| text_of(&record["_id"]).unwrap_or_default())),
+            // Without this list, the new peer can't be told from an older one.
+            Err(_) => drop(older.insert(String::new())),
         }
         let created: Option<Value> =
             self.client.write_v2(Method::POST, &path, &Value::Array(vec![record])).await?;
-        if created.is_some() || listed.is_none() {
+        if created.is_some() {
             return Ok(created);
         }
         // The peer is made, so a failure to find it is no error.
@@ -269,13 +274,13 @@ impl<'a> VpnService<'a> {
         older: &BTreeSet<String>,
     ) -> Result<()> {
         let record = self.find_created_peer(peer, older).await?;
-        let id = record.as_ref().and_then(|record| record["_id"].as_str()).ok_or_else(|| {
+        let id = record.and_then(|record| text_of(&record["_id"])).ok_or_else(|| {
             UnifiError::NotFound(format!(
                 "the new WireGuard peer {:?} can't be told from the others by its key and name",
                 peer.name
             ))
         })?;
-        self.delete_peer_of(peer_server(peer)?, id).await
+        self.delete_peer_of(peer_server(peer)?, &id).await
     }
 
     /// Delete a peer of the server that it was listed for.
