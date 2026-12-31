@@ -116,7 +116,7 @@ pub(super) async fn sync_networks(run: &mut Run<'_>) -> Result<(References, Vec<
     )?;
     references.add(run.write(&models, found).await?);
 
-    rest.retain(&deletes);
+    run.take_kept(&mut rest, &deletes);
     references.remove(rest.iter().map(|network| &network.id));
     Ok((references, rest))
 }

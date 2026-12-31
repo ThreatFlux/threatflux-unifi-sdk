@@ -4,15 +4,16 @@ use std::process::Command;
 
 /// Run the CLI against a mock server, without the caller's environment.
 async fn run(server: &MockServer, args: &[&str]) -> (bool, String) {
-    run_with(server, &[], args).await
+    let (ok, stdout, stderr) = run_with(server, &[], args).await;
+    (ok, if ok { stdout } else { stderr })
 }
 
-/// The same, with these environment variables.
+/// The same with these environment variables, and with both outputs.
 async fn run_with(
     server: &MockServer,
     variables: &[(&str, &str)],
     args: &[&str],
-) -> (bool, String) {
+) -> (bool, String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_unifi-cli"));
     for variable in ["HOST", "USERNAME", "PASSWORD", "API_KEY", "SITE", "VERIFY_SSL", "TIMEOUT"] {
         command.env_remove(format!("UNIFI_{variable}"));
@@ -20,8 +21,9 @@ async fn run_with(
     command.envs(variables.iter().copied());
     command.args(["--host", &server.base_url()]).args(args);
     let output = tokio::task::spawn_blocking(move || command.output()).await.unwrap().unwrap();
-    let text = if output.status.success() { output.stdout } else { output.stderr };
-    (output.status.success(), String::from_utf8(text).unwrap())
+    let [stdout, stderr] =
+        [output.stdout, output.stderr].map(|text| String::from_utf8(text).unwrap());
+    (output.status.success(), stdout, stderr)
 }
 
 /// Write a config file that no other test uses.
@@ -74,17 +76,54 @@ async fn sync_names_the_changes_made_before_an_error() {
     assert!(!ok && output.contains("before the error: Create Network: New"), "{output}");
 }
 
-#[tokio::test]
-async fn diff_with_prune_lists_deletions() {
+/// A site with the network `Old` and these clients.
+async fn site_with_an_old_network(clients: Value) -> MockServer {
     let server = unifi_os().await;
     let networks = json!([{ "_id": "n1", "name": "Old", "purpose": "corporate" }]);
     reply(&server, GET, format!("{SITE}/rest/networkconf"), envelope(networks)).await;
-    for collection in ["firewallgroup", "firewallrule", "portforward", "user"] {
+    reply(&server, GET, format!("{SITE}/rest/user"), envelope(clients)).await;
+    for collection in ["firewallgroup", "firewallrule", "portforward"] {
         reply(&server, GET, format!("{SITE}/rest/{collection}"), envelope(json!([]))).await;
     }
     reply(&server, GET, format!("{SITE}/stat/sysinfo"), envelope(json!([{ "version": "8.6.9" }])))
         .await;
     reply(&server, GET, format!("{SITE_V2}/trafficrules"), json!([])).await;
+    server
+}
+
+#[tokio::test]
+async fn diff_and_sync_say_why_a_prune_skips_a_network() {
+    // The controller doesn't say which network this client keeps.
+    let record = json!({ "_id": "u1", "mac": "aa:bb:cc:00:00:01", "use_fixedip": true });
+    let server = site_with_an_old_network(json!([record])).await;
+    let path = format!("{SITE}/stat/user/aa:bb:cc:00:00:01");
+    reply(&server, GET, path, envelope(json!([record]))).await;
+    let deletion = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::DELETE);
+            then.status(200).json_body(envelope(json!([])));
+        })
+        .await;
+    let content =
+        json!({ "unifi": { "host": server.base_url(), "username": "u", "password": "p" } });
+    let config = config_file("skipped", &content);
+    let path = config.to_str().unwrap();
+    let warning = "warning: Network \"Old\" not deleted: the controller doesn't say which network";
+    for (command, stdout) in [("diff", ""), ("sync", "0 changes (dry_run=false)\n")] {
+        let args = [command, "--prune", "--config", path];
+        let (ok, output, warnings) = run_with(&server, &[], &args).await;
+        assert!(ok && output == stdout, "{output} {warnings}");
+        assert!(warnings.contains(warning), "{warnings}");
+        let (ok, output, warnings) = run_with(&server, &[], &[command, "--config", path]).await;
+        assert!(ok && output == stdout && warnings.is_empty(), "{output} {warnings}");
+    }
+    std::fs::remove_file(&config).unwrap();
+    assert_eq!(deletion.calls_async().await, 0);
+}
+
+#[tokio::test]
+async fn diff_with_prune_lists_deletions() {
+    let server = site_with_an_old_network(json!([])).await;
     let content =
         json!({ "unifi": { "host": server.base_url(), "username": "u", "password": "p" } });
     let config = config_file("diff", &content);
@@ -131,7 +170,7 @@ async fn an_empty_verify_ssl_variable_counts_as_unset() {
     // The export says which connection settings it was made with.
     let export = ["--api-key", "k", "export"];
     for (value, verified) in [("", true), (" ", true), ("true", true), ("false", false)] {
-        let (ok, output) = run_with(&server, &[("UNIFI_VERIFY_SSL", value)], &export).await;
+        let (ok, output, _) = run_with(&server, &[("UNIFI_VERIFY_SSL", value)], &export).await;
         assert!(ok && output.contains(&format!("verify_ssl: {verified}")), "{value:?}: {output}");
     }
     let (ok, output) = run(&server, &export).await;

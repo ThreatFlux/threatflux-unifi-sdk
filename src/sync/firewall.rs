@@ -50,7 +50,7 @@ async fn sync_firewall_groups(run: &mut Run<'_>) -> Result<(References, Vec<Fire
     )?;
     references.add(run.write(&models, found).await?);
 
-    rest.retain(&deletes);
+    run.take_kept(&mut rest, &deletes);
     references.remove(rest.iter().map(|group| &group.id));
     Ok((references, rest))
 }

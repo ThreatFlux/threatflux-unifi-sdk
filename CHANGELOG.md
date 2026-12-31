@@ -27,6 +27,9 @@ This file records changes that need more context than a commit subject.
   later change fails, so that they can be rolled back.
 - `sync::export_with_warnings` returns what an export leaves out, and
   `unifi-cli export` prints it on standard error.
+- `SyncReport::warnings` names each record that a prune leaves in place although
+  the file doesn't have it, and says why. `unifi-cli diff --prune` and
+  `sync --prune` print them on standard error.
 - `dhcp.dns` in a config file takes up to four servers.
 - `UnifiClient::connect_with_api_key` signs in with an `X-API-KEY` header
   instead of a session. It needs HTTPS, except on this computer. Username and
@@ -40,7 +43,7 @@ This file records changes that need more context than a commit subject.
 
 - **Breaking:** `UnifiConnectionConfig` has `api_key`, `WireGuardClientConfig`
   defaults to enabled, and `DnsRecordConfig` has `priority`, `weight` and
-  `port`. Add them to struct literals.
+  `port`. `SyncReport` has `warnings`. Add them to struct literals.
 - `unifi-cli --verify-ssl` also takes a value, as in `--verify-ssl=false`, and is
   on by default with an API key. An empty `UNIFI_VERIFY_SSL`, `UNIFI_SITE` or
   other text variable counts as unset. `vpn wireguard add-client` finds the only

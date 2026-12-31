@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
-use tracing::warn;
 
 use crate::client::UnifiClient;
 use crate::config::convert::{checked_mac, is_same_mac, normal_mac};
@@ -55,11 +54,16 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, known: &References
         if deletes(&reservation) {
             release_reservation(run, reservation).await?;
         } else {
+            run.warn_kept(&reservation, PROTECTED_CLIENT);
             spare_network(run, &reservation).await?;
         }
     }
     Ok(())
 }
+
+const PROTECTED_CLIENT: &str = "the controller marks the client as not deletable";
+
+const PARTLY_TOLD: &str = "the controller sends only a part of it";
 
 /// What the controller has.
 #[derive(Default)]
@@ -209,6 +213,7 @@ async fn release_reservation(run: &mut Run<'_>, reservation: DhcpReservation) ->
     let records = clients.find_to_change(&reservation.mac_address).await?;
     note_client(run, reservation.name(), &records);
     if records.iter().any(is_protected) {
+        run.warn_kept(&reservation, PROTECTED_CLIENT);
         spare_networks(run, &reservation, &records);
         return Ok(());
     }
@@ -220,13 +225,14 @@ async fn release_reservation(run: &mut Run<'_>, reservation: DhcpReservation) ->
         // Only a record that says so shows that someone else released it since
         // the list was read. Others may just leave a part of it out.
         if known["use_fixedip"] != false {
+            run.warn_kept(&released, PARTLY_TOLD);
             spare_networks(run, &released, &records);
         }
         return Ok(());
     };
     let id = client_id(record)?;
     if let Err(error) = check_undoable(run, &released, &known) {
-        warn!("Kept a reservation that the config doesn't have: {error}");
+        run.warn_kept(&released, &error.to_string());
         spare_networks(run, &released, &records);
         return Ok(());
     }
@@ -298,16 +304,25 @@ fn compare_with_seen(run: &Run<'_>, existing: &mut Existing) {
 /// The list and the lookup may each have a part of it, or differ, so all
 /// networks that either names are kept if either shows a reason. A reason from
 /// an earlier read holds until a record says that there is no reservation.
-pub(super) async fn spare_unreserved_clients(run: &mut Run<'_>) -> Result<()> {
+///
+/// Without `look_up`, no network is pruned anyway. Then the list tells whether
+/// to warn that a reservation stays.
+pub(super) async fn spare_unreserved_clients(run: &mut Run<'_>, look_up: bool) -> Result<()> {
     let clients = ClientService::new(run.client);
     for listed in std::mem::take(&mut run.unreserved_clients) {
         let mac = mac_of(&listed).unwrap_or_default();
-        let mut records = if mac.is_empty() { Vec::new() } else { clients.look_up(&mac).await? };
+        let mut records =
+            if look_up && !mac.is_empty() { clients.look_up(&mac).await? } else { Vec::new() };
         records.push(listed);
         note_client(run, mac.clone(), &records);
         let seen = &run.seen.clients[&mac];
         let is_released = || records.iter().any(|record| record["use_fixedip"] == false);
-        if seen.is_protected || may_be_reserved(&records) || (seen.is_reserved && !is_released()) {
+        let is_reserved = may_be_reserved(&records) || (seen.is_reserved && !is_released());
+        let is_spared = seen.is_protected || is_reserved;
+        if is_reserved {
+            run.warn_kept(&DhcpReservation::new(&mac, ""), PARTLY_TOLD);
+        }
+        if is_spared {
             let named = records.iter().filter_map(known_network).collect();
             spare_networks_of(run, &mac, named);
         }

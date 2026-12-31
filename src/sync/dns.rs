@@ -59,7 +59,7 @@ pub(super) async fn sync_dns(run: &mut Run<'_>) -> Result<()> {
     )?;
     run.write(&models, found).await?;
 
-    rest.retain(&deletes);
+    run.take_kept(&mut rest, &deletes);
     run.prune(rest).await?;
     sync_dns_settings(run, dns).await
 }

@@ -358,7 +358,7 @@ async fn an_undo_spares_a_peer_that_it_created_again() {
         RollbackAction::Upsert { resource, payload: phone("old") },
     ];
     let client = connect(&site.server).await;
-    SyncReport { changes: vec![], rollback }.rollback(&client).await.unwrap_err();
+    SyncReport { rollback, ..SyncReport::default() }.rollback(&client).await.unwrap_err();
     let writes = site.writes();
     assert_eq!(writes.len(), 1, "{writes:?}");
     assert_eq!(writes[0].0, "POST wireguard/silent/users/batch");
@@ -373,7 +373,7 @@ async fn an_undo_refuses_the_id_of_an_older_peer() {
                               "name": "Phone", "public_key": "k" });
         let resource = ResourceKind::WireGuardPeer;
         let rollback = vec![RollbackAction::DeleteCreated { resource, payload }];
-        let undone = SyncReport { changes: vec![], rollback }.rollback(&client).await;
+        let undone = SyncReport { rollback, ..SyncReport::default() }.rollback(&client).await;
         assert_eq!(undone.is_ok(), id == "new", "{undone:?}");
         assert_eq!(site.writes(), writes);
     }

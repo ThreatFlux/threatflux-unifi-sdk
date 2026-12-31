@@ -24,7 +24,14 @@ fn updated_vpn<T: VpnRecord>(desired: &T, current: &T, unmanaged: &[&str]) -> Re
 
 /// Adds a new server to `networks`.
 pub(super) async fn sync_wireguard(run: &mut Run<'_>, networks: &mut References) -> Result<()> {
-    let Some(wireguard) = run.config.vpn.as_ref().and_then(|vpn| vpn.wireguard.as_ref()) else {
+    let Some(vpn) = &run.config.vpn else {
+        return Ok(());
+    };
+    let Some(wireguard) = &vpn.wireguard else {
+        if run.options.prune {
+            let servers = VpnService::new(run.client).list_wireguard_servers().await?;
+            warn_kept_servers(run, &servers);
+        }
         return Ok(());
     };
     let server_id = sync_wireguard_server(run, wireguard, networks).await?;
@@ -72,7 +79,7 @@ pub(super) async fn sync_site_vpns(
     )?;
     networks.add(run.write(&models, found).await?);
 
-    rest.retain(&deletes);
+    run.take_kept(&mut rest, &deletes);
     networks.remove(rest.iter().map(|vpn| &vpn.id));
     Ok(rest)
 }
@@ -120,6 +127,15 @@ pub(super) fn server_named<'a>(
     Ok(server)
 }
 
+fn warn_kept_servers<'a>(
+    run: &mut Run<'_>,
+    servers: impl IntoIterator<Item = &'a WireGuardServer>,
+) {
+    for server in servers {
+        run.warn_kept(server, "sync doesn't delete WireGuard servers");
+    }
+}
+
 /// Returns the server's ID, which a plan that only creates it doesn't have.
 async fn sync_wireguard_server(
     run: &mut Run<'_>,
@@ -129,7 +145,9 @@ async fn sync_wireguard_server(
     let desired = wireguard.to_server();
     desired.to_record()?;
     let existing = VpnService::new(run.client).list_wireguard_servers().await?;
-    let Some(current) = server_named(&existing, &desired.name)? else {
+    let current = server_named(&existing, &desired.name)?;
+    warn_kept_servers(run, existing.iter().filter(|server| server.name != desired.name));
+    let Some(current) = current else {
         let created = run.create(&desired).await?;
         let id = created.as_ref().and_then(|(id, _)| id.clone());
         networks.add(created);

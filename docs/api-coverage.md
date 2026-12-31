@@ -147,6 +147,8 @@ WAN and VPN client networks, records that the controller marks as not deletable,
 and OpenVPN site-to-site VPNs, which an undo could not create again, are never
 pruned either. A network or firewall group stays as long as a record that isn't
 pruned refers to it, also if the file doesn't mention that reference.
+`SyncReport::warnings` names each record that a prune leaves in place although
+its section of the file doesn't have it, with the reason.
 
 `sync::diff` performs controller reads and computes changes without writes. To
 plan a prune too, use `sync::apply` with `dry_run` and `prune`.

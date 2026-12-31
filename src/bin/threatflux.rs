@@ -45,12 +45,21 @@ fn print_json(value: &impl Serialize) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Print what was left out or left in place on standard error.
+fn print_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+}
+
 async fn handle_sync(args: SyncArgs) -> anyhow::Result<()> {
     let config = load_config(&args.config)?;
     let client = config.unifi.connect().await?;
     let options = SyncOptions { dry_run: args.dry_run, prune: args.prune };
     let mut report = SyncReport::default();
-    if let Err(error) = apply_into(&client, &config, options, &mut report).await {
+    let result = apply_into(&client, &config, options, &mut report).await;
+    print_warnings(&report.warnings);
+    if let Err(error) = result {
         // These stay in place, so say what they are.
         for change in &report.changes {
             eprintln!(
@@ -72,6 +81,7 @@ async fn handle_diff(args: SyncArgs) -> anyhow::Result<()> {
     let client = config.unifi.connect().await?;
     let options = SyncOptions { dry_run: true, prune: args.prune };
     let plan = apply(&client, &config, options).await?;
+    print_warnings(&plan.warnings);
     for change in plan.changes {
         println!("{:?} {:?}: {}", change.action, change.resource, change.name);
     }
@@ -82,9 +92,7 @@ async fn handle_diff(args: SyncArgs) -> anyhow::Result<()> {
 async fn handle_export(connection: &ConnectionArgs, args: ExportArgs) -> anyhow::Result<()> {
     let client = connection.connect().await?;
     let (export, warnings) = export_with_warnings(&client).await?;
-    for warning in warnings {
-        eprintln!("warning: {warning}");
-    }
+    print_warnings(&warnings);
     match args.format.as_str() {
         "json" => print_json(&export)?,
         _ => println!("{}", serde_saphyr::to_string(&export)?),

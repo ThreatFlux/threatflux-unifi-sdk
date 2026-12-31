@@ -10,6 +10,7 @@ mod pairing;
 mod records;
 mod references;
 mod rollback;
+mod skipped;
 mod spelling;
 mod vpn;
 
@@ -35,6 +36,7 @@ use self::networks::sync_networks;
 use self::pairing::Found;
 use self::records::Record;
 use self::rollback::{collect_references, undo, undo_payload};
+use self::skipped::{IN_USE, UNKNOWN_NETWORK, deletable};
 use self::vpn::{sync_site_vpns, sync_wireguard};
 
 /// Sync action types.
@@ -150,10 +152,15 @@ impl fmt::Debug for RollbackAction {
 /// After an apply, `changes` holds only what the controller confirmed.
 /// `rollback` also covers a change whose reply couldn't be read, because the
 /// controller may have made it.
+///
+/// `warnings` has a line for each record that a prune leaves in place although
+/// its section of the config doesn't have it, with the reason. If there is one,
+/// the site still differs from the config, even without any changes.
 #[derive(Debug, Default)]
 pub struct SyncReport {
     pub changes: Vec<SyncChange>,
     pub rollback: Vec<RollbackAction>,
+    pub warnings: Vec<String>,
 }
 
 impl SyncReport {
@@ -254,9 +261,8 @@ async fn apply_all(
     sync_client_groups(run).await?;
     sync_blocked_clients(run).await?;
     // Last, because records changed above may have referred to them.
-    if run.may_prune_unused(&old_networks) {
-        spare_unreserved_clients(run).await?;
-    }
+    let look_up = run.may_prune_unused(&old_networks);
+    spare_unreserved_clients(run, look_up).await?;
     run.prune_unused(old_groups).await?;
     run.prune_unused(old_site_vpns).await?;
     run.prune_networks(old_networks).await
@@ -311,7 +317,7 @@ impl Run<'_> {
         records: &mut Vec<T>,
         may_delete: impl Fn(&T) -> bool,
     ) -> Result<()> {
-        for record in records.extract_if(.., |record| !may_delete(record)) {
+        for record in self.take_kept(records, may_delete) {
             collect_references(record.to_stored()?, &mut self.in_use);
         }
         Ok(())
@@ -334,13 +340,19 @@ impl Run<'_> {
 
     /// Prune records that others can refer to, except those still in use.
     async fn prune_unused<T: Record>(&mut self, mut records: Vec<T>) -> Result<()> {
-        records.retain(|record| record.id().is_none_or(|id| !self.in_use.contains(&id)));
+        let is_used = |record: &mut T| record.id().is_some_and(|id| self.in_use.contains(&id));
+        let used: Vec<_> = records.extract_if(.., is_used).collect();
+        for record in &used {
+            self.warn_kept(record, IN_USE);
+        }
         self.prune(records).await
     }
 
     async fn prune_networks(&mut self, records: Vec<Network>) -> Result<()> {
         if self.has_unknown_network && self.may_prune_unused(&records) {
-            warn!("Pruned no network: the controller doesn't say which one a client keeps");
+            for network in &records {
+                self.warn_kept(network, UNKNOWN_NETWORK);
+            }
             return Ok(());
         }
         self.prune_unused(records).await
@@ -376,11 +388,12 @@ impl Run<'_> {
     /// Plan the deletion of records that the config doesn't have, or delete
     /// them. Does nothing without the prune option, and never touches a record
     /// that is not [`deletable`].
-    async fn prune<T: Record>(&mut self, records: Vec<T>) -> Result<()> {
+    async fn prune<T: Record>(&mut self, mut records: Vec<T>) -> Result<()> {
         if !self.options.prune {
             return Ok(());
         }
-        for current in records.into_iter().filter(deletable) {
+        self.take_kept(&mut records, |record| deletable(record) && record.id().is_some());
+        for current in records {
             if let Some(id) = current.id() {
                 let undo =
                     RollbackAction::Upsert { resource: T::KIND, payload: current.to_stored()? };
@@ -472,14 +485,4 @@ fn list_if_wanted<T>(records: Result<Vec<T>>, wanted: bool) -> Result<Vec<T>> {
         Err(UnifiError::NotFound(_)) if !wanted => Ok(Vec::new()),
         records => records,
     }
-}
-
-/// Whether a prune may delete a record. The controller marks those that it
-/// needs itself, and an undo could not bring back one that can't be created.
-fn deletable<T: Record>(record: &T) -> bool {
-    if record.check_new().is_err() {
-        return false;
-    }
-    let record = serde_json::to_value(record).unwrap_or_default();
-    record["attr_no_delete"] != true && record["extra"]["attr_no_delete"] != true
 }

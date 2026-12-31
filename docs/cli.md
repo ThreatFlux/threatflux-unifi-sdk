@@ -82,6 +82,14 @@ unifi-cli sync --config config/unifi.example.yaml --dry-run
 ```
 
 `diff --prune` and `sync --dry-run --prune` also list what a prune would delete.
+With `--prune`, `diff` and `sync` print a warning on standard error for each
+record that the file leaves out and that stays all the same, with the reason. A
+plan without changes but with warnings doesn't mean that the site matches the
+file:
+
+```text
+warning: Network "Old lab" not deleted: a client or another record that stays uses it
+```
 
 After reviewing the plan, omit `--dry-run` to apply it:
 
