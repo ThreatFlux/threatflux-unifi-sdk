@@ -237,8 +237,8 @@ async fn apply_all(
         config,
         options,
         report,
+        in_use: seen.in_use.clone(),
         seen,
-        in_use: HashSet::new(),
         has_unknown_network: false,
         unreserved_clients: Vec::new(),
     };
@@ -247,6 +247,8 @@ async fn apply_all(
     let old_site_vpns = sync_site_vpns(run, &mut networks).await?;
     sync_wireguard(run, &mut networks).await?;
     let old_groups = sync_firewall(run, &networks).await?;
+    // The networks of clients are left out, because a client may move.
+    run.seen.in_use.clone_from(&run.in_use);
     sync_dhcp_reservations(run, &networks).await?;
     sync_dns(run).await?;
     sync_client_groups(run).await?;
@@ -264,12 +266,21 @@ async fn apply_all(
 /// may have only a part of it.
 #[derive(Default)]
 struct Seen {
-    /// The networks of clients that had a reservation, by MAC address.
-    client_networks: HashMap<String, HashSet<String>>,
+    /// IDs that records other than clients refer to.
+    in_use: HashSet<String>,
+    /// The clients that had a reservation or a part of one, or were protected,
+    /// by MAC address.
+    clients: HashMap<String, SeenClient>,
     /// The WireGuard peers that any list so far had, because one may lag behind
     /// another. A new peer whose ID is unknown is told from them by not being
     /// in here. An empty ID stands for a peer that was listed without one.
     peer_ids: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct SeenClient {
+    networks: HashSet<String>,
+    is_protected: bool,
 }
 
 /// One pass over all sections, which plans the changes or makes them.

@@ -209,21 +209,52 @@ async fn a_reservation_that_is_later_told_in_part_is_not_taken_for_released() {
         let site = site_with_changing_list(&part, 9, &part, &part).await;
         prunes(site, part.get("network_id").is_some(), &case).await;
     }
-    // The client may be missing altogether.
-    let other = json!({ "_id": "u2", "mac": "aa:bb:cc:00:00:02" });
-    for reads in 1..=2 {
-        let site = site_with_changing_list(&reserved(), reads, &other, &json!(null)).await;
-        prunes(site, true, "missing").await;
+}
+
+/// What the plan read holds in the sync itself, whatever that leaves out.
+#[tokio::test]
+async fn a_client_that_only_the_plan_saw_keeps_its_network() {
+    let missing = json!({ "_id": "u2", "mac": "aa:bb:cc:00:00:02" });
+    let bare = without(reserved(), &["use_fixedip", "fixed_ip", "network_id"]);
+    let marked = with(unreserved(), &json!({ "attr_no_delete": true }));
+    let nowhere = |client: Value| without(client, &["network_id"]);
+    for (first, unused) in [
+        (reserved(), true),
+        (without(reserved(), &["fixed_ip"]), true),
+        (without(reserved(), &["use_fixedip"]), true),
+        (protected(), true),
+        (marked.clone(), true),
+        (nowhere(reserved()), false),
+        (without(reserved(), &["fixed_ip", "network_id"]), false),
+        (nowhere(marked), false),
+    ] {
+        for (later, found) in [(&missing, &json!(null)), (&bare, &json!(null)), (&bare, &bare)] {
+            // A reservation that the plan releases is read twice for that.
+            let site = site_with_changing_list(&first, 1, later, found).await;
+            let client = connect(&site.server).await;
+            apply(&client, &load(json!({})).unwrap(), PRUNE).await.unwrap();
+            let paths: Vec<_> = site.writes().into_iter().map(|(path, _)| path).collect();
+            let expected = if unused { vec!["DELETE rest/networkconf/unused"] } else { vec![] };
+            assert_eq!(paths, expected, "{first} {later} {found}");
+        }
     }
+    // The mark of a reservation holds too.
+    let site = site_with_changing_list(&protected(), 1, &reserved(), &reserved()).await;
+    let client = connect(&site.server).await;
+    apply(&client, &load(json!({})).unwrap(), PRUNE).await.unwrap();
+    let paths: Vec<_> = site.writes().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(paths, ["DELETE rest/networkconf/unused"]);
 }
 
 #[tokio::test]
 async fn a_reservation_that_was_released_meanwhile_keeps_no_network() {
-    let site = site_with_changing_list(&reserved(), 1, &unreserved(), &unreserved()).await;
-    let client = connect(&site.server).await;
-    apply(&client, &load(json!({})).unwrap(), PRUNE).await.unwrap();
-    let paths: Vec<_> = site.writes().into_iter().map(|(path, _)| path).collect();
-    assert_eq!(paths, ["DELETE rest/networkconf/kept", "DELETE rest/networkconf/unused"]);
+    for first in [reserved(), without(reserved(), &["fixed_ip"])] {
+        let site = site_with_changing_list(&first, 1, &unreserved(), &unreserved()).await;
+        let client = connect(&site.server).await;
+        apply(&client, &load(json!({})).unwrap(), PRUNE).await.unwrap();
+        let paths: Vec<_> = site.writes().into_iter().map(|(path, _)| path).collect();
+        assert_eq!(paths, ["DELETE rest/networkconf/kept", "DELETE rest/networkconf/unused"]);
+    }
 }
 
 #[tokio::test]
@@ -253,4 +284,37 @@ async fn an_export_has_the_reservation_that_the_list_tells_in_part() {
         let (config, _) = export_with_warnings(&connect(&site.server).await).await.unwrap();
         assert!(config.dhcp_reservations.is_empty(), "{listed} {found}");
     }
+}
+
+#[tokio::test]
+async fn a_rule_that_only_the_plan_saw_keeps_what_it_refers_to() {
+    let network = |id: &str| json!({ "_id": id, "name": id, "purpose": "corporate" });
+    let group = |id: &str| {
+        json!({ "_id": id, "name": id, "group_type": "address-group",
+                "group_members": ["192.0.2.1"] })
+    };
+    let site = Site::new(json!({
+        "networkconf": [network("kept"), network("unused")],
+        "firewallgroup": [group("kept-group"), group("unused-group")],
+        "firewallrule": null
+    }))
+    .await;
+    let rules = json!([rule(json!({ "_id": "r", "name": "r", "attr_no_delete": true,
+        "src_firewallgroup_ids": ["kept-group"],
+        "dst_networkconf_id": "kept", "dst_networkconf_type": "NETv4" }))]);
+    let reads = AtomicUsize::new(0);
+    site.server
+        .mock_async(move |when, then| {
+            when.method(GET).path(format!("{SITE}/rest/firewallrule"));
+            then.respond_with(move |_| {
+                let is_first = reads.fetch_add(1, Ordering::SeqCst) == 0;
+                let list = envelope(if is_first { rules.clone() } else { json!([]) });
+                HttpMockResponse::builder().status(200).body(list.to_string()).build()
+            });
+        })
+        .await;
+    let client = connect(&site.server).await;
+    apply(&client, &load(json!({})).unwrap(), PRUNE).await.unwrap();
+    let paths: Vec<_> = site.writes().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(paths, ["DELETE rest/firewallgroup/unused-group", "DELETE rest/networkconf/unused"]);
 }

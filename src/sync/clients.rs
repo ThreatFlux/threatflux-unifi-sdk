@@ -18,17 +18,17 @@ use super::pairing::{Fit, Found, match_records};
 use super::records::Record;
 use super::references::References;
 use super::rollback::collect_references;
-use super::{ResourceKind, RollbackAction, Run, SyncAction, change, record_change};
+use super::{ResourceKind, RollbackAction, Run, SeenClient, SyncAction, change, record_change};
 
 pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, known: &References) -> Result<()> {
     let reservations = &run.config.dhcp_reservations;
     if reservations.is_empty() && !run.options.prune {
         return Ok(());
     }
-    let existing = existing_reservations(run.client).await?;
+    let mut existing = existing_reservations(run.client).await?;
+    compare_with_seen(run, &mut existing);
     let models = reservation_models(reservations, known)?;
     existing.check_shared(&models, run.options.prune)?;
-    remember_networks(run, &existing);
     let Existing { reservations: existing, protected, mut unreserved, .. } = existing;
     unreserved.retain(|record| {
         let has_mac = |mac: &str| record["mac"].as_str().is_some_and(|it| is_same_mac(it, mac));
@@ -99,7 +99,7 @@ async fn existing_reservations(client: &UnifiClient) -> Result<Existing> {
             existing.unreserved.push(record);
             continue;
         }
-        let is_protected = record["attr_no_delete"] == true;
+        let is_protected = is_protected(&record);
         let reservation: DhcpReservation = serde_json::from_value(record)?;
         if is_protected {
             existing.protected.insert(reservation.name());
@@ -164,6 +164,11 @@ async fn change_client(
     if desired.network_id.is_none() {
         // Sent although it stays the same, so that it is the one spared.
         desired.network_id = known_network(&known);
+        if desired.network_id.is_none()
+            && let Some(seen) = run.seen.clients.get(&desired.name())
+        {
+            run.in_use.extend(seen.networks.iter().cloned());
+        }
     }
     let undo = previous_fields(&desired, &known);
     write_reservation(run, action, &desired, Some(id), Some(undo)).await
@@ -177,7 +182,7 @@ async fn change_client(
 async fn release_reservation(run: &mut Run<'_>, reservation: DhcpReservation) -> Result<()> {
     let clients = ClientService::new(run.client);
     let records = clients.find_to_change(&reservation.mac_address).await?;
-    if records.iter().any(|record| record["attr_no_delete"] == true) {
+    if records.iter().any(is_protected) {
         spare_networks(run, &reservation, &records);
         return Ok(());
     }
@@ -214,31 +219,55 @@ async fn spare_network(run: &mut Run<'_>, reservation: &DhcpReservation) -> Resu
 /// The records may name a network that the list left out or didn't have yet.
 fn spare_networks(run: &mut Run<'_>, reservation: &DhcpReservation, records: &[Value]) {
     let listed = reservation.network_id.clone().filter(|id| !id.is_empty());
-    let named = listed.into_iter().chain(records.iter().filter_map(known_network));
-    spare_networks_of(run, &reservation.name(), named.collect());
+    let named = listed.into_iter().chain(records.iter().filter_map(known_network)).collect();
+    let is_protected = records.iter().any(is_protected);
+    spare_networks_of(run, reservation.name(), SeenClient { networks: named, is_protected });
 }
 
-/// Keep the networks of a client that are `named`, or else those it was seen in
+/// Keep the networks that a client is in now, or else those it was seen in
 /// before.
-fn spare_networks_of(run: &mut Run<'_>, mac: &str, mut named: HashSet<String>) {
-    if named.is_empty() {
-        named = run.seen.client_networks.get(mac).cloned().unwrap_or_default();
-    }
-    run.has_unknown_network |= named.is_empty();
-    run.in_use.extend(named);
+fn spare_networks_of(run: &mut Run<'_>, mac: String, client: SeenClient) {
+    let now = client.networks.clone();
+    let seen = note_client(run, mac, client);
+    let networks = if now.is_empty() { seen.networks.clone() } else { now };
+    run.has_unknown_network |= networks.is_empty();
+    run.in_use.extend(networks);
 }
 
-/// Note the networks of the listed reservations, and keep those of clients that
-/// had one before and are now missing in the list.
-fn remember_networks(run: &mut Run<'_>, existing: &Existing) {
-    for (mac, networks) in &run.seen.client_networks {
+fn note_client<'a>(run: &'a mut Run<'_>, mac: String, client: SeenClient) -> &'a SeenClient {
+    let seen = run.seen.clients.entry(mac).or_default();
+    seen.networks.extend(client.networks);
+    seen.is_protected |= client.is_protected;
+    seen
+}
+
+/// Carry over what an earlier read told about clients, and note what the list
+/// tells now.
+///
+/// A client that had a reservation and isn't listed any more may still have it,
+/// so it is looked up like one without a full reservation.
+fn compare_with_seen(run: &mut Run<'_>, existing: &mut Existing) {
+    for (mac, seen) in &run.seen.clients {
+        if seen.is_protected {
+            existing.protected.insert(mac.clone());
+        }
         if !existing.macs.contains(mac) {
-            run.in_use.extend(networks.iter().cloned());
+            existing.unreserved.push(json!({ "mac": mac }));
         }
     }
     for reservation in &existing.reservations {
-        if let Some(network) = reservation.network_id.clone().filter(|id| !id.is_empty()) {
-            run.seen.client_networks.entry(reservation.name()).or_default().insert(network);
+        let mac = reservation.name();
+        let networks = reservation.network_id.clone().filter(|id| !id.is_empty());
+        let is_protected = existing.protected.contains(&mac);
+        let client = SeenClient { networks: networks.into_iter().collect(), is_protected };
+        note_client(run, mac, client);
+    }
+    for record in &existing.unreserved {
+        let is_protected = is_protected(record);
+        if is_protected || may_be_reserved(std::slice::from_ref(record)) {
+            let networks = known_network(record).into_iter().collect();
+            let mac = mac_of(record).unwrap_or_default();
+            note_client(run, mac, SeenClient { networks, is_protected });
         }
     }
 }
@@ -247,21 +276,28 @@ fn remember_networks(run: &mut Run<'_>, existing: &Existing) {
 /// reservation that the list didn't tell.
 ///
 /// The list and the lookup may each have a part of it, or differ, so all
-/// networks that either names are kept if either shows a reason.
+/// networks that either names are kept if either shows a reason. A reason from
+/// an earlier read holds until a record says that there is no reservation.
 pub(super) async fn spare_unreserved_clients(run: &mut Run<'_>) -> Result<()> {
     let clients = ClientService::new(run.client);
     for listed in std::mem::take(&mut run.unreserved_clients) {
-        let mut records = match listed["mac"].as_str() {
-            Some(mac) => clients.look_up(mac).await?,
-            None => Vec::new(),
-        };
+        let mac = mac_of(&listed).unwrap_or_default();
+        let mut records = if mac.is_empty() { Vec::new() } else { clients.look_up(&mac).await? };
         records.push(listed);
-        if may_be_reserved(&records) || records.iter().any(|it| it["attr_no_delete"] == true) {
-            let mac = mac_of(&records[records.len() - 1]).unwrap_or_default();
-            spare_networks_of(run, &mac, records.iter().filter_map(known_network).collect());
+        let seen = run.seen.clients.get(&mac);
+        let is_protected =
+            records.iter().any(is_protected) || seen.is_some_and(|seen| seen.is_protected);
+        let is_released = || records.iter().any(|record| record["use_fixedip"] == false);
+        if is_protected || may_be_reserved(&records) || (seen.is_some() && !is_released()) {
+            let networks = records.iter().filter_map(known_network).collect();
+            spare_networks_of(run, mac, SeenClient { networks, is_protected });
         }
     }
     Ok(())
+}
+
+fn is_protected(client: &Value) -> bool {
+    client["attr_no_delete"] == true
 }
 
 /// Whether the records of a client show a reservation or a part of one. An
