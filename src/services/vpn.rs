@@ -1,5 +1,6 @@
 //! VPN management service.
 
+use std::collections::BTreeSet;
 use std::net::Ipv6Addr;
 
 use reqwest::Method;
@@ -123,13 +124,13 @@ impl<'a> VpnService<'a> {
     async fn find_created_peer(
         &self,
         peer: &WireGuardPeer,
-        older: &[String],
+        older: &BTreeSet<String>,
     ) -> Result<Option<Value>> {
         let mut records = self.peer_records(peer_server(peer)?).await?;
         records.retain(|record| {
             record["public_key"] == peer.public_key
                 && record["name"] == peer.name
-                && !older.iter().any(|id| record["_id"] == *id)
+                && !record["_id"].as_str().is_some_and(|id| older.contains(id))
         });
         Ok(records.pop().filter(|_| records.is_empty()))
     }
@@ -166,7 +167,17 @@ impl<'a> VpnService<'a> {
     /// and it can't be found in the server's list.
     #[instrument(skip(self, peer))]
     pub async fn create_wireguard_peer(&self, peer: &WireGuardPeer) -> Result<WireGuardPeer> {
-        let record = self.create_peer_record(peer, peer.to_record()?).await?;
+        self.create_peer_beside(peer, &mut BTreeSet::new()).await
+    }
+
+    /// Create a peer beside the `older` ones, whose IDs are never taken for the
+    /// new one's. Those that the server lists before the creation are added.
+    pub(crate) async fn create_peer_beside(
+        &self,
+        peer: &WireGuardPeer,
+        older: &mut BTreeSet<String>,
+    ) -> Result<WireGuardPeer> {
+        let record = self.create_peer_record(peer, peer.to_record()?, older).await?;
         stored_peer(peer, record)
     }
 
@@ -181,7 +192,7 @@ impl<'a> VpnService<'a> {
         if let Some(fields) = record.as_object_mut() {
             fields.remove("_id");
         }
-        let created = self.create_peer_record(peer, record).await?;
+        let created = self.create_peer_record(peer, record, &mut BTreeSet::new()).await?;
         Ok(created.and_then(|record| record["_id"].as_str().map(str::to_string)))
     }
 
@@ -191,23 +202,22 @@ impl<'a> VpnService<'a> {
         &self,
         peer: &WireGuardPeer,
         record: Value,
+        older: &mut BTreeSet<String>,
     ) -> Result<Option<Value>> {
         let server_id = peer_server(peer)?;
         let path = format!("wireguard/{}/users/batch", path_segment(server_id)?);
         // Without this list, the new peer can't be told from an older one.
-        let older = self.peer_records(server_id).await.ok();
+        let listed = self.peer_records(server_id).await.ok();
+        for record in listed.iter().flatten() {
+            older.extend(record["_id"].as_str().map(str::to_string));
+        }
         let created: Option<Value> =
             self.client.write_v2(Method::POST, &path, &Value::Array(vec![record])).await?;
-        Ok(match (created, older) {
-            (Some(record), _) => Some(record),
-            // The peer is made, so a failure to find it is no error.
-            (None, Some(older)) => {
-                let ids = older.iter().filter_map(|record| record["_id"].as_str());
-                let ids: Vec<String> = ids.map(str::to_string).collect();
-                self.find_created_peer(peer, &ids).await.ok().flatten()
-            }
-            (None, None) => None,
-        })
+        if created.is_some() || listed.is_none() {
+            return Ok(created);
+        }
+        // The peer is made, so a failure to find it is no error.
+        Ok(self.find_created_peer(peer, older).await.ok().flatten())
     }
 
     /// Update a WireGuard peer.
@@ -256,7 +266,7 @@ impl<'a> VpnService<'a> {
     pub(crate) async fn delete_created_peer(
         &self,
         peer: &WireGuardPeer,
-        older: &[String],
+        older: &BTreeSet<String>,
     ) -> Result<()> {
         let record = self.find_created_peer(peer, older).await?;
         let id = record.as_ref().and_then(|record| record["_id"].as_str()).ok_or_else(|| {

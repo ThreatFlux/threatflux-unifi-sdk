@@ -1,5 +1,7 @@
 //! How each kind of record is written, for a sync and for undoing one.
 
+use std::collections::BTreeSet;
+
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -53,6 +55,16 @@ pub(super) trait Record: Serialize + DeserializeOwned + Send + Sync {
     /// Create this record and return its ID.
     fn create(&self, client: &UnifiClient) -> impl Future<Output = Result<Option<String>>> + Send;
 
+    /// Create this record beside those in `older_ids`, which must not be taken
+    /// for it. Those that are seen before the creation are added.
+    fn create_beside(
+        &self,
+        client: &UnifiClient,
+        _older_ids: &mut BTreeSet<String>,
+    ) -> impl Future<Output = Result<Option<String>>> + Send {
+        self.create(client)
+    }
+
     /// Create a record again that was stored for an undo and is gone. Returns
     /// its new ID.
     fn recreate(
@@ -74,7 +86,7 @@ pub(super) trait Record: Serialize + DeserializeOwned + Send + Sync {
 
     /// The action that takes the creation of this record back. The records in
     /// `older_ids` were there before, so it must not delete them.
-    fn undo_create(&self, id: Option<String>, _older_ids: &[String]) -> RollbackAction {
+    fn undo_create(&self, id: Option<String>, _older_ids: &BTreeSet<String>) -> RollbackAction {
         let resource = Self::KIND;
         id.map_or_else(
             || RollbackAction::DeleteCreated { resource, payload: json!({ "name": self.name() }) },
@@ -194,6 +206,14 @@ vpn_record!(
 vpn_record!(
     WireGuardPeer, create_wireguard_peer, update_wireguard_peer, delete_wireguard_peer
 
+    async fn create_beside(
+        &self,
+        client: &UnifiClient,
+        older_ids: &mut BTreeSet<String>,
+    ) -> Result<Option<String>> {
+        Ok(VpnService::new(client).create_peer_beside(self, older_ids).await?.id)
+    }
+
     /// With the tunnel addresses and routes that it had.
     async fn recreate(client: &UnifiClient, payload: &Value) -> Result<Option<String>> {
         VpnService::new(client).recreate_peer(&Self::from_record(payload.clone())?).await
@@ -205,7 +225,7 @@ vpn_record!(
     }
 
     /// With its server, which a list of all peers may leave out.
-    fn undo_create(&self, id: Option<String>, older_ids: &[String]) -> RollbackAction {
+    fn undo_create(&self, id: Option<String>, older_ids: &BTreeSet<String>) -> RollbackAction {
         let payload = json!({
             "_id": id,
             // An undo also puts the new ID of a peer that it creates again here.
@@ -219,11 +239,16 @@ vpn_record!(
 
     async fn delete_created(client: &UnifiClient, payload: &Value) -> Result<()> {
         let peer = Self::from_record(payload.clone())?;
-        if let Some(id) = &peer.id {
-            return peer.prune(client, id).await;
+        let older: BTreeSet<String> = serde_json::from_value(payload["older_ids"].clone())?;
+        match &peer.id {
+            Some(id) if older.contains(id) => Err(UnifiError::InvalidResponse(format!(
+                "the controller sent the ID of an older WireGuard peer for the new {:?}, so it \
+                 can't be deleted",
+                peer.name
+            ))),
+            Some(id) => peer.prune(client, id).await,
+            None => VpnService::new(client).delete_created_peer(&peer, &older).await,
         }
-        let older: Vec<String> = serde_json::from_value(payload["older_ids"].clone())?;
-        VpnService::new(client).delete_created_peer(&peer, &older).await
     }
 );
 vpn_record!(

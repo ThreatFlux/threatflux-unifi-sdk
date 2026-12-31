@@ -13,7 +13,7 @@ mod rollback;
 mod spelling;
 mod vpn;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use tracing::warn;
@@ -177,7 +177,8 @@ impl SyncReport {
 /// Compute a diff plan without applying changes.
 pub async fn diff(client: &UnifiClient, config: &UnifiDeclarativeConfig) -> Result<SyncPlan> {
     let mut report = SyncReport::default();
-    apply_all(client, config, SyncOptions { dry_run: true, prune: false }, &mut report).await?;
+    let plan = SyncOptions { dry_run: true, prune: false };
+    apply_all(client, config, plan, &mut report, &mut BTreeSet::new()).await?;
     Ok(SyncPlan { changes: report.changes })
 }
 
@@ -211,11 +212,12 @@ pub async fn apply_into(
     options: SyncOptions,
     report: &mut SyncReport,
 ) -> Result<()> {
+    let mut peer_ids = BTreeSet::new();
     if !options.dry_run {
         let plan = SyncOptions { dry_run: true, ..options };
-        apply_all(client, config, plan, &mut SyncReport::default()).await?;
+        apply_all(client, config, plan, &mut SyncReport::default(), &mut peer_ids).await?;
     }
-    apply_all(client, config, options, report).await
+    apply_all(client, config, options, report, &mut peer_ids).await
 }
 
 async fn apply_all(
@@ -223,6 +225,7 @@ async fn apply_all(
     config: &UnifiDeclarativeConfig,
     options: SyncOptions,
     report: &mut SyncReport,
+    peer_ids: &mut BTreeSet<String>,
 ) -> Result<()> {
     if !config.firewall.all_rules().is_empty() {
         // Before anything is written: these rules would not take effect.
@@ -235,7 +238,7 @@ async fn apply_all(
         report,
         in_use: HashSet::new(),
         unreserved_clients: Vec::new(),
-        peer_ids: Vec::new(),
+        peer_ids,
     };
     let (mut networks, old_networks) = sync_networks(run).await?;
     // VPNs are networks too, so rules can refer to them.
@@ -267,9 +270,10 @@ struct Run<'a> {
     /// config. A lookup of one may tell more, but takes a request for each, so
     /// this is left until a network may be pruned.
     unreserved_clients: Vec<serde_json::Value>,
-    /// The WireGuard peers that the server is known to have. A new one whose ID
-    /// is unknown is told from them by not being in here.
-    peer_ids: Vec<String>,
+    /// The WireGuard peers that any list so far had, because one may lag behind
+    /// another. A new peer whose ID is unknown is told from them by not being
+    /// in here.
+    peer_ids: &'a mut BTreeSet<String>,
 }
 
 impl Run<'_> {
@@ -390,10 +394,10 @@ impl Run<'_> {
         let created = if self.options.dry_run {
             None
         } else {
-            let result = desired.create(self.client).await;
+            let result = desired.create_beside(self.client, self.peer_ids).await;
             if may_be_made(&result) {
                 let id = result.as_ref().ok().cloned().flatten();
-                self.report.rollback.push(desired.undo_create(id.clone(), &self.peer_ids));
+                self.report.rollback.push(desired.undo_create(id.clone(), self.peer_ids));
                 self.peer_ids.extend(id.filter(|_| T::KIND == ResourceKind::WireGuardPeer));
             }
             result?
