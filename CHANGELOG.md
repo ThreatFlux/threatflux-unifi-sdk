@@ -85,20 +85,6 @@ This file records changes that need more context than a commit subject.
   VPN records, which hold private keys, from the networks section.
 - **Breaking:** `UnifiError` is `#[non_exhaustive]`. Add a `_` arm where you
   match on it.
-
-- Replaced the internal Chrono clock with `time`. Public `Timeframe` values
-  and the traffic API still use signed 64-bit Unix seconds. Custom ranges
-  preserve both endpoints across the full `i64` range, and rolling ranges
-  retain their whole-second precision. Existing SDK callers require no
-  migration. The internal clock can represent the previous clock's date range.
-
-- `docker.yml` reads the `DOCKERHUB_*` secrets only when the
-  `RUST_TEMPLATE_PUBLISH_DOCKERHUB` variable is `true`; with it unset or
-  `false` (the default) no step logs in to Docker Hub or reads its secrets,
-  and only GHCR tags are generated. When it is `true`, the sign job also
-  signs the Docker Hub reference keylessly with the same identity as GHCR.
-  The README's "Container image" section describes how to turn Docker Hub
-  publishing back on.
 - Until 1.0.0, Auto Release proposes the next minor version for a breaking
   change, not a new major one.
 
@@ -229,6 +215,31 @@ This file records changes that need more context than a commit subject.
   models, dropping tagged VLANs, 802.1X, storm control, speed, aggregation and
   mirroring from every overridden port. If you changed ports with an earlier
   version, compare the switch's port settings with a controller backup.
+
+## [0.7.13] - 2026-11-22
+
+### Changed
+
+- Replaced the internal Chrono clock with `time`. Public `Timeframe` values
+  and the traffic API still use signed 64-bit Unix seconds. Custom ranges
+  preserve both endpoints across the full `i64` range, and rolling ranges
+  retain their whole-second precision. Existing SDK callers require no
+  migration. The internal clock can represent the previous clock's date range.
+
+## [0.7.7] - 2026-10-21
+
+### Changed
+
+- `docker.yml` reads the `DOCKERHUB_*` secrets only when the
+  `RUST_TEMPLATE_PUBLISH_DOCKERHUB` variable is `true`; with it unset or
+  `false` (the default) no step logs in to Docker Hub or reads its secrets,
+  and only GHCR tags are generated. When it is `true`, the sign job also
+  signs the Docker Hub reference keylessly with the same identity as GHCR.
+  The README's "Container image" section describes how to turn Docker Hub
+  publishing back on.
+
+### Fixed
+
 - `release.yml` writes the Windows archive's `.sha256` file with an LF line
   ending, like the Unix archives' files. The `0.7.6`
   `unifi-cli-windows-amd64.zip.sha256` asset ends in CRLF, so

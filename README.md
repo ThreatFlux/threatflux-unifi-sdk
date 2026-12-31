@@ -18,6 +18,26 @@ automating UniFi Network controllers.
 The crate is pre-1.0. Public APIs and controller compatibility may change as
 real-world coverage grows.
 
+## Table of contents
+
+- [What it covers](#what-it-covers)
+- [Compatibility status](#compatibility-status)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Security-sensitive TLS default](#security-sensitive-tls-default)
+- [Quick start](#quick-start)
+- [Service surface](#service-surface)
+- [Configuration and authentication](#configuration-and-authentication)
+- [Declarative configuration](#declarative-configuration)
+- [CLI](#cli)
+- [Container image](#container-image)
+- [Cargo features](#cargo-features)
+- [Errors and low-level access](#errors-and-low-level-access)
+- [Documentation](#documentation)
+- [Development](#development)
+- [Project links](#project-links)
+- [License](#license)
+
 ## What it covers
 
 - API-key, password and two-factor sign-in, and UniFi OS/classic URL routing
@@ -113,8 +133,7 @@ the controller's issuing CA) and call `.with_verify_ssl(true)` whenever that is
 possible. If controller compatibility forces `.with_verify_ssl(false)`, isolate
 the management network, prevent untrusted access to it, and explicitly accept
 and mitigate the resulting man-in-the-middle risk. Never disable verification
-over an untrusted network. Changing the library default would be compatibility
-sensitive and is not part of this documentation change.
+over an untrusted network.
 
 See [configuration and security](docs/configuration.md) before connecting to a
 controller.
@@ -208,7 +227,7 @@ features do not currently gate this surface.
 | ----- | ------- | ----- |
 | `host` | Required | URL, hostname, or IP; HTTPS is added when no scheme is present |
 | `username` | Required | Sent to the controller login endpoint |
-| `password` | Required | Keep in a secret provider; `Debug` on the config includes this field |
+| `password` | Required | Keep in a secret provider; `Debug` output of the config hides it, but the field is public |
 | `site` | `default` | Active UniFi site |
 | `verify_ssl` | `false` | Security-sensitive compatibility default; enable in production |
 | `timeout_secs` | `30` | reqwest request timeout |
@@ -274,10 +293,17 @@ variable names, TLS guidance, and declarative workflows.
 
 The Docker workflow publishes a multi-arch (`linux/amd64`, `linux/arm64`)
 image of `unifi-cli` to GitHub Container Registry, the project's primary
-registry. The runtime image is distroless, runs as a non-root user, and uses
-`unifi-cli` as its entrypoint. Pushes to `main` publish the `main`, `latest`,
-and short commit SHA tags; release tags publish `X.Y.Z`, `X.Y`, `X`, and the
-commit SHA.
+registry. The runtime image is distroless, runs as a non-root user, and starts
+`unifi-cli` through `tini`.
+
+| Tag | Content |
+| --- | ------- |
+| `X.Y.Z` | One release |
+| `X.Y`, `X` | The newest release of that line |
+| `main`, `latest` | The newest published build of `main`, which can hold unreleased changes |
+| Commit SHA, short or full | The build of that commit |
+
+Use a release tag or a digest in production.
 
 ```bash
 docker run --rm ghcr.io/threatflux/threatflux-unifi-sdk:latest --help
@@ -376,17 +402,8 @@ make ci
 ```
 
 Credentialed controller tests are ignored by default. Their setup and safety
-notes are in [CONTRIBUTING.md](CONTRIBUTING.md).
-
-The development container pins Rust 1.101.0 on its existing Debian Bookworm base.
-Its bundled legacy controller has a separate supplier constraint: on
-2026-11-12, Ubiquiti's configured stable Debian package index contained no
-packages, so the controller installation cannot currently be rebuilt from that
-feed. Ubiquiti's [current self-hosting platform](https://ui.com/download/unifi)
-is UniFi OS Server, which requires host services including systemd and Podman.
-Migrating the bundled controller and MongoDB 7.0 installation requires a
-supported container-compatible supplier path. The manual controller helpers and
-credentialed integration targets remain available for an existing controller.
+notes, and those for the development container, are in
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Project links
 

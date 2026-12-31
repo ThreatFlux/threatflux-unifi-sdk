@@ -20,7 +20,8 @@ cargo run --locked --bin unifi-cli -- --help
 
 Connection-based commands accept `--host`, `--api-key`, `--username`,
 `--password`, `--site`, `--verify-ssl`, and `--timeout-secs`. The equivalent
-environment variables are:
+environment variables are shown below. The flags go before the command, as in
+`unifi-cli --host unifi.example.net status`.
 
 ```bash
 export UNIFI_HOST=unifi.example.net

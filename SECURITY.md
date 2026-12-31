@@ -45,9 +45,10 @@ network and explicitly accept and mitigate the resulting man-in-the-middle
 risk. See [configuration and security](docs/configuration.md) for the exact
 behavior.
 
-Do not log `UnifiConfig`: its derived `Debug` representation includes the
-password. Use a least-privilege controller account, keep credentials in a
-secret manager, and restrict management-interface access.
+`Debug` output of `UnifiConfig` replaces the password with a placeholder, but
+the field itself is a public `String`, so do not log it. Use a least-privilege
+controller account, keep credentials in a secret manager, and restrict
+management-interface access.
 
 ## Safe harbor
 

@@ -33,8 +33,9 @@ The library does not read `UNIFI_*` variables. The primary README example
 uses `std::env` as application code; a secret manager or typed application
 configuration can provide the same values.
 
-`UnifiConfig` derives `Debug`, and its password is a public `String`.
-Do not log the configuration and do not retain it longer than needed.
+`Debug` output of `UnifiConfig` replaces the password with a placeholder, but
+the field is a public `String`. Do not log it, and do not retain the
+configuration longer than needed.
 
 ## TLS in production
 
@@ -58,16 +59,15 @@ or trust failure by disabling verification on an untrusted network. Avoid an
 explicit `http://` host because credentials and session data would be sent
 without transport encryption.
 
-A future secure-default migration would change connection behavior for current
-users and therefore needs a separately planned compatibility strategy. The
-present code still defaults to false; callers must opt in to verification.
+The default stays false so that existing callers keep connecting. Callers must
+opt in to verification.
 
 ## Authentication and controller detection
 
 `UnifiClient::connect`:
 
 1. Parses the controller base URL.
-2. sends GET `/api/auth/login`.
+2. Sends GET `/api/auth/login`.
 3. Treats HTTP 405 as UniFi OS and 404 as classic. For any other status, it
    requests `/` and takes a page that is served there without a redirect as
    UniFi OS. A 429 or server error from either is returned as an error, before
