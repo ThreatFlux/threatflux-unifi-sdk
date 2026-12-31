@@ -28,10 +28,11 @@ pub(super) async fn sync_dhcp_reservations(run: &mut Run<'_>, known: &References
     let existing = existing_reservations(run.client).await?;
     let models = reservation_models(reservations, known)?;
     existing.check_shared(&models, run.options.prune)?;
-    let Existing { reservations: existing, protected, networks, mut unclear, .. } = existing;
-    unclear
-        .retain(|(mac, _)| !models.iter().any(|(_, model)| is_same_mac(&model.mac_address, mac)));
-    run.in_use.extend(networks);
+    let Existing { reservations: existing, protected, mut unclear, .. } = existing;
+    unclear.retain(|record| {
+        let has_mac = |mac: &str| record["mac"].as_str().is_some_and(|it| is_same_mac(it, mac));
+        !models.iter().any(|(_, model)| has_mac(&model.mac_address))
+    });
     run.unclear_clients = unclear;
     let deletes =
         run.deletes(|reservation: &DhcpReservation| !protected.contains(&reservation.name()));
@@ -67,11 +68,8 @@ struct Existing {
     /// The MAC addresses that several clients have, with a reservation or not.
     /// A write finds a client by its address, so it could change the wrong one.
     shared: HashSet<String>,
-    /// The networks of clients that are protected, or have a reservation that
-    /// lacks its address, and so is none that a sync could release.
-    networks: Vec<String>,
     /// See [`Run::unclear_clients`].
-    unclear: Vec<(String, bool)>,
+    unclear: Vec<Value>,
 }
 
 impl Existing {
@@ -97,14 +95,8 @@ async fn existing_reservations(client: &UnifiClient) -> Result<Existing> {
             }
         }
         if !has_reservation(&record) {
-            let is_kept = is_kept(&record);
-            if is_kept {
-                existing.networks.extend(known_network(&record));
-            }
-            if (is_kept || record["use_fixedip"] != false)
-                && let Some(mac) = record["mac"].as_str()
-            {
-                existing.unclear.push((mac.to_string(), is_kept));
+            if record["attr_no_delete"] != false || record["use_fixedip"] != false {
+                existing.unclear.push(record);
             }
             continue;
         }
@@ -224,11 +216,18 @@ fn spare_networks(run: &mut Run<'_>, reservation: &DhcpReservation, records: &[V
 
 /// Keep the networks of clients that have a reservation or a protection from
 /// being pruned, if the list left out one of these or the network.
+///
+/// The list and the lookup may each have a part of it, so all networks that
+/// either names are kept if either shows a reason.
 pub(super) async fn spare_unclear_clients(run: &mut Run<'_>) -> Result<()> {
     let clients = ClientService::new(run.client);
-    for (mac, listed_as_kept) in std::mem::take(&mut run.unclear_clients) {
-        let records = clients.look_up(&mac).await?;
-        if listed_as_kept || records.iter().any(is_kept) {
+    for listed in std::mem::take(&mut run.unclear_clients) {
+        let mut records = match listed["mac"].as_str() {
+            Some(mac) => clients.look_up(mac).await?,
+            None => Vec::new(),
+        };
+        records.push(listed);
+        if records.iter().any(is_kept) {
             run.in_use.extend(records.iter().filter_map(known_network));
         }
     }

@@ -12,6 +12,7 @@ use threatflux_unifi_sdk::sync::{
 mod applying;
 mod exports;
 mod matching;
+mod pruning;
 mod reservations;
 mod undo;
 mod vpns;

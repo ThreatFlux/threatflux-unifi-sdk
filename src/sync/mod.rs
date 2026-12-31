@@ -262,11 +262,10 @@ struct Run<'a> {
     report: &'a mut SyncReport,
     /// IDs that records refer to which a prune leaves alone.
     in_use: HashSet<String>,
-    /// The MAC addresses of clients whose record in the list leaves open if they
-    /// have a reservation, or in which network, and whether it marks them as
-    /// protected or reserved. Each takes a request to find out, so this is left
-    /// until a network may be pruned.
-    unclear_clients: Vec<(String, bool)>,
+    /// The records in the list of clients without a full reservation, unless they
+    /// say that the client has none and isn't protected. It takes a request for
+    /// each to know, so this is left until a network may be pruned.
+    unclear_clients: Vec<serde_json::Value>,
 }
 
 impl Run<'_> {

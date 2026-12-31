@@ -197,8 +197,8 @@ A sync changes only settings that the file contains, with these rules:
 - A reservation can't be set for a client that the controller has more than once,
   or whose name, network or address the controller gives in two ways.
 - A prune keeps the network of a client that is protected or has a reservation.
-  Before it deletes a network, it looks up each client of which the list leaves
-  this open, so it takes longer on a site with many clients.
+  Before it deletes a network, it looks up each client that the list doesn't rule
+  out, so it takes longer on a site with many clients.
 - A port forward's `limited` source needs `src_ip`. `src_firewallgroup` is
   refused, because no field of the controller is known for it.
 - `action: limit` needs `download_kbps`, `upload_kbps` or both.
