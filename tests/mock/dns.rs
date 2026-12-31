@@ -133,20 +133,51 @@ async fn errors_leave_out_a_text_that_the_controller_repeats() {
     assert_eq!(error.to_string(), "server error 502: Bad Gateway");
 }
 
-/// Such a reply doesn't tell whether the change was made.
+/// The result of a deletion that the controller answers like this, with a
+/// successful status.
+async fn delete_with_reply(body: &str) -> Result<(), UnifiError> {
+    let server = unifi_os().await;
+    server
+        .mock_async(|when, then| {
+            when.method(DELETE).path(format!("{SITE_V2}/static-dns/d1"));
+            then.status(200).body(body);
+        })
+        .await;
+    DnsService::new(&connect(&server).await).delete("d1").await
+}
+
 #[tokio::test]
-async fn an_unknown_return_code_is_no_success() {
-    for code in [json!(false), json!(null), json!(0), json!({}), json!("sample-token-7")] {
-        let server = unifi_os().await;
-        let body = json!({ "meta": { "rc": code }, "data": [] });
-        let path = format!("{SITE_V2}/static-dns/d1");
-        reply(&server, DELETE, path, body.clone()).await;
-        reply(&server, GET, format!("{SITE}/self"), body).await;
-        let client = connect(&server).await;
-        let error = DnsService::new(&client).delete("d1").await.unwrap_err();
-        assert!(matches!(error, UnifiError::UnreadableReply(_)), "{code}: {error}");
+async fn a_reply_without_a_clear_success_is_none() {
+    let refused = "api.err.InvalidValue";
+    // These don't tell whether the change was made.
+    for body in [
+        json!({ "meta": { "rc": false }, "data": [] }),
+        json!({ "meta": { "rc": null }, "data": [] }),
+        json!({ "meta": { "rc": "sample-token-7" }, "data": [] }),
+        json!({ "meta": { "msg": refused }, "data": [] }),
+        json!({ "meta": {}, "data": [] }),
+        json!({ "meta": null }),
+        json!({ "code": "api.err.sample-token-7", "message": "Refused" }),
+        json!({ "errorCode": 400, "message": "Refused" }),
+    ] {
+        let error = delete_with_reply(&body.to_string()).await.unwrap_err();
+        assert!(matches!(error, UnifiError::UnreadableReply(_)), "{body}: {error}");
         assert!(!format!("{error} {error:?}").contains("sample"), "{error}");
-        let error = client.get::<Value>("self").await.unwrap_err();
-        assert!(matches!(error, UnifiError::InvalidResponse(_)), "{code}: {error}");
+        let server = unifi_os().await;
+        reply(&server, GET, format!("{SITE}/self"), body.clone()).await;
+        let error = connect(&server).await.get::<Value>("self").await.unwrap_err();
+        assert!(matches!(error, UnifiError::InvalidResponse(_)), "{body}: {error}");
+    }
+    // These do, and the change was not made.
+    for body in [
+        json!({ "meta": { "rc": "error", "msg": refused }, "data": [] }),
+        json!({ "code": refused, "errorCode": 400, "message": "Refused" }),
+    ] {
+        let error = delete_with_reply(&body.to_string()).await.unwrap_err();
+        assert!(matches!(error, UnifiError::ApiError { .. }), "{body}: {error}");
+        assert!(error.to_string().contains(refused), "{error}");
+    }
+    for body in ["", "{}", "[]", "null", r#"{"meta":{"rc":"ok"}}"#, r#"{"_id":"d1","code":"7"}"#] {
+        delete_with_reply(body).await.unwrap();
     }
 }

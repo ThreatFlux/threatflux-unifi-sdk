@@ -24,7 +24,8 @@ This file records changes that need more context than a commit subject.
 - `VpnService::wireguard_client_config` writes a client's configuration file
   from a server, a peer, an endpoint and a private key.
 - `sync::apply_into` records changes in a report that the caller keeps when a
-  later change fails, so that they can be rolled back.
+  later change fails, so that they can be rolled back. Each call needs a new
+  report and refuses one that already has entries.
 - `sync::export_with_warnings` returns what an export leaves out, and
   `unifi-cli export` prints it on standard error.
 - `SyncReport::warnings` names each record that a prune leaves in place although
@@ -120,9 +121,10 @@ This file records changes that need more context than a commit subject.
     a refusal with status 200.
   - A code of the v2, official and Site Manager APIs is `ApiError::code`.
   - `ServerError` has only `status` and `message`. Match `status`.
-- A reply of the private API whose return code is neither `ok` nor `error` is no
-  longer taken for a success. A write or deletion fails with `UnreadableReply`,
-  and `sync` names the change as uncertain.
+- A reply of the private API that has no return code, or one that is neither `ok`
+  nor `error`, is no longer taken for a success. Nor is an error of the v2 API that
+  comes with status 200. If the reply doesn't tell what happened, a write or
+  deletion fails with `UnreadableReply`, and `sync` names the change as uncertain.
 - Until 1.0.0, Auto Release proposes the next minor version for a breaking
   change, not a new major one.
 

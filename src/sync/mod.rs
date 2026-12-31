@@ -190,6 +190,13 @@ pub struct SyncReport {
 }
 
 impl SyncReport {
+    const fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+            && self.rollback.is_empty()
+            && self.warnings.is_empty()
+            && self.uncertain.is_none()
+    }
+
     /// Roll back applied changes (best-effort).
     ///
     /// A step that fails does not stop the others. The first error is returned.
@@ -241,12 +248,22 @@ pub async fn apply(
 ///
 /// Every section is planned first, so a section that can't be read or is
 /// invalid fails before anything is written.
+///
+/// `report` has to be empty, so each call takes a new [`SyncReport`], also after
+/// a dry run or a failed call. One that has something in it is refused with
+/// [`InvalidInput`](UnifiError::InvalidInput) and left as it is, before any
+/// request. Keep the report of a failed call to roll it back.
 pub async fn apply_into(
     client: &UnifiClient,
     config: &UnifiDeclarativeConfig,
     options: SyncOptions,
     report: &mut SyncReport,
 ) -> Result<()> {
+    if !report.is_empty() {
+        return Err(UnifiError::InvalidInput(
+            "the report already has entries of another sync; use a new one".to_string(),
+        ));
+    }
     let mut seen = Seen::default();
     if !options.dry_run {
         let plan = SyncOptions { dry_run: true, ..options };

@@ -199,30 +199,54 @@ fn invalid_reply(error: serde_json::Error) -> UnifiError {
     UnifiError::InvalidResponse(format!("Failed to parse response: {error}"))
 }
 
-/// Read a reply as JSON. An empty one is `null`. Fails if its envelope reports
-/// an error, which can come with status 200. `sent` is the body of the request.
-///
-/// Only the private API has an envelope. A return code in it that is neither
-/// `ok` nor `error` doesn't tell what happened, so the reply can't be read.
+/// Read a reply as JSON. An empty one is `null`. Fails if the reply reports an
+/// error, which can come with status 200. `sent` is the body of the request.
 pub(super) fn parse_reply(body: &str, sent: &[u8]) -> Result<Value> {
     if body.trim().is_empty() {
         return Ok(Value::Null);
     }
     let reply: Value = serde_json::from_str(body).map_err(invalid_reply)?;
-    match return_code(&reply).map(Value::as_str) {
-        None | Some(Some("ok")) => Ok(reply),
-        Some(Some("error")) => {
-            let message = error_message(&reply, sent);
-            let message = message.unwrap_or_else(|| format!("the request was refused, {LEFT_OUT}"));
-            Err(UnifiError::api_error("error", message))
+    let code = match Outcome::of(&reply) {
+        Outcome::Success => return Ok(reply),
+        Outcome::Refused(code) => code,
+        Outcome::Unknown => {
+            let reason = "it doesn't say whether the request succeeded";
+            return Err(UnifiError::InvalidResponse(reason.to_string()));
         }
-        Some(_) => Err(UnifiError::InvalidResponse("its return code is unknown".to_string())),
-    }
+    };
+    let message = error_message(&reply, sent);
+    let message = message.unwrap_or_else(|| format!("the request was refused, {LEFT_OUT}"));
+    Err(UnifiError::api_error(code, message))
 }
 
-/// Return code in the envelope of the private API.
-fn return_code(reply: &Value) -> Option<&Value> {
-    reply.pointer("/meta/rc")
+/// What a reply with a successful status says about the request.
+enum Outcome {
+    Success,
+    Refused(&'static str),
+    Unknown,
+}
+
+impl Outcome {
+    fn of(reply: &Value) -> Self {
+        // Only the private API has an envelope, always with a return code.
+        if let Some(envelope) = reply.get("meta") {
+            return match envelope["rc"].as_str() {
+                Some("ok") => Self::Success,
+                Some("error") => Self::Refused("error"),
+                _ => Self::Unknown,
+            };
+        }
+        // The error of another API. A record can have a code too, but not such
+        // a one.
+        let code = reply["code"].as_str().filter(|code| code.starts_with("api."));
+        let is_error =
+            code.is_some() || reply["errorCode"].as_u64().is_some_and(|code| code >= 400);
+        match code.and_then(known_code) {
+            Some(code) => Self::Refused(code),
+            None if is_error => Self::Unknown,
+            None => Self::Success,
+        }
+    }
 }
 
 /// Take one field out of a reply. Fails if the reply does not have it.
@@ -238,7 +262,7 @@ pub fn take_field<T: DeserializeOwned>(mut reply: Value, field: &str) -> Result<
 /// `sent` is the body of the request.
 pub fn parse_body<T: DeserializeOwned>(body: &str, sent: &[u8]) -> Result<T> {
     let mut value = parse_reply(body, sent)?;
-    if return_code(&value).is_some() {
+    if value.get("meta").is_some() {
         value = value.get_mut("data").map(Value::take).ok_or_else(|| {
             UnifiError::InvalidResponse("response marked ok but no data present".to_string())
         })?;

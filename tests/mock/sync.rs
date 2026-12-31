@@ -448,6 +448,52 @@ async fn a_refused_deletion_is_not_reported_as_done() {
     delete.assert_calls_async(1).await;
 }
 
+/// Else the second call would report the changes and the uncertain one of the
+/// first, and a rollback would undo both.
+#[tokio::test]
+async fn a_report_is_for_one_call() {
+    let server = unifi_os().await;
+    for collection in ["networkconf", "firewallgroup", "portforward"] {
+        list(&server, collection, json!([])).await;
+    }
+    let unreadable = server
+        .mock_async(|when, then| {
+            when.method(POST).path(format!("{SITE}/rest/networkconf"));
+            then.status(200).body("<html>");
+        })
+        .await;
+    let client = connect(&server).await;
+    let config = config(json!({ "networks": [{ "name": "New", "subnet": "10.1.0.1/24" }] }));
+    let mut report = SyncReport::default();
+    apply_into(&client, &config, APPLY, &mut report).await.unwrap_err();
+    let first = format!("{report:?}");
+    assert!(report.uncertain.is_some() && report.rollback.len() == 1, "{first}");
+    unreadable.delete_async().await;
+
+    let create = server
+        .mock_async(|when, then| {
+            when.method(POST).path(format!("{SITE}/rest/networkconf"));
+            then.status(200).json_body(envelope(json!([{ "_id": "n1", "name": "New" }])));
+        })
+        .await;
+    let error = apply_into(&client, &config, APPLY, &mut report).await.unwrap_err();
+    assert!(matches!(error, UnifiError::InvalidInput(_)), "{error}");
+    assert_eq!((format!("{report:?}"), create.calls_async().await), (first, 0));
+
+    let mut second = SyncReport::default();
+    apply_into(&client, &config, APPLY, &mut second).await.unwrap();
+    let counts = (second.changes.len(), second.rollback.len(), second.uncertain.is_some());
+    assert_eq!(counts, (1, 1, false));
+
+    // A plan is not taken for what was made either.
+    let mut plan = SyncReport::default();
+    let dry_run = SyncOptions { dry_run: true, prune: false };
+    apply_into(&client, &config, dry_run, &mut plan).await.unwrap();
+    let error = apply_into(&client, &config, APPLY, &mut plan).await.unwrap_err();
+    assert!(matches!(error, UnifiError::InvalidInput(_)), "{error}");
+    assert_eq!(create.calls_async().await, 1);
+}
+
 #[tokio::test]
 async fn records_that_share_a_name_are_kept_apart() {
     let srv = |id: &str, port: u16| {

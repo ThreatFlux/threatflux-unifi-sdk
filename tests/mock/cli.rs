@@ -287,7 +287,7 @@ async fn sync_tells_which_network_of_one_name_was_deleted() {
     let lan = json!({ "vlan": 10, "vlan_enabled": true, "ip_subnet": "10.1.0.1/24" });
     let other_lan = json!({ "vlan": 20, "vlan_enabled": true });
     // The second reply doesn't tell whether the network is gone.
-    let unclear = json!({ "meta": { "rc": false }, "data": [] });
+    let unclear = json!({ "meta": { "msg": "api.err.InvalidValue" }, "data": [] });
     for (fields, details, second_reply) in [
         (
             [lan, other_lan],
