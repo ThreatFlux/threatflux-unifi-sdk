@@ -55,7 +55,7 @@ dev-setup: ## Install development tools
 	@cargo install cargo-audit --version 0.23.0 --locked
 	@cargo install cargo-deny --version 0.22.3 --locked
 	@cargo install cargo-cyclonedx --version 0.5.10 --locked
-	@cargo install cargo-hack --version 0.6.47 --locked
+	@cargo install cargo-hack --version 0.6.48 --locked
 	@python3 -m pip install --user pre-commit==4.7.0
 	@echo "$(GREEN)Development tools installed!$(NC)"
 
