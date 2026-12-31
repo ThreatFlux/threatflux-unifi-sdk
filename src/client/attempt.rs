@@ -12,16 +12,21 @@ tokio::task_local! {
 
 /// Run a write. Also returns whether the controller made or may have made a
 /// change for it: a request that can change something was sent, and the
-/// controller didn't refuse it.
+/// controller didn't refuse it. Only without one may the write be sent again. A
+/// watch around this one learns of the change too.
 pub fn watch<R: Send>(
     write: impl Future<Output = R> + Send,
 ) -> impl Future<Output = (R, bool)> + Send {
     // Boxed, because the futures of a sync are large already.
     let write = Box::pin(write);
-    MAY_HAVE_CHANGED.scope(Cell::new(false), async move {
-        let result = write.await;
-        (result, MAY_HAVE_CHANGED.with(Cell::get))
-    })
+    async move {
+        let watched = async move { (write.await, MAY_HAVE_CHANGED.with(Cell::get)) };
+        let (result, may_have_changed) = MAY_HAVE_CHANGED.scope(Cell::new(false), watched).await;
+        if may_have_changed {
+            note_change();
+        }
+        (result, may_have_changed)
+    }
 }
 
 /// Note that the controller may have made a change, for a [`watch`] if there is

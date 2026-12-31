@@ -142,6 +142,29 @@ async fn sync_names_a_change_that_the_controller_may_have_made() {
     }
 }
 
+/// The controller may have made the rule before a server on the way failed, so
+/// it isn't sent again with another index.
+#[tokio::test]
+async fn sync_does_not_send_a_rule_again_after_a_server_error() {
+    let server = site_with_an_old_network(json!([])).await;
+    let create = server
+        .mock_async(|when, then| {
+            when.method(POST).path(format!("{SITE}/rest/firewallrule"));
+            then.status(502).body("api.err.FirewallRuleIndexOutOfRange");
+        })
+        .await;
+    let content = json!({
+        "unifi": { "host": server.base_url(), "username": "u", "password": "p" },
+        "firewall": { "lan_in": [{ "name": "New", "action": "drop", "rule_index": 2001 }] }
+    });
+    let config = config_file("rule-again", &content);
+    let args = ["sync", "--config", config.to_str().unwrap()];
+    let (ok, _, stderr) = run_with(&server, &[], &args).await;
+    std::fs::remove_file(&config).unwrap();
+    assert!(!ok && stderr.contains("uncertain: Create FirewallRule: New"), "{stderr}");
+    assert_eq!(create.calls_async().await, 1);
+}
+
 /// The v2 API's records are read in two steps, and the second one checks types.
 #[tokio::test]
 async fn sync_does_not_print_a_value_of_the_wrong_type() {

@@ -103,7 +103,7 @@ If `sync` fails, it says on standard error how far it got, before the error:
 | ---------------- | ------- |
 | `planned, not applied` | A dry run got this far. Nothing was changed. |
 | `applied before the error` | The change was made and stays in place. |
-| `uncertain` | The reply to this change couldn't be read or never came, so the controller may have made it. Check that record there before you run `sync` again. |
+| `uncertain` | The reply to this change couldn't be read, never came or was a server error such as 502, so the controller may have made it. Check that record there before you run `sync` again. |
 | `nothing was applied` | The site is as it was. |
 
 `--prune` allows deletion of supported resource types that are present on the

@@ -1,4 +1,5 @@
 use super::*;
+use threatflux_unifi_sdk::sync::RollbackAction;
 
 #[tokio::test]
 async fn a_missing_list_is_an_error_if_the_config_needs_it() {
@@ -453,4 +454,30 @@ async fn a_rule_cannot_refer_to_a_vpn_that_a_prune_deletes() {
     let writes = write(site_vpn(&json!({})), sections, PRUNE).await;
     let paths: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
     assert_eq!(paths, ["DELETE rest/firewallrule/r1", "DELETE rest/networkconf/s1"]);
+}
+
+/// The network may still be there after a server error, whatever its text says.
+#[tokio::test]
+async fn an_undo_creates_only_what_the_controller_says_is_gone() {
+    for (status, recreated) in [(400, 1), (502, 0)] {
+        let server = unifi_os().await;
+        let path = format!("{SITE}/rest/networkconf");
+        server
+            .mock_async(|when, then| {
+                when.method(PUT).path(format!("{path}/lan"));
+                then.status(status).body("api.err.IdInvalid");
+            })
+            .await;
+        let create = server
+            .mock_async(|when, then| {
+                when.method(POST).path(&path);
+                then.status(200).json_body(envelope(json!([lan()])));
+            })
+            .await;
+        let undo = RollbackAction::Upsert { resource: ResourceKind::Network, payload: lan() };
+        let report = SyncReport { rollback: vec![undo], ..SyncReport::default() };
+        let result = report.rollback(&connect(&server).await).await;
+        assert_eq!(result.is_ok(), recreated == 1, "{result:?}");
+        assert_eq!(create.calls_async().await, recreated);
+    }
 }

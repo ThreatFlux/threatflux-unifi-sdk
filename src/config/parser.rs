@@ -42,7 +42,21 @@ pub fn parse_yaml(contents: &str) -> Result<UnifiDeclarativeConfig> {
 pub fn parse_json(contents: &str) -> Result<UnifiDeclarativeConfig> {
     let value: JsonValue =
         serde_json::from_str(contents).map_err(|e| UnifiError::ConfigError(e.to_string()))?;
-    parse_json_value(value)
+    parse_json_value(value).map_err(|error| locate(error, contents))
+}
+
+/// Add the line and column to an error about a JSON file.
+///
+/// The values were read without them. The file itself is only read again for
+/// the position, because its placeholders are not substituted.
+fn locate(error: UnifiError, contents: &str) -> UnifiError {
+    let UnifiError::ConfigError(message) = &error else { return error };
+    match serde_json::from_str::<UnifiDeclarativeConfig>(contents).map_err(without_value) {
+        Err(located) if located.to_string().starts_with(&format!("{message} at line ")) => {
+            UnifiError::ConfigError(located.to_string())
+        }
+        _ => error,
+    }
 }
 
 fn parse_json_value(value: JsonValue) -> Result<UnifiDeclarativeConfig> {
@@ -202,8 +216,13 @@ networks:
             let error = parse_yaml(&yaml).unwrap_err().to_string();
             assert!(error.contains("line 4") && !error.contains("pw"), "{error}");
         }
-        let json = r#"{ "unifi": { "host": "h", "password": "pw", "verify_ssl": "pw" } }"#;
-        let error = parse_json(json).unwrap_err().to_string();
-        assert!(error.contains("expected a boolean") && !error.contains("pw"), "{error}");
+        for (fields, expected) in [
+            ("\"password\": \"pw\",\n\"verify_ssl\": \"pw\"", "expected a boolean at line 2"),
+            ("\"password\": \"pw\"\n\"verify_ssl\": true", "expected `,` or `}` at line 2"),
+        ] {
+            let json = format!("{{ \"unifi\": {{ \"host\": \"h\", {fields} }} }}");
+            let error = parse_json(&json).unwrap_err().to_string();
+            assert!(error.contains(expected) && !error.contains("pw"), "{error}");
+        }
     }
 }
