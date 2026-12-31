@@ -76,27 +76,50 @@ async fn errors_carry_the_controllers_code() {
 
 /// The controller may send back what it refuses, and a text can be a token.
 #[tokio::test]
-async fn errors_leave_out_what_else_a_reply_holds() {
-    let refused = json!({ "value": "secret" });
-    let meta = json!({ "rc": "error", "msg": "api.err.InvalidValue",
-                       "validationError": { "field": "value", "pattern": "secret" } });
-    for (reply, message) in [
-        (json!({ "message": "Invalid value", "record": refused }), "Invalid value"),
-        (json!({ "meta": meta, "data": [refused] }), "api.err.InvalidValue (field: value)"),
-        (refused, "the reply has no message"),
+async fn errors_have_the_codes_of_a_reply_but_no_other_text() {
+    let meta = |msg: &str| {
+        json!({ "rc": "error", "msg": msg,
+                "validationError": { "field": "value", "pattern": "secret" } })
+    };
+    let left_out = "with a text that is left out";
+    let code = "(code: api.err.InvalidValue)";
+    for (reply, expected) in [
+        (json!({ "message": "Invalid value secret" }).to_string(), [left_out, "Ba"]),
+        (json!({ "message": "secret" }).to_string(), [left_out, "Ba"]),
+        (json!({ "message": "api.err.InvalidValue: secret" }).to_string(), [left_out, "Ba"]),
+        (json!({ "meta": meta("Invalid value secret") }).to_string(), [left_out, "Ba"]),
+        (json!({ "value": "secret", "code": "not a code: secret" }).to_string(), [left_out, "Ba"]),
+        ("Invalid value secret".to_string(), [left_out, "Ba"]),
+        (String::new(), ["Ba", "Ba"]),
+        (
+            json!({ "meta": meta("api.err.InvalidValue"), "data": ["secret"] }).to_string(),
+            ["api.err.InvalidValue (field: value)", ""],
+        ),
+        (
+            json!({ "code": "api.err.InvalidValue", "message": "Invalid secret" }).to_string(),
+            [left_out, code],
+        ),
     ] {
-        for status in [400, 502] {
+        for (status, reason) in [(400, "Bad Request"), (502, "Bad Gateway"), (200, "")] {
+            // Not every one of these is an error with status 200.
+            if status == 200 && !reply.contains("rc") {
+                continue;
+            }
             let server = unifi_os().await;
             server
                 .mock_async(|when, then| {
                     when.method(POST).path(format!("{SITE_V2}/static-dns"));
-                    then.status(status).json_body(reply.clone());
+                    then.status(status).body(&reply);
                 })
                 .await;
             let client = connect(&server).await;
             let err = DnsService::new(&client).create_a_record("a", "10.0.0.1").await.unwrap_err();
             let text = format!("{err} {err:?}");
-            assert!(text.contains(message) && !text.contains("secret"), "{text}");
+            assert!(!text.contains("secret"), "{text}");
+            for part in expected {
+                let part = if part == "Ba" { reason } else { part };
+                assert!(text.contains(part), "{reply} {status}: {text}");
+            }
         }
     }
 }

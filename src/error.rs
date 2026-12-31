@@ -36,11 +36,17 @@ pub enum UnifiError {
     InvalidUrl(#[from] url::ParseError),
 
     /// API returned an error response, which refuses the request.
+    ///
+    /// Only codes and field names of the reply are kept, because its text can
+    /// repeat what was sent or what is stored, such as a private token.
     #[error("API error: {message} (code: {code})")]
     ApiError {
-        /// Error code from the API.
+        /// Error code from the API, or the HTTP status if the reply has none.
         code: String,
-        /// Error message from the API.
+        /// The message from the API if that is a code such as
+        /// `api.err.InvalidValue`, with the field that it is about if the reply
+        /// names one. Otherwise the meaning of the HTTP status, such as
+        /// `Bad Request`, and a note if a text was left out.
         message: String,
     },
 
@@ -52,7 +58,8 @@ pub enum UnifiError {
     ServerError {
         /// HTTP status, from 500 to 599.
         status: u16,
-        /// Text of the reply, with its code if it has one.
+        /// As in [`Self::ApiError`], with the code of the reply if it has one.
+        /// The text of the reply is left out in the same way.
         message: String,
     },
 

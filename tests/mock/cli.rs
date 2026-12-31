@@ -200,52 +200,80 @@ async fn sync_tells_records_of_one_name_apart() {
     }
 }
 
-/// A text can be a private token, so the ID or the place in the config tells
-/// these records apart.
-#[tokio::test]
-async fn sync_does_not_print_the_text_of_a_dns_record() {
+fn dns_text(id: &str, key: &str) -> Value {
+    json!({ "_id": id, "key": key, "record_type": "TXT", "value": format!("secret-{id}"),
+            "enabled": true })
+}
+
+/// A site with some texts in its DNS, which answers a new text `d5` like this.
+async fn site_with_dns_texts(status: u16, refusal: &str) -> MockServer {
     let server = site_with_an_old_network(json!([])).await;
     let path = format!("{SITE_V2}/static-dns");
-    let text = |id: &str, key: &str| {
-        json!({ "_id": id, "key": key, "record_type": "TXT", "value": format!("secret-{id}"),
-                "enabled": true })
-    };
-    let protected = with(text("d3", "old"), &json!({ "attr_no_delete": true }));
-    let records = json!([text("d1", "web"), text("d2", "old"), protected]);
+    let protected = with(dns_text("d3", "old"), &json!({ "attr_no_delete": true }));
+    let records = json!([dns_text("d1", "web"), dns_text("d2", "old"), protected]);
     reply(&server, GET, path.clone(), records).await;
-    reply(&server, PUT, format!("{path}/d1"), text("d1", "web")).await;
-    for (id, status) in [("d4", 200), ("d5", 502)] {
+    reply(&server, PUT, format!("{path}/d1"), dns_text("d1", "web")).await;
+    let created = dns_text("d4", "web").to_string();
+    for (id, status, body) in [("d4", 200, &*created), ("d5", status, refusal)] {
         let value = json!({ "value": format!("secret-{id}") });
         server
             .mock_async(|when, then| {
                 when.method(POST).path(&path).json_body_includes(value.to_string());
-                then.status(status).json_body(text(id, "web"));
+                then.status(status).body(body);
             })
             .await;
     }
-    let record = |id: &str| json!({ "key": "web", "record_type": "TXT", "value": format!("secret-{id}"), "ttl": 60 });
-    let content = json!({
-        "unifi": { "host": server.base_url(), "username": "u", "password": "p" },
-        "dns": { "records": [record("d1"), record("d4"), record("d5")] }
-    });
-    let config = config_file("dns-text", &content);
-    let path = config.to_str().unwrap();
-    let (ok, plan, warnings) = run_with(&server, &[], &["diff", "--prune", "--config", path]).await;
-    let (is_synced, _, unfinished) = run_with(&server, &[], &["sync", "--config", path]).await;
-    std::fs::remove_file(&config).unwrap();
-    assert!(ok && !is_synced, "{warnings}");
-    let output = [plan, warnings, unfinished].concat();
-    assert!(!output.contains("secret"), "{output}");
-    for line in [
-        "\nCreate DnsRecord: web (TXT, 3 of 3 in the config)\n",
-        "\nDelete DnsRecord: old (TXT, ID d2)\n",
-        "warning: DnsRecord \"old\" (TXT, ID d3) not deleted: ",
-        "applied before the error: Update DnsRecord: web (TXT, ID d1)\n",
-        "applied before the error: Create DnsRecord: web (TXT, 2 of 3 in the config)\n",
-        "uncertain: Create DnsRecord: web (TXT, 3 of 3 in the config): the controller",
-        "Error: server error 502: the reply has no message",
+    server
+}
+
+/// A text can be a private token, so the ID or the place in the config tells
+/// these records apart, and an error of the controller doesn't repeat it.
+#[tokio::test]
+async fn sync_does_not_print_the_text_of_a_dns_record() {
+    let refused = "Invalid value secret-d5";
+    let left_out = "with a text that is left out because it can repeat private values";
+    let message = json!({ "message": refused });
+    let envelope = json!({ "meta": { "rc": "error", "msg": refused } });
+    let text = |body: &Value| body.to_string();
+    for (status, refusal, error) in [
+        (502, text(&dns_text("d5", "web")), "server error 502: Bad Gateway"),
+        (502, refused.to_string(), "server error 502: Bad Gateway"),
+        (400, refused.to_string(), "API error: Bad Request"),
+        (400, text(&message), "API error: Bad Request"),
+        (400, text(&envelope), "API error: Bad Request"),
+        (200, text(&envelope), "API error: the request was refused"),
     ] {
-        assert!(output.contains(line), "{line} {output}");
+        let server = site_with_dns_texts(status, &refusal).await;
+        let record = |id: &str| {
+            json!({ "key": "web", "record_type": "TXT", "value": format!("secret-{id}"),
+                    "ttl": 60 })
+        };
+        let content = json!({
+            "unifi": { "host": server.base_url(), "username": "u", "password": "p" },
+            "dns": { "records": [record("d1"), record("d4"), record("d5")] }
+        });
+        let config = config_file("dns-text", &content);
+        let path = config.to_str().unwrap();
+        let (ok, plan, warnings) =
+            run_with(&server, &[], &["diff", "--prune", "--config", path]).await;
+        let (is_synced, stdout, unfinished) =
+            run_with(&server, &[], &["sync", "--config", path]).await;
+        std::fs::remove_file(&config).unwrap();
+        assert!(ok && !is_synced, "{warnings}");
+        let output = [plan, warnings, stdout, unfinished].concat();
+        assert!(!output.contains("secret"), "{output}");
+        assert!(output.contains(&format!("Error: {error}, {left_out}")), "{output}");
+        for line in [
+            "\nCreate DnsRecord: web (TXT, 3 of 3 in the config)\n",
+            "\nDelete DnsRecord: old (TXT, ID d2)\n",
+            "warning: DnsRecord \"old\" (TXT, ID d3) not deleted: ",
+            "applied before the error: Update DnsRecord: web (TXT, ID d1)\n",
+            "applied before the error: Create DnsRecord: web (TXT, 2 of 3 in the config)\n",
+        ] {
+            assert!(output.contains(line), "{line} {output}");
+        }
+        let uncertain = "uncertain: Create DnsRecord: web (TXT, 3 of 3 in the config): the";
+        assert_eq!(output.contains(uncertain), status == 502, "{output}");
     }
 }
 

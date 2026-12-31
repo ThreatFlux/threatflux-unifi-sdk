@@ -8,7 +8,7 @@ use reqwest::{
     redirect::Policy,
 };
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use url::{Host, Url};
 
 use super::attempt::note_change;
@@ -139,42 +139,47 @@ pub async fn status_error<T>(response: Response) -> Result<T> {
         ),
         _ => {
             let body = response.text().await.unwrap_or_default();
-            let parsed: Option<Value> = serde_json::from_str(&body).ok();
-            // The v2 and official APIs describe the error with their own code.
-            let code = parsed.as_ref().and_then(|reply| reply["code"].as_str());
-            let message = parsed.as_ref().map_or(body, error_message);
-            if status.is_server_error() {
-                server_error(status, code, &message)
-            } else {
-                UnifiError::api_error(code.unwrap_or(status.as_str()), message)
-            }
+            refusal(status, &body)
         }
     })
 }
 
-/// What a JSON reply says about an error. The rest of it is left out, because it
-/// may repeat the request or hold a record, with private values in either.
-fn error_message(reply: &Value) -> String {
-    let messages = [reply.get("message"), reply.pointer("/meta/msg")];
-    let message = messages.into_iter().flatten().find_map(Value::as_str);
-    let message = message.unwrap_or("the reply has no message");
-    // The private API names the field that it refuses.
-    let field = reply.pointer("/meta/validationError/field").and_then(Value::as_str);
-    let field = field.map(|field| format!(" (field: {field})")).unwrap_or_default();
-    format!("{message}{field}")
+/// The error for a failed status, with the codes of its reply.
+fn refusal(status: StatusCode, body: &str) -> UnifiError {
+    let reply: Value =
+        serde_json::from_str(body).unwrap_or_else(|_| json!({ "message": body.trim() }));
+    // The v2 and official APIs describe the error with their own code.
+    let code = reply["code"].as_str().filter(|code| is_code(code));
+    let message = error_message(&reply).unwrap_or_else(|| {
+        let reason = status.canonical_reason().unwrap_or("no details");
+        if body.trim().is_empty() { reason.to_string() } else { format!("{reason}, {LEFT_OUT}") }
+    });
+    if !status.is_server_error() {
+        return UnifiError::api_error(code.unwrap_or(status.as_str()), message);
+    }
+    // It is not taken for an answer of the controller, although it can have a
+    // code like one.
+    let code = code.map(|code| format!(" (code: {code})")).unwrap_or_default();
+    UnifiError::ServerError { status: status.as_u16(), message: format!("{message}{code}") }
 }
 
-/// An error that is not taken for an answer of the controller, although it can
-/// have a code like one.
-fn server_error(status: StatusCode, code: Option<&str>, message: &str) -> UnifiError {
-    let mut message = message.trim().to_string();
-    if message.is_empty() {
-        message = status.canonical_reason().unwrap_or("no details").to_string();
-    }
-    if let Some(code) = code {
-        message = format!("{message} (code: {code})");
-    }
-    UnifiError::ServerError { status: status.as_u16(), message }
+const LEFT_OUT: &str = "with a text that is left out because it can repeat private values";
+
+/// The message of a reply, if that is a code, with the field that the
+/// private API refuses. Any other text can repeat what was sent or a record.
+fn error_message(reply: &Value) -> Option<String> {
+    let code = |path| reply.pointer(path).and_then(Value::as_str).filter(|text| is_code(text));
+    let message = ["/meta/msg", "/message"].into_iter().filter_map(code);
+    let message = message.into_iter().find(|message| message.starts_with("api."))?;
+    let field = code("/meta/validationError/field").map(|field| format!(" (field: {field})"));
+    Some(format!("{message}{}", field.unwrap_or_default()))
+}
+
+/// Whether a text looks like a code or the name of a field, such as
+/// `api.err.InvalidKey`, `BAD_GATEWAY` or `src_address`.
+fn is_code(text: &str) -> bool {
+    let is_allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    !text.is_empty() && text.chars().all(is_allowed)
 }
 
 /// Describe a reply that can't be read, without the reply itself, because it
@@ -198,8 +203,10 @@ pub(super) fn parse_reply(body: &str) -> Result<Value> {
     let reply: Value = serde_json::from_str(body).map_err(invalid_reply)?;
     match return_code(&reply) {
         Some(rc) if rc != "ok" => {
-            let message = reply.pointer("/meta/msg").and_then(Value::as_str);
-            Err(UnifiError::api_error(rc, message.unwrap_or("unknown error")))
+            let rc = if is_code(rc) { rc } else { "error" };
+            let message = error_message(&reply);
+            let message = message.unwrap_or_else(|| format!("the request was refused, {LEFT_OUT}"));
+            Err(UnifiError::api_error(rc, message))
         }
         _ => Ok(reply),
     }

@@ -39,8 +39,6 @@ This file records changes that need more context than a commit subject.
   has its ID there. The text of a TXT record is left out, because it can be a
   private token. All this is in `SyncChange::details`, and `SyncChange` implements
   `Display`.
-- An error of the controller has the message of its reply, if that is JSON, and
-  no longer the whole reply, which can repeat private values.
 - Errors about a value of the wrong type name its type but not the value, which
   can be a secret, and errors in a YAML file no longer print the lines around
   them. Errors in a JSON file now name the line and column.
@@ -109,9 +107,14 @@ This file records changes that need more context than a commit subject.
 - **Breaking:** `UnifiError` is `#[non_exhaustive]`. Add a `_` arm where you
   match on it.
 - **Breaking:** a status from 500 to 599 is a `UnifiError::ServerError` with the
-  status, and no longer an `ApiError`. Its text or code isn't taken for an answer
+  status, and no longer an `ApiError`. Its code isn't taken for an answer
   of the controller, such as that a record is missing, so nothing is written
   because of it.
+- **Breaking:** `ApiError` and `ServerError` have only the codes in a reply, such as
+  `api.err.InvalidValue`, and the name of the field that was refused. Without a
+  code, `message` is the meaning of the HTTP status, such as `Bad Gateway`. Any
+  other text of the reply, JSON or not, is left out and a note says so, because it
+  can repeat private values. Code that looks for such a text has to go by `code`.
 - Until 1.0.0, Auto Release proposes the next minor version for a breaking
   change, not a new major one.
 
