@@ -54,18 +54,21 @@ impl Fit {
 /// controller's records that are left over, of which the sync deletes those that
 /// `deletes` picks. `reference` is the ID that other records may refer to a record
 /// by, so it matters which of two that are the same has it.
-pub fn match_records<D: Serialize, T: Serialize>(
-    desired: &[D],
+///
+/// Each desired record comes with what it is made from, such as the config's
+/// entry. Two entries can differ there and still create the same record.
+pub fn match_records<C, D: Serialize, T: Serialize>(
+    desired: &[(C, D)],
     current: Vec<T>,
     deletes: impl Fn(&T) -> bool,
     reference: impl Fn(&T) -> Option<String>,
-    fit: impl Fn(&D, &T) -> Option<Fit>,
-    update: impl Fn(&D, &T) -> Result<Option<T>>,
+    fit: impl Fn(&(C, D), &T) -> Option<Fit>,
+    update: impl Fn(&(C, D), &T) -> Result<Option<T>>,
 ) -> Result<(Vec<Found<T>>, Vec<T>)> {
     let mut updates = Vec::new();
     let mut rows = Vec::new();
     for desired in desired {
-        let created = record_hash(None, desired)?;
+        let created = record_hash(None, &desired.1)?;
         let mut candidates = Vec::new();
         for (column, current) in current.iter().enumerate() {
             if let Some(fit) = fit(desired, current) {
@@ -306,13 +309,16 @@ mod tests {
     #[test]
     fn records_are_paired_one_to_one() {
         let pairs = |desired: &[(&str, u8)], current: &[(&'static str, u8)]| {
+            let desired: Vec<_> = desired.iter().map(|desired| ((), desired)).collect();
             let (found, rest) = match_records(
-                desired,
+                &desired,
                 current.to_vec(),
                 |_| false,
                 |_| None,
-                |desired, current| (desired.0 == current.0).then(Fit::default),
-                |desired, current| Ok((desired.1 != current.1).then_some((current.0, desired.1))),
+                |((), desired), current| (desired.0 == current.0).then(Fit::default),
+                |((), desired), current| {
+                    Ok((desired.1 != current.1).then_some((current.0, desired.1)))
+                },
             )
             .unwrap();
             let found: Vec<String> = found
@@ -340,13 +346,14 @@ mod tests {
         // Each row has the records that it matches and those that it can
         // change. It fails for any other.
         let pairs = |rows: &[[&str; 2]], current: &str| {
+            let rows: Vec<_> = rows.iter().map(|row| ((), row)).collect();
             let (found, _) = match_records(
-                rows,
+                &rows,
                 current.chars().collect(),
                 |_| false,
                 |_| None,
                 |_, _| Some(Fit::default()),
-                |[same, changed], current| {
+                |((), [same, changed]), current| {
                     if same.contains(*current) {
                         Ok(None)
                     } else if changed.contains(*current) {
@@ -466,13 +473,14 @@ mod tests {
             };
             let is_deleted = |record: &Value| self.is_deleted[usize::from(kept(record).1)];
             let index = |desired: &u8, record: &Value| usize::from(4 * desired + kept(record).1);
+            let models: Vec<_> = desired.iter().map(|desired| ((), desired)).collect();
             let (found, mut rest) = match_records(
-                desired,
+                &models,
                 current.iter().map(|(id, number)| record(*id, *number)).collect(),
                 is_deleted,
                 |record| self.have_references.then(|| record["id"].to_string()),
-                |desired, current| self.fit[index(desired, current)],
-                |desired, current| match self.updated[index(desired, current)] {
+                |((), desired), current| self.fit[index(desired, current)],
+                |((), desired), current| match self.updated[index(desired, current)] {
                     4 => Err(UnifiError::InvalidInput("fails".to_string())),
                     updated => {
                         let (id, number) = kept(current);

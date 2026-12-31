@@ -236,25 +236,48 @@ fn export_firewall(
 
 /// Whether a config can describe a port forward. It can't if a firewall group
 /// limits the source, which the forward would lose, if the source is stored but
-/// not in force, or if it is only for one of the site's addresses.
+/// not in force, or if it is only for some of the site's addresses. A value that
+/// isn't what is known for its field may be any of these.
 pub(super) fn describes_port_forward(forward: &PortForward) -> bool {
     let has_source = !matches!(forward.src.as_deref(), None | Some("" | "any"));
     // An address that is stored but not in force can't be told from a limit.
-    let limits = forward.extra.get("src_limiting_enabled").and_then(Value::as_bool);
-    let agrees = limits.is_none_or(|limits| limits == has_source);
+    let agrees = match forward.extra.get("src_limiting_enabled") {
+        None | Some(Value::Null) => true,
+        Some(limits) => *limits == has_source,
+    };
     let has_group = forward
         .extra
         .iter()
         .any(|(field, value)| field.starts_with("src_firewall") && is_set(Some(value)));
-    let destination = forward.extra.get("destination_ip").and_then(Value::as_str);
-    let is_for_all = matches!(destination, None | Some("" | "any"));
-    !has_group && limits_by_address(forward) && agrees && is_for_all
+    !has_group && limits_by_address(forward) && agrees && is_for_all_addresses(forward)
+}
+
+/// Whether a field is missing, empty or has the text that sets no limit.
+fn is_unlimited(value: Option<&Value>, text: &str) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::String(value)) => value.is_empty() || value == text,
+        Some(_) => false,
+    }
 }
 
 /// Whether the source of a port forward, if it has one, is an address.
 pub(super) fn limits_by_address(forward: &PortForward) -> bool {
-    let kind = forward.extra.get("src_limiting_type").and_then(Value::as_str);
-    matches!(kind, None | Some("" | "ip"))
+    is_unlimited(forward.extra.get("src_limiting_type"), "ip")
+}
+
+/// Whether a port forward is for all of the site's internet addresses. There can
+/// be one address, or a list with one for each connection.
+fn is_for_all_addresses(forward: &PortForward) -> bool {
+    let is_any = |record: Option<&Value>| is_unlimited(record, "any");
+    let lists_any = match forward.extra.get("destination_ips") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(entries)) => {
+            entries.iter().all(|entry| entry.is_object() && is_any(entry.get("destination_ip")))
+        }
+        Some(_) => false,
+    };
+    lists_any && is_any(forward.extra.get("destination_ip"))
 }
 
 fn export_port_forwards(

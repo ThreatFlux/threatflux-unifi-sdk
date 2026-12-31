@@ -146,9 +146,10 @@ fn has_only_domains(rule: &TrafficRule) -> bool {
 
 /// Whether a rule for IP addresses has any, no ports and no address ranges.
 fn has_only_addresses(rule: &TrafficRule) -> bool {
-    let ranges = rule.extra.get("ip_ranges").and_then(Value::as_array);
+    // Ranges in a shape that isn't known count too.
+    let has_no_ranges = |ranges: &Value| ranges.is_null() || *ranges == Value::Array(Vec::new());
     !rule.ip_addresses.is_empty()
-        && ranges.is_none_or(Vec::is_empty)
+        && rule.extra.get("ip_ranges").is_none_or(has_no_ranges)
         && rule.ip_addresses.iter().all(|ip| ip.ports.is_empty() && ip.port_ranges.is_empty())
 }
 

@@ -155,6 +155,16 @@ async fn exported_rules_and_dns_apply_without_a_change() {
     };
     let forwards = ["any", "", "192.0.2.0/24"].map(|src| forward("p", src));
     round_trip("port forward sources", json!({ "portforward": forwards })).await;
+    let forwards = [
+        json!({ "destination_ip": "any", "destination_ips": [] }),
+        json!({ "destination_ip": "", "destination_ips": null }),
+        json!({ "destination_ip": null, "src_limiting_type": null, "src_limiting_enabled": null }),
+        json!({ "destination_ips": [{ "destination_ip": "any", "interface": "wan" }] }),
+    ];
+    let forwards = forwards.map(|fields| with(forward(&fields.to_string(), "any"), &fields));
+    let site = json!({ "portforward": forwards });
+    let (config, warnings) = round_trip("port forwards for every address", site).await;
+    assert_eq!((config.port_forward.len(), warnings.len()), (4, 0));
 
     let settings = json!([{ "_id": "d", "upstream_dns": ["9.9.9.9"], "dns1": "9.9.9.9",
                             "filtering_enabled": true, "filtering_level": "family" }]);
@@ -219,6 +229,14 @@ async fn records_that_a_config_would_widen_are_left_out_and_not_pruned() {
         json!({ "src": "any", "src_limiting_enabled": true }),
         json!({ "src": "192.0.2.1", "src_limiting_enabled": false }),
         json!({ "src": "any", "destination_ip": "198.51.100.7" }),
+        json!({ "src": "any", "destination_ips": [{ "destination_ip": "198.51.100.7" }] }),
+        // A value of another shape may be a limit.
+        json!({ "destination_ip": ["198.51.100.7"] }),
+        json!({ "destination_ip": { "address": "198.51.100.7" } }),
+        json!({ "destination_ips": "198.51.100.7" }),
+        json!({ "destination_ips": ["198.51.100.7"] }),
+        json!({ "src_limiting_type": ["firewall_group"] }),
+        json!({ "src_limiting_enabled": "true" }),
     ] {
         let forward = json!({ "_id": "p1", "name": "ssh", "dst_port": "22",
                                   "fwd": "10.0.0.2", "fwd_port": "22" });
@@ -403,6 +421,30 @@ async fn a_restored_dns_record_is_in_force_only_if_it_was() {
     let writes = write(site, config(json!({ "enabled": true })), APPLY).await;
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].1["enabled"], true);
+}
+
+/// The two entries make the same new record, so it doesn't matter which of them
+/// is the one that exists. If that is off, one of them would turn it on.
+#[tokio::test]
+async fn entries_that_create_the_same_dns_record_can_share_one() {
+    let record = json!({ "key": "a.lan", "value": "10.0.0.1" });
+    let on = with(record.clone(), &json!({ "enabled": true }));
+    for records in [json!([record, on]), json!([on, record])] {
+        let stored = |enabled: bool| {
+            let fields = json!({ "_id": "d1", "record_type": "A", "enabled": enabled });
+            json!({ "static-dns": [with(record.clone(), &fields)] })
+        };
+        let config = json!({ "dns": { "records": records } });
+        let writes = write(stored(true), config.clone(), APPLY).await;
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!(writes[0].0, "POST static-dns");
+        assert_eq!(writes[0].1["enabled"], true);
+
+        // The entry without the switch needs no update, so it takes the record.
+        let writes = write(stored(false), config, APPLY).await;
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!((&*writes[0].0, &writes[0].1["enabled"]), ("POST static-dns", &json!(true)));
+    }
 }
 
 #[tokio::test]
