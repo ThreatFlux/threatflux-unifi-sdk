@@ -10,6 +10,34 @@ use crate::types::DnsRecordType;
 /// Stands in for a secret in `Debug` output.
 pub const REDACTED: &str = "[redacted]";
 
+/// What the names of secret fields contain, in small letters and without
+/// separators.
+const SECRET_WORDS: [&str; 15] = [
+    "accesskey",
+    "apikey",
+    "authkey",
+    "cookie",
+    "credential",
+    "csrf",
+    "encryptionkey",
+    "passphrase",
+    "passw",
+    "privatekey",
+    "psk",
+    "secret",
+    "shared",
+    "signingkey",
+    "token",
+];
+
+/// Whether the name of a field shows that it holds a secret, however its words
+/// are separated.
+fn is_secret(field: &str) -> bool {
+    let letters = field.chars().filter(|letter| letter.is_alphanumeric());
+    let name: String = letters.flat_map(char::to_lowercase).collect();
+    field.to_lowercase().starts_with("x_") || SECRET_WORDS.iter().any(|word| name.contains(word))
+}
+
 /// Copy controller fields without the secrets, for `Debug` output.
 ///
 /// Controllers start the names of secret fields with `x_`. The text of a DNS
@@ -22,26 +50,6 @@ pub fn without_secrets(fields: &Map<String, Value>) -> Map<String, Value> {
             other => other.clone(),
         }
     }
-    let is_secret = |field: &str| {
-        let field = field.to_ascii_lowercase();
-        field.starts_with("x_")
-            || [
-                "private_key",
-                "privatekey",
-                "shared",
-                "secret",
-                "passw",
-                "passphrase",
-                "psk",
-                "api_key",
-                "apikey",
-                "authkey",
-                "credential",
-                "token",
-            ]
-            .iter()
-            .any(|word| field.contains(word))
-    };
     let is_text = |field: &str| {
         (field == "value" && fields.get("record_type").is_some_and(|kind| !names_host(kind)))
             || (field == "text" && fields.get("type").is_some_and(|kind| kind == "TXT_RECORD"))
@@ -193,6 +201,37 @@ mod tests {
             output_of::<PortMatch>(&record),
         ] {
             assert!(output.contains(REDACTED) && !output.contains("sentinel"), "{output}");
+        }
+    }
+
+    #[test]
+    fn debug_output_hides_secrets_however_their_names_are_spelled() {
+        let names = [
+            "auth_key",
+            "api-key",
+            "Api Key",
+            "API_KEY",
+            "authKey",
+            "access.key",
+            "private-key",
+            "pre_shared_key",
+            "pass-phrase",
+            "PassWord",
+            "csrf-token",
+            "client_secret",
+            "X_other",
+        ];
+        for name in names {
+            let output = output_of::<SiteConfig>(&json!({
+                "setting": { "key": "shown-1", "items": [{ name: "sentinel", "port": "shown-2" }] }
+            }));
+            for shown in ["shown-1", "shown-2", name, REDACTED] {
+                assert!(output.contains(shown), "{shown}: {output}");
+            }
+            assert!(!output.contains("sentinel"), "{output}");
+        }
+        for name in ["key", "public_key", "authorization", "extra", "max_keys"] {
+            assert!(output_of::<SiteConfig>(&json!({ name: "shown" })).contains("shown"), "{name}");
         }
     }
 
