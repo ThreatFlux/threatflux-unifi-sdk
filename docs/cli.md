@@ -93,8 +93,8 @@ Create DnsRecord: example.com (TXT, 2 of 2 in the config)
 ```
 
 The text of a TXT record is never printed, because it can be a private token. An
-error of the controller therefore shows the codes in its reply and leaves out any
-other text, which can repeat what was sent. New records that nothing else tells
+error of the controller therefore shows only the codes that the SDK knows and the
+name of the refused field. The rest of the reply can repeat what was sent. New records that nothing else tells
 apart have their place among those in the file.
 
 `diff --prune` and `sync --dry-run --prune` also list what a prune would delete.

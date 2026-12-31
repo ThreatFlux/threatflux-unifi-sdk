@@ -170,8 +170,8 @@ A controller can accept a change and not say what it stored:
   peers, for blocked clients and for deletions. `sync` lists the change and goes
   on. Any other new or updated record has to come back, or `sync` stops with
   `UnifiError::UnreadableReply`.
-- **A reply that can't be read**, such as a web page instead of JSON, stops
-  `sync` with the same error, whatever the change was.
+- **A reply that can't be read**, such as a web page instead of JSON or one with an
+  unknown return code, stops `sync` with the same error, whatever the change was.
 
 After `UnreadableReply`, the change may be made or not. It isn't in
 `SyncReport::changes` but in `SyncReport::uncertain`, and the last entry of

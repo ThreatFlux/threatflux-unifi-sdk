@@ -231,9 +231,11 @@ async fn site_with_dns_texts(status: u16, refusal: &str) -> MockServer {
 #[tokio::test]
 async fn sync_does_not_print_the_text_of_a_dns_record() {
     let refused = "Invalid value secret-d5";
-    let left_out = "with a text that is left out because it can repeat private values";
+    let left_out = "with a reply that is left out because it can repeat private values";
     let message = json!({ "message": refused });
     let envelope = json!({ "meta": { "rc": "error", "msg": refused } });
+    // The value also looks like a code.
+    let code = json!({ "code": "secret-d5", "message": "api.err.secret-d5" });
     let text = |body: &Value| body.to_string();
     for (status, refusal, error) in [
         (502, text(&dns_text("d5", "web")), "server error 502: Bad Gateway"),
@@ -242,6 +244,8 @@ async fn sync_does_not_print_the_text_of_a_dns_record() {
         (400, text(&message), "API error: Bad Request"),
         (400, text(&envelope), "API error: Bad Request"),
         (200, text(&envelope), "API error: the request was refused"),
+        (400, text(&code), "API error: Bad Request"),
+        (400, "secret-d5".to_string(), "API error: Bad Request"),
     ] {
         let server = site_with_dns_texts(status, &refusal).await;
         let record = |id: &str| {
@@ -282,9 +286,15 @@ async fn sync_does_not_print_the_text_of_a_dns_record() {
 async fn sync_tells_which_network_of_one_name_was_deleted() {
     let lan = json!({ "vlan": 10, "vlan_enabled": true, "ip_subnet": "10.1.0.1/24" });
     let other_lan = json!({ "vlan": 20, "vlan_enabled": true });
-    for (fields, details) in [
-        ([lan, other_lan], ["VLAN 10, 10.1.0.1/24, ID n1", "VLAN 20, ID n2"]),
-        ([json!({}), json!({})], ["ID n1", "ID n2"]),
+    // The second reply doesn't tell whether the network is gone.
+    let unclear = json!({ "meta": { "rc": false }, "data": [] });
+    for (fields, details, second_reply) in [
+        (
+            [lan, other_lan],
+            ["VLAN 10, 10.1.0.1/24, ID n1", "VLAN 20, ID n2"],
+            (502, envelope(json!([]))),
+        ),
+        ([json!({}), json!({})], ["ID n1", "ID n2"], (200, unclear)),
     ] {
         let [first, second] = fields;
         let network = |id: &str, fields: &Value| {
@@ -292,12 +302,12 @@ async fn sync_tells_which_network_of_one_name_was_deleted() {
         };
         let networks = json!([network("n1", &first), network("n2", &second)]);
         let server = site_with(networks, json!([])).await;
-        for (id, status) in [("n1", 200), ("n2", 502)] {
+        for (id, (status, body)) in [("n1", (200, envelope(json!([])))), ("n2", second_reply)] {
             server
                 .mock_async(|when, then| {
                     let path = format!("{SITE}/rest/networkconf/{id}");
                     when.method(httpmock::Method::DELETE).path(path);
-                    then.status(status).json_body(envelope(json!([])));
+                    then.status(status).json_body(body);
                 })
                 .await;
         }

@@ -110,11 +110,19 @@ This file records changes that need more context than a commit subject.
   status, and no longer an `ApiError`. Its code isn't taken for an answer
   of the controller, such as that a record is missing, so nothing is written
   because of it.
-- **Breaking:** `ApiError` and `ServerError` have only the codes in a reply, such as
-  `api.err.InvalidValue`, and the name of the field that was refused. Without a
-  code, `message` is the meaning of the HTTP status, such as `Bad Gateway`. Any
-  other text of the reply, JSON or not, is left out and a note says so, because it
-  can repeat private values. Code that looks for such a text has to go by `code`.
+- **Breaking:** `ApiError` and `ServerError` no longer have the text of a reply,
+  because it can repeat private values. They have the codes that the SDK knows
+  and the name of the refused field, if it was sent. Without a known code, the
+  message is the meaning of the HTTP status, such as `Bad Gateway`, and a note that
+  the reply is left out. To match an error:
+  - A code of the private API, such as `api.err.InvalidValue`, is the first word of
+    `ApiError::message`. There, `ApiError::code` is the HTTP status, or `error` for
+    a refusal with status 200.
+  - A code of the v2, official and Site Manager APIs is `ApiError::code`.
+  - `ServerError` has only `status` and `message`. Match `status`.
+- A reply of the private API whose return code is neither `ok` nor `error` is no
+  longer taken for a success. A write or deletion fails with `UnreadableReply`,
+  and `sync` names the change as uncertain.
 - Until 1.0.0, Auto Release proposes the next minor version for a breaking
   change, not a new major one.
 

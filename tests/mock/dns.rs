@@ -74,52 +74,79 @@ async fn errors_carry_the_controllers_code() {
     );
 }
 
+/// The error for a new text that the controller answers like this.
+async fn refuse_text(value: &str, status: u16, body: &str) -> UnifiError {
+    let server = unifi_os().await;
+    server
+        .mock_async(|when, then| {
+            when.method(POST).path(format!("{SITE_V2}/static-dns"));
+            then.status(status).body(body);
+        })
+        .await;
+    let mut record = DnsRecord::a_record("a", value);
+    record.record_type = DnsRecordType::Txt;
+    DnsService::new(&connect(&server).await).create(&record).await.unwrap_err()
+}
+
 /// The controller may send back what it refuses, and a text can be a token.
 #[tokio::test]
-async fn errors_have_the_codes_of_a_reply_but_no_other_text() {
-    let meta = |msg: &str| {
-        json!({ "rc": "error", "msg": msg,
-                "validationError": { "field": "value", "pattern": "secret" } })
+async fn errors_leave_out_a_text_that_the_controller_repeats() {
+    // This looks like a code.
+    let value = "sample-token-7";
+    let private = |msg: &str, field: &str| {
+        json!({ "meta": { "rc": "error", "msg": msg,
+                          "validationError": { "field": field, "pattern": value } } })
     };
-    let left_out = "with a text that is left out";
-    let code = "(code: api.err.InvalidValue)";
-    for (reply, expected) in [
-        (json!({ "message": "Invalid value secret" }).to_string(), [left_out, "Ba"]),
-        (json!({ "message": "secret" }).to_string(), [left_out, "Ba"]),
-        (json!({ "message": "api.err.InvalidValue: secret" }).to_string(), [left_out, "Ba"]),
-        (json!({ "meta": meta("Invalid value secret") }).to_string(), [left_out, "Ba"]),
-        (json!({ "value": "secret", "code": "not a code: secret" }).to_string(), [left_out, "Ba"]),
-        ("Invalid value secret".to_string(), [left_out, "Ba"]),
-        (String::new(), ["Ba", "Ba"]),
-        (
-            json!({ "meta": meta("api.err.InvalidValue"), "data": ["secret"] }).to_string(),
-            ["api.err.InvalidValue (field: value)", ""],
-        ),
-        (
-            json!({ "code": "api.err.InvalidValue", "message": "Invalid secret" }).to_string(),
-            [left_out, code],
-        ),
-    ] {
-        for (status, reason) in [(400, "Bad Request"), (502, "Bad Gateway"), (200, "")] {
-            // Not every one of these is an error with status 200.
-            if status == 200 && !reply.contains("rc") {
-                continue;
-            }
-            let server = unifi_os().await;
-            server
-                .mock_async(|when, then| {
-                    when.method(POST).path(format!("{SITE_V2}/static-dns"));
-                    then.status(status).body(&reply);
-                })
-                .await;
-            let client = connect(&server).await;
-            let err = DnsService::new(&client).create_a_record("a", "10.0.0.1").await.unwrap_err();
-            let text = format!("{err} {err:?}");
-            assert!(!text.contains("secret"), "{text}");
-            for part in expected {
-                let part = if part == "Ba" { reason } else { part };
-                assert!(text.contains(part), "{reply} {status}: {text}");
+    let bodies = [
+        json!({ "code": value }).to_string(),
+        json!({ "code": format!("api.err.{value}"), "message": value }).to_string(),
+        json!({ "message": format!("api.err.InvalidValue: {value}") }).to_string(),
+        private(&format!("api.{value}"), "value").to_string(),
+        private(&format!("Invalid value {value}"), value).to_string(),
+        value.to_string(),
+        format!("api.err.{value}"),
+        format!("Invalid value {value}"),
+    ];
+    for body in &bodies {
+        for (status, reason) in [(400, "API error: Bad Request, "), (502, "502: Bad Gateway, ")] {
+            let error = refuse_text(value, status, body).await;
+            let text = format!("{error} {error:?}");
+            assert!(!text.contains(value), "{body}: {text}");
+            assert!(text.contains(&format!("{reason}with a reply that is left out")), "{text}");
+        }
+    }
+    // Only a field that was sent is named.
+    for (field, message) in
+        [("value", "api.err.InvalidValue (field: value)"), (value, "api.err.InvalidValue")]
+    {
+        let body = private("api.err.InvalidValue", field).to_string();
+        for (status, expected) in [(200, "error"), (400, "400")] {
+            match refuse_text(value, status, &body).await {
+                UnifiError::ApiError { code, message: text } => {
+                    assert_eq!((&*code, &*text), (expected, message));
+                }
+                error => panic!("{error}"),
             }
         }
+    }
+    let error = refuse_text(value, 502, "").await;
+    assert_eq!(error.to_string(), "server error 502: Bad Gateway");
+}
+
+/// Such a reply doesn't tell whether the change was made.
+#[tokio::test]
+async fn an_unknown_return_code_is_no_success() {
+    for code in [json!(false), json!(null), json!(0), json!({}), json!("sample-token-7")] {
+        let server = unifi_os().await;
+        let body = json!({ "meta": { "rc": code }, "data": [] });
+        let path = format!("{SITE_V2}/static-dns/d1");
+        reply(&server, DELETE, path, body.clone()).await;
+        reply(&server, GET, format!("{SITE}/self"), body).await;
+        let client = connect(&server).await;
+        let error = DnsService::new(&client).delete("d1").await.unwrap_err();
+        assert!(matches!(error, UnifiError::UnreadableReply(_)), "{code}: {error}");
+        assert!(!format!("{error} {error:?}").contains("sample"), "{error}");
+        let error = client.get::<Value>("self").await.unwrap_err();
+        assert!(matches!(error, UnifiError::InvalidResponse(_)), "{code}: {error}");
     }
 }

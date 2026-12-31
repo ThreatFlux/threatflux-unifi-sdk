@@ -1,6 +1,7 @@
 //! UniFi controller client implementation.
 
 pub(crate) mod attempt;
+mod codes;
 mod config;
 mod http;
 mod session;
@@ -241,8 +242,9 @@ impl UnifiClient {
         url: Url,
         body: Option<Vec<u8>>,
     ) -> Result<T> {
+        let sent = body.clone().unwrap_or_default();
         let response = self.send(method.clone(), url, body).await?;
-        read_reply(&method, self.check_status(response).await?).await
+        read_reply(&method, self.check_status(response, &sent).await?, &sent).await
     }
 
     /// Call an endpoint that has no typed service.
@@ -313,8 +315,8 @@ impl UnifiClient {
         self.ensure_authenticated().await?;
         let url = self.scoped_url(scope, path).await?;
         let response = self.send(Method::DELETE, url, None).await?;
-        let response = self.check_status(response).await?;
-        let reply = read_text(response).await.and_then(|body| parse_reply(&body));
+        let response = self.check_status(response, &[]).await?;
+        let reply = read_text(response).await.and_then(|body| parse_reply(&body, &[]));
         accepted(reply.map(drop))
     }
 
@@ -324,7 +326,7 @@ impl UnifiClient {
         self.ensure_authenticated().await?;
         let url = self.scoped_url(scope, path).await?;
         let response = self.send(Method::GET, url, None).await?;
-        let response = self.check_status(response).await?;
+        let response = self.check_status(response, &[]).await?;
         let bytes =
             response.bytes().await.map_err(|e| UnifiError::InvalidResponse(e.to_string()))?;
         Ok(bytes.to_vec())
@@ -379,8 +381,9 @@ impl UnifiClient {
         self.post(&path, body).await
     }
 
-    /// Turn an unsuccessful status into an error.
-    async fn check_status(&self, response: Response) -> Result<Response> {
+    /// Turn an unsuccessful status into an error. `sent` is the body of the
+    /// request.
+    async fn check_status(&self, response: Response, sent: &[u8]) -> Result<Response> {
         let status = response.status();
         if status.is_success() {
             return Ok(response);
@@ -388,7 +391,7 @@ impl UnifiClient {
         if status == StatusCode::UNAUTHORIZED {
             return Err(self.unauthorized().await);
         }
-        status_error(response).await
+        status_error(response, sent).await
     }
 
     async fn unauthorized(&self) -> UnifiError {
@@ -404,7 +407,7 @@ impl UnifiClient {
     }
 
     async fn read_body(&self, response: Response) -> Result<String> {
-        read_text(self.check_status(response).await?).await
+        read_text(self.check_status(response, &[]).await?).await
     }
 
     /// Get the body of a reply as text. An unsuccessful status is an error.

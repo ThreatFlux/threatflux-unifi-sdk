@@ -108,9 +108,9 @@ impl SiteManagerClient {
             ));
         }
         if !response.status().is_success() {
-            return status_error(response).await;
+            return status_error(response, &[]).await;
         }
-        read_reply(&method, response).await
+        read_reply(&method, response, &[]).await
     }
 
     /// Pass a request on to a console.

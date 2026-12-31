@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use url::{Host, Url};
 
 use super::attempt::note_change;
+use super::codes::known_code;
 use crate::error::{Result, UnifiError};
 use crate::redact::without_value;
 
@@ -124,8 +125,9 @@ pub fn with_query(mut url: Url, query: &[(&str, String)]) -> Url {
     url
 }
 
-/// Convert a failed response, 401 aside, into an error.
-pub async fn status_error<T>(response: Response) -> Result<T> {
+/// Convert a failed response, 401 aside, into an error. `sent` is the body of
+/// the request.
+pub async fn status_error<T>(response: Response, sent: &[u8]) -> Result<T> {
     let status = response.status();
     Err(match status {
         StatusCode::FORBIDDEN => UnifiError::AuthenticationFailed("Access forbidden".to_string()),
@@ -139,18 +141,18 @@ pub async fn status_error<T>(response: Response) -> Result<T> {
         ),
         _ => {
             let body = response.text().await.unwrap_or_default();
-            refusal(status, &body)
+            refusal(status, &body, sent)
         }
     })
 }
 
-/// The error for a failed status, with the codes of its reply.
-fn refusal(status: StatusCode, body: &str) -> UnifiError {
+/// The error for a failed status, with the known codes of its reply.
+fn refusal(status: StatusCode, body: &str, sent: &[u8]) -> UnifiError {
     let reply: Value =
         serde_json::from_str(body).unwrap_or_else(|_| json!({ "message": body.trim() }));
     // The v2 and official APIs describe the error with their own code.
-    let code = reply["code"].as_str().filter(|code| is_code(code));
-    let message = error_message(&reply).unwrap_or_else(|| {
+    let code = reply["code"].as_str().and_then(known_code);
+    let message = error_message(&reply, sent).unwrap_or_else(|| {
         let reason = status.canonical_reason().unwrap_or("no details");
         if body.trim().is_empty() { reason.to_string() } else { format!("{reason}, {LEFT_OUT}") }
     });
@@ -163,23 +165,31 @@ fn refusal(status: StatusCode, body: &str) -> UnifiError {
     UnifiError::ServerError { status: status.as_u16(), message: format!("{message}{code}") }
 }
 
-const LEFT_OUT: &str = "with a text that is left out because it can repeat private values";
+const LEFT_OUT: &str = "with a reply that is left out because it can repeat private values";
 
-/// The message of a reply, if that is a code, with the field that the
-/// private API refuses. Any other text can repeat what was sent or a record.
-fn error_message(reply: &Value) -> Option<String> {
-    let code = |path| reply.pointer(path).and_then(Value::as_str).filter(|text| is_code(text));
-    let message = ["/meta/msg", "/message"].into_iter().filter_map(code);
-    let message = message.into_iter().find(|message| message.starts_with("api."))?;
-    let field = code("/meta/validationError/field").map(|field| format!(" (field: {field})"));
+/// The message of a reply, if that is a known code, with the field that the
+/// private API refuses. Any other text can repeat what was sent or a record, so
+/// a field also has to be one of those in `sent`.
+fn error_message(reply: &Value, sent: &[u8]) -> Option<String> {
+    let texts = ["/meta/msg", "/message"].into_iter().filter_map(|path| reply.pointer(path));
+    let message = texts.filter_map(Value::as_str).find_map(known_code)?;
+    let field = reply.pointer("/meta/validationError/field").and_then(Value::as_str);
+    let field = field.filter(|field| {
+        serde_json::from_slice(sent).is_ok_and(|sent: Value| has_field(&sent, field))
+    });
+    let field = field.map(|field| format!(" (field: {field})"));
     Some(format!("{message}{}", field.unwrap_or_default()))
 }
 
-/// Whether a text looks like a code or the name of a field, such as
-/// `api.err.InvalidKey`, `BAD_GATEWAY` or `src_address`.
-fn is_code(text: &str) -> bool {
-    let is_allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
-    !text.is_empty() && text.chars().all(is_allowed)
+/// Whether a value has a field of this name at any depth.
+fn has_field(value: &Value, name: &str) -> bool {
+    match value {
+        Value::Object(fields) => {
+            fields.contains_key(name) || fields.values().any(|value| has_field(value, name))
+        }
+        Value::Array(items) => items.iter().any(|value| has_field(value, name)),
+        _ => false,
+    }
 }
 
 /// Describe a reply that can't be read, without the reply itself, because it
@@ -189,27 +199,30 @@ fn invalid_reply(error: serde_json::Error) -> UnifiError {
     UnifiError::InvalidResponse(format!("Failed to parse response: {error}"))
 }
 
-/// Return code in the envelope of the private API.
-fn return_code(reply: &Value) -> Option<&str> {
-    reply.pointer("/meta/rc").and_then(Value::as_str)
-}
-
 /// Read a reply as JSON. An empty one is `null`. Fails if its envelope reports
-/// an error, which can come with status 200.
-pub(super) fn parse_reply(body: &str) -> Result<Value> {
+/// an error, which can come with status 200. `sent` is the body of the request.
+///
+/// Only the private API has an envelope. A return code in it that is neither
+/// `ok` nor `error` doesn't tell what happened, so the reply can't be read.
+pub(super) fn parse_reply(body: &str, sent: &[u8]) -> Result<Value> {
     if body.trim().is_empty() {
         return Ok(Value::Null);
     }
     let reply: Value = serde_json::from_str(body).map_err(invalid_reply)?;
-    match return_code(&reply) {
-        Some(rc) if rc != "ok" => {
-            let rc = if is_code(rc) { rc } else { "error" };
-            let message = error_message(&reply);
+    match return_code(&reply).map(Value::as_str) {
+        None | Some(Some("ok")) => Ok(reply),
+        Some(Some("error")) => {
+            let message = error_message(&reply, sent);
             let message = message.unwrap_or_else(|| format!("the request was refused, {LEFT_OUT}"));
-            Err(UnifiError::api_error(rc, message))
+            Err(UnifiError::api_error("error", message))
         }
-        _ => Ok(reply),
+        Some(_) => Err(UnifiError::InvalidResponse("its return code is unknown".to_string())),
     }
+}
+
+/// Return code in the envelope of the private API.
+fn return_code(reply: &Value) -> Option<&Value> {
+    reply.pointer("/meta/rc")
 }
 
 /// Take one field out of a reply. Fails if the reply does not have it.
@@ -221,8 +234,10 @@ pub fn take_field<T: DeserializeOwned>(mut reply: Value, field: &str) -> Result<
 }
 
 /// Parse a successful reply, removing the private API's envelope.
-pub fn parse_body<T: DeserializeOwned>(body: &str) -> Result<T> {
-    let mut value = parse_reply(body)?;
+///
+/// `sent` is the body of the request.
+pub fn parse_body<T: DeserializeOwned>(body: &str, sent: &[u8]) -> Result<T> {
+    let mut value = parse_reply(body, sent)?;
     if return_code(&value).is_some() {
         value = value.get_mut("data").map(Value::take).ok_or_else(|| {
             UnifiError::InvalidResponse("response marked ok but no data present".to_string())
@@ -231,9 +246,13 @@ pub fn parse_body<T: DeserializeOwned>(body: &str) -> Result<T> {
     serde_json::from_value(value).map_err(invalid_reply)
 }
 
-/// Read a successful reply to a request with this method.
-pub async fn read_reply<T: DeserializeOwned>(method: &Method, response: Response) -> Result<T> {
-    let reply = read_text(response).await.and_then(|body| parse_body(&body));
+/// Read a successful reply to a request with this method and body.
+pub async fn read_reply<T: DeserializeOwned>(
+    method: &Method,
+    response: Response,
+    sent: &[u8],
+) -> Result<T> {
+    let reply = read_text(response).await.and_then(|body| parse_body(&body, sent));
     if *method == Method::GET { reply } else { accepted(reply) }
 }
 
@@ -289,8 +308,9 @@ mod tests {
 
     #[test]
     fn parse_errors_leave_the_body_out() {
-        let err = parse_body::<Vec<String>>(r#"{"meta":{"rc":"ok"},"data":{"x_passphrase":"pw"}}"#)
-            .unwrap_err();
+        let err =
+            parse_body::<Vec<String>>(r#"{"meta":{"rc":"ok"},"data":{"x_passphrase":"pw"}}"#, &[])
+                .unwrap_err();
         assert!(!err.to_string().contains("pw"));
     }
 }

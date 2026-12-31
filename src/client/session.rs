@@ -270,7 +270,7 @@ impl UnifiClient {
             return Ok(ControllerType::Classic);
         }
         if is_unavailable(login.status()) {
-            return status_error(login).await;
+            return status_error(login, &[]).await;
         }
         // Some releases answer the first probe with another status, such as
         // 401. UniFi OS serves its own page at the root; the classic
@@ -280,7 +280,7 @@ impl UnifiClient {
         if status == StatusCode::OK {
             Ok(ControllerType::UnifiOs)
         } else if is_unavailable(status) {
-            status_error(root).await
+            status_error(root, &[]).await
         } else {
             Ok(ControllerType::Classic)
         }

@@ -37,16 +37,26 @@ pub enum UnifiError {
 
     /// API returned an error response, which refuses the request.
     ///
-    /// Only codes and field names of the reply are kept, because its text can
-    /// repeat what was sent or what is stored, such as a private token.
+    /// The reply can repeat private values, so an error has only the codes in it
+    /// that the SDK knows, and the name of a field that was sent. Which of the
+    /// two fields has the code depends on the API:
+    ///
+    /// | API | `code` | `message` |
+    /// | --- | --- | --- |
+    /// | Private, failed status | The status, such as `400` | `api.err.InvalidValue (field: name)` |
+    /// | Private, status 200 | `error` | The same |
+    /// | v2, official and Site Manager | `api.err.InvalidKey` | The meaning of the status, such as `Bad Request` |
+    ///
+    /// So a code of the private API is the first word of `message`, and one of
+    /// the others is `code`. A v2 reply can have a code in both.
     #[error("API error: {message} (code: {code})")]
     ApiError {
-        /// Error code from the API, or the HTTP status if the reply has none.
+        /// The code beside the message of the reply. Without a known one, it is
+        /// the HTTP status, or `error` for a refusal with status 200.
         code: String,
-        /// The message from the API if that is a code such as
-        /// `api.err.InvalidValue`, with the field that it is about if the reply
-        /// names one. Otherwise the meaning of the HTTP status, such as
-        /// `Bad Request`, and a note if a text was left out.
+        /// The message of the reply if that is a known code, with the field that
+        /// was refused. Otherwise the meaning of the HTTP status, with a note
+        /// that the reply is left out.
         message: String,
     },
 
@@ -58,8 +68,8 @@ pub enum UnifiError {
     ServerError {
         /// HTTP status, from 500 to 599.
         status: u16,
-        /// As in [`Self::ApiError`], with the code of the reply if it has one.
-        /// The text of the reply is left out in the same way.
+        /// As the message of [`Self::ApiError`]. There is no field for the code:
+        /// a known one that is beside the message of the reply is at the end.
         message: String,
     },
 
