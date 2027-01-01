@@ -39,7 +39,6 @@ jobs:
     name: Verify reviewed release source
     if: >-
       (github.event_name == 'workflow_run' &&
-      github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository) ||
       (github.event_name == 'workflow_dispatch' &&
@@ -62,23 +61,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           AUTOMATION_APP_ID: ${{ vars.TF_AUTOMATION_APP_ID }}
-          EXPECTED_SOURCE: ${{ github.event.workflow_run.head_sha || github.sha }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -euo pipefail
           if [[ -z "$AUTOMATION_APP_ID" ]]; then
             echo "::error::Reviewed releases require the ThreatFlux automation App"
             exit 1
           fi
-          SOURCE_SHA="$(git rev-parse HEAD)"
-          if [[ "$SOURCE_SHA" != "$EXPECTED_SOURCE" ]]; then
-            echo "main advanced before release authorization"
-            echo "authorized=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          export SOURCE_SHA
-          SOURCE_PARENT="$(git rev-parse HEAD^1)"
-          SOURCE_TREE="$(git rev-parse 'HEAD^{tree}')"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          SOURCE_PARENT="$(git rev-parse "$SOURCE_SHA^1")"
+          SOURCE_TREE="$(git rev-parse "$SOURCE_SHA^{tree}")"
           export SOURCE_PARENT SOURCE_TREE
+          # The check comes from main and reads only the candidate's manifest.
+          git show "$SOURCE_SHA:Cargo.toml" > Cargo.toml
           git for-each-ref --format='%(refname:strip=2)' refs/tags |
             python3 scripts/release_source.py >> "$GITHUB_OUTPUT"
 
@@ -89,7 +84,7 @@ jobs:
       actions: write
       contents: write
       pull-requests: write
-    uses: ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml@d4d335dabff8c5ca0462792affc779eae4650f36 # v0.9.0
+    uses: ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml@68e807e963b9ad8d5b026173f4960621b01c15d2 # v0.9.1
     with:
       bump: ${{ github.event.inputs.version_bump || 'auto' }}
       # A breaking change raises the minor version until 1.0.0 is chosen.

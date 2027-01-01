@@ -123,9 +123,10 @@ def approved_by_writer(base: str, reviews: list[dict], head: str, author: str) -
     return False
 
 
-def require_release_proposal(
+def has_release_proposal(
     repository: str, source: str, version: str, parent: str, tree: str
-) -> None:
+) -> bool:
+    """Check whether the source is the reviewed merge that introduced the version."""
     base = f"repos/{repository}"
     candidates = api(f"{base}/commits/{source}/pulls?per_page=100", pages=True)
     for candidate in candidates:
@@ -148,8 +149,17 @@ def require_release_proposal(
             None if maintainer else author,
             refreshed=candidate["head"]["ref"] == RELEASE_BRANCH,
         ):
-            return
-    raise ValueError("release requires the exact merged proposal on its reviewed base")
+            return True
+    return False
+
+
+def require_release_proposal(
+    repository: str, source: str, version: str, parent: str, tree: str
+) -> None:
+    if not has_release_proposal(repository, source, version, parent, tree):
+        raise ValueError(
+            "release requires the exact merged proposal on its reviewed base"
+        )
 
 
 def manifest_version() -> str:
@@ -210,11 +220,19 @@ def main() -> None:
         require_release_proposal(repository, source, version, parent, tree)
         return
 
-    if source != api(f"repos/{repository}/commits/main")["sha"]:
-        print("main advanced before release authorization", file=sys.stderr)
-        print("authorized=false")
-        return
     version_is_tagged = f"v{version}" in sys.stdin.read().splitlines()
+    if source != api(f"repos/{repository}/commits/main")["sha"]:
+        # Only a reviewed stable version that still needs its tag can be
+        # released from here. The run for current main decides the rest.
+        authorized = (
+            not version_is_tagged
+            and re.fullmatch(STABLE_VERSION, version) is not None
+            and has_release_proposal(repository, source, version, parent, tree)
+        )
+        if not authorized:
+            print("main advanced before release authorization", file=sys.stderr)
+        print(f"authorized={str(authorized).lower()}")
+        return
     if "-" in version:
         require_published_prerelease(repository, source, version, version_is_tagged)
     elif not re.fullmatch(STABLE_VERSION, version):
