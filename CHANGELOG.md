@@ -6,6 +6,36 @@ This file records changes that need more context than a commit subject.
 
 ## [Unreleased]
 
+## [0.8.0]
+
+> **Not tested on a real controller.** Everything new or changed in this release
+> was tested only against a local mock server, with replies in the form that
+> Ubiquiti's documentation or other clients describe. Make a backup and try it on
+> a controller that you can afford to break first. Start with a sign-in and one
+> harmless write, then compare the other ports of a switch before and after a
+> change to one port, and read the output of `diff` before you run `sync`.
+
+It has breaking changes. An entry below is marked **Breaking** if code, a config
+file or a call that worked with 0.7 can need a change. In short:
+
+- Enums and `UnifiError` need a `_` arm where you match on them.
+- Models have new fields, such as `extra`. Use their constructors, or add the
+  new fields to struct literals where a model has none, such as `PortOverride`.
+- `TrafficRule` has the controller's shape, and `to_model` of five config types
+  returns a `Result`.
+- Config files with unknown keys, ambiguous names or invalid MAC addresses are
+  refused. Entries of `networks` still take any key, as a controller field.
+- Server errors are `ServerError`, a reply that can't be read after a write is
+  `UnreadableReply`, and errors have only known codes, not the text of a reply.
+- `FirewallService` refuses legacy rules on a site with the zone-based firewall.
+  Use `official::NetworkApi` there.
+- Redirects, unsuccessful replies to `get_raw` and binary files from
+  `BackupService::download` are errors.
+
+`sync` also refuses to write where it can't keep or restore what the controller
+has. Those entries are under "Fixed" and aren't marked, because they depend on
+the records of a site.
+
 ### Added
 
 - `unifi-cli` takes `--api-key` (`UNIFI_API_KEY`) and `--two-factor-code`, and
@@ -76,9 +106,10 @@ This file records changes that need more context than a commit subject.
   are options.
 - **Breaking:** `ResourceKind` and `SyncAction` are `#[non_exhaustive]`, and
   `ResourceKind` has `DnsSettings`. Add a `_` arm where you match on them.
-- Redirects are errors instead of being followed. If a controller redirects to
-  another HTTPS address, the error names it.
-- `get_raw` and `get_raw_with_query` return an error for an unsuccessful status.
+- **Breaking:** redirects are errors instead of being followed. If a controller
+  redirects to another HTTPS address, the error names it.
+- **Breaking:** `get_raw` and `get_raw_with_query` return an error for an
+  unsuccessful status.
 - `Debug` output of the VPN models leaves out keys and secrets.
 - **Breaking:** `TrafficRule` follows the controller's shape. `schedule_days`,
   `schedule_start` and `schedule_end` are now `schedule`; `domains`,
@@ -89,16 +120,17 @@ This file records changes that need more context than a commit subject.
   `WireGuardPeer` has `private_key`, `interface_ip`, `interface_ipv6` and
   `extra`, and `WireGuardServer` and `SiteVpn` have `extra`. Use the
   constructors instead of struct literals.
-- Settings that the SDK can't store are refused instead of dropped: a disabled
-  WireGuard peer, unless its record has a switch, local subnets of a
+- **Breaking:** settings that the SDK can't store are refused instead of dropped:
+  a disabled WireGuard peer, unless its record has a switch, local subnets of a
   site-to-site VPN, new OpenVPN site-to-site VPNs, and an address or key for an
-  existing one, also if the config file doesn't name its type. WireGuard
-  clients in a config file are now enabled unless it says otherwise.
+  existing one, also if the config file doesn't name its type. WireGuard clients
+  in a config file are now enabled unless it says otherwise.
 - **Breaking:** `Protocol`, `FirewallAction`, `FirewallRuleset`,
   `FirewallGroupType`, `NetworkPurpose`, `PoeMode`, `DayOfWeek`, `IpsecMatch`,
   `DnsRecordType` and `SiteVpnType` are `#[non_exhaustive]` and have an `Other`
   variant for values the SDK does not know. Add a `_` arm where you match on
-  them. Config files still reject unknown values, except for protocols.
+  them. They can no longer be cast to a number with `as`. Config files still
+  reject unknown values, except for protocols.
 - **Breaking:** `FirewallRule`, `FirewallGroup`, `PortForward`, `StaticRoute`,
   `PortOverride`, `TargetDevice`, `BandwidthLimit` and `ClientGroup` have an
   `extra` field that keeps the controller's other fields. Use the
@@ -114,17 +146,18 @@ This file records changes that need more context than a commit subject.
 - **Breaking:** `ApiError` and `ServerError` no longer have the text of a reply,
   because it can repeat private values. They have the codes that the SDK knows
   and the name of the refused field, if it was sent. Without a known code, the
-  message is the meaning of the HTTP status, such as `Bad Gateway`, and a note that
-  the reply is left out. To match an error:
+  message is the meaning of the HTTP status, such as `Bad Gateway`, and a note
+  that the reply is left out. To match an error:
   - A code of the private API, such as `api.err.InvalidValue`, is the first word of
     `ApiError::message`. There, `ApiError::code` is the HTTP status, or `error` for
     a refusal with status 200.
   - A code of the v2, official and Site Manager APIs is `ApiError::code`.
   - `ServerError` has only `status` and `message`. Match `status`.
-- A reply of the private API that has no return code, or one that is neither `ok`
-  nor `error`, is no longer taken for a success. Nor is an error of the v2 API that
-  comes with status 200. If the reply doesn't tell what happened, a write or
-  deletion fails with `UnreadableReply`, and `sync` names the change as uncertain.
+- **Breaking:** a reply of the private API that has no return code, or one that
+  is neither `ok` nor `error`, is no longer taken for a success. Nor is an error
+  of the v2 API that comes with status 200. If the reply doesn't tell what
+  happened, a write or deletion fails with `UnreadableReply`, and `sync` names
+  the change as uncertain.
 - Until 1.0.0, Auto Release proposes the next minor version for a breaking
   change, not a new major one.
 
@@ -133,11 +166,11 @@ This file records changes that need more context than a commit subject.
 - A path or ID that holds `..`, also in encoded form, or a full URL can't move a
   request to another part of the API or to another host, and `delete` reports a
   failure that the controller sends with status 200.
-- Legacy firewall rules are refused on sites with the zone-based firewall,
-  which includes every site from Network 11 on. An empty rule list there is an
-  error instead of "no rules", so `diff` and `sync` no longer plan to create
-  every rule again. If the controller's answers don't settle which firewall a
-  site uses, nothing is written.
+- **Breaking:** legacy firewall rules are refused on sites with the zone-based
+  firewall, which includes every site from Network 11 on. An empty rule list
+  there is an error instead of "no rules", so `diff` and `sync` no longer plan to
+  create every rule again. If the controller's answers don't settle which
+  firewall a site uses, nothing is written.
 - `create_rule` retries a rule index of the old range (2000, 4000) as one of the
   current range (20000, 40000) when the controller refuses it, and
   `reorder_rules` keeps to the indexes that the rules already have.
@@ -145,8 +178,8 @@ This file records changes that need more context than a commit subject.
   on controllers without the event and alarm lists.
 - `SiteService::list`, `get_stats` and `get_health`, and with it
   `unifi-cli status`, read the paths and shapes that controllers use.
-- `BackupService::download_bytes` replaces `download`, which returned a binary
-  file as text.
+- **Breaking:** `BackupService::download` returns an error for a binary file,
+  which it used to return as damaged text. Use `download_bytes`.
 - DNS records and traffic rules use the v2 API (`static-dns`,
   `trafficrules`), where controllers keep them. WireGuard servers and
   site-to-site VPNs are read from the network collection, and WireGuard peers
@@ -155,22 +188,25 @@ This file records changes that need more context than a commit subject.
 - `generate_wireguard_peer_config` writes the file itself instead of asking the
   controller for one.
 - An unchanged export applies without a write, also with prune. An export fails
-  if the controller has no such list, instead of saying that it is empty. A rule
-  that refers to a deleted network or group is refused until it is corrected.
+  if the controller has no such list, instead of saying that it is empty.
+- **Breaking:** a rule that refers to a deleted network or group is refused until
+  it is corrected.
 - Records that a config file can't describe are left out of an export and never
   pruned, nor are records that the controller marks as not deletable.
-- A name that several networks or groups share is refused in a config file
-  instead of being resolved to one of them. An export then writes the ID.
+- **Breaking:** a name that several networks or groups share is refused in a
+  config file instead of being resolved to one of them. An export then writes the
+  ID.
 - `sync` no longer turns a VPN of the same name into a LAN.
 - `sync` refuses to change a firewall rule with a condition that a config can't
   hold, such as an ICMP type or a gateway address, and a port forward whose
   source is a firewall group that it can't take away.
-- Port forwards that are limited to nothing or to a firewall group, and rate
-  limits without a rate, are refused. They were created without a limit.
-- A traffic rule's schedule without a day, which left the days as they were, and
-  an empty list of domains, addresses or regions are refused.
+- **Breaking:** port forwards that are limited to nothing or to a firewall group,
+  and rate limits without a rate, are refused. They were created without a limit.
+- **Breaking:** a traffic rule's schedule without a day, which left the days as
+  they were, and an empty list of domains, addresses or regions are refused.
 - MAC addresses with dashes or capitals match, in config files and on the
-  controller. A client that the controller has twice is not changed.
+  controller. **Breaking:** a config file with an invalid one is refused. A
+  client that the controller has twice is not changed.
 - An undo of a DHCP reservation gives the client its earlier name and network
   back, also if only one of the controller's two lookups returns them.
 - DNS settings are written only if they differ, and are planned, reported and
@@ -181,8 +217,8 @@ This file records changes that need more context than a commit subject.
 - `sync --prune` keeps networks and firewall groups that a rule which it leaves
   alone refers to, and those that a record of the file still refers to on the
   controller, such as the network of a reservation for which the file names none.
-- `sync` refuses a file with two DHCP reservations for the same MAC address, in
-  any spelling.
+- **Breaking:** `sync` refuses a file with two DHCP reservations for the same MAC
+  address, in any spelling.
 - Of several records of one name, `sync` updates the one that has the most in
   common with the file, such as the public key, address, port or VLAN, and fails
   before any change if the file doesn't say which one to update or keep.
@@ -209,8 +245,8 @@ This file records changes that need more context than a commit subject.
 - `diff` and `sync` compare only the settings that the config file sets, and
   an update keeps every other setting on the controller. A default that the
   file does not mention, such as DHCP, is no longer turned on.
-- `sync` reads and checks every section before it writes anything, and fails
-  on a rule that names an unknown network or group. It used to drop the
+- **Breaking:** `sync` reads and checks every section before it writes anything,
+  and fails on a rule that names an unknown network or group. It used to drop the
   condition, which made the rule match all traffic.
 - `sync --prune` no longer deletes WAN and VPN records as networks that the file
   leaves out, or firewall rules that a config file can't express. A file with a
@@ -242,12 +278,13 @@ This file records changes that need more context than a commit subject.
   a new VPN, and one whose name a new VPN makes ambiguous is refused.
 - `list_wireguard_peers_for_server` leaves out peers that name another server,
   and an export reads the peers of a server from this list, as `sync` does.
-- `RollbackAction` is `#[non_exhaustive]` and has `DeleteCreated`, for WireGuard
-  peers and for records that the controller created without sending their ID. A
-  rollback looks for such a peer by its key and name, never takes one that was
-  there before for it, and returns an error for what it can't delete. It also covers a change whose reply couldn't be read.
-  A peer that it creates again keeps its tunnel addresses and routes. Only a new
-  peer gets an address from `allowed_ips`.
+- **Breaking:** `RollbackAction` is `#[non_exhaustive]` and has `DeleteCreated`,
+  for WireGuard peers and for records that the controller created without sending
+  their ID. A rollback looks for such a peer by its key and name, never takes one
+  that was there before for it, and returns an error for what it can't delete. It
+  also covers a change whose reply couldn't be read. A peer that it creates again
+  keeps its tunnel addresses and routes. Only a new peer gets an address from
+  `allowed_ips`.
 - **Breaking:** a write that the controller accepted with a reply that can't be
   read, or that lacks the record, fails with `UnifiError::UnreadableReply`
   instead of `InvalidResponse`, because the change may be made.
