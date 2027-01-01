@@ -222,6 +222,38 @@ class ReleaseSourceTests(unittest.TestCase):
             policy.main()
             self.assertEqual(output.getvalue(), "authorized=false\n")
 
+    def check_source_behind_main(self, version, tags, replies):
+        with (
+            patch.dict(policy.os.environ, RELEASE_ENV),
+            patch.object(policy.sys, "argv", ["release_source.py"]),
+            patch.object(policy.sys, "stdin", StringIO(tags)),
+            patch.object(policy.sys, "stdout", StringIO()) as output,
+            patch.object(policy, "manifest_version", return_value=version),
+            patch.object(policy, "api", side_effect=[{"sha": "9" * 40}, *replies]) as api,
+        ):
+            policy.main()
+            self.assertEqual(api.call_count, 1 + len(replies))
+            return output.getvalue()
+
+    def test_merged_proposal_is_tagged_after_main_advances(self):
+        replies = [[self.pull], self.proposal]
+        self.assertEqual(
+            self.check_source_behind_main(VERSION, "", replies), "authorized=true\n"
+        )
+
+    def test_other_commits_behind_main_release_nothing(self):
+        for version, tags, replies in (
+            (VERSION, f"v{VERSION}\n", []),
+            (VERSION, "", [[]]),
+            (f"{VERSION}-rc1", "", []),
+            (f"{VERSION}-rc1", f"v{VERSION}-rc1\n", []),
+        ):
+            with self.subTest(version=version, tags=tags):
+                self.assertEqual(
+                    self.check_source_behind_main(version, tags, replies),
+                    "authorized=false\n",
+                )
+
     def test_tag_needs_the_exact_proposal_even_after_main_advances(self):
         self.check_tagged_release(VERSION, [self.pull], self.proposal)
 

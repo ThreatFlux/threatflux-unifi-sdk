@@ -132,20 +132,22 @@ security impact, and validation performed.
 
 The Auto Release workflow opens a version-bump pull request from
 `automation/release`. Review and merge it against the same `main` commit
-used to generate the proposal. Let CI and Security finish on that merge
-before merging another change. Auto Release preserves an open proposal.
-Close an obsolete proposal before requesting a replacement. If the
-version bump lands on a different base or `main` advances before the tag
-is created, revert the stale bump through a reviewed PR so Auto Release
-can propose a fresh version from the current source. Release retries use
-the existing version tag. The tag workflow also owns the release commit's
-container images. Scheduled and manually dispatched branch runs still
-build and validate both architectures when main is on a version bump.
-To republish the versioned images, dispatch Docker on the release tag.
-Docker runs the same tagged-source check as Release before it publishes a
-tag's images, so a tag that Release would refuse publishes no image either.
-An image that was already published stays in the registry; removing it is a
-separate registry step.
+used to generate the proposal. Once CI and Security pass on that merge,
+Auto Release tags it, also if `main` has moved on by then. If one of them
+fails, the run names the version and fails, or only warns if both also
+started for a newer commit. Rerun the failed check if the failure was
+temporary. Auto Release preserves an open proposal. Close an obsolete
+proposal before requesting a replacement. If the version bump lands on a
+different base or its checks can't pass, revert the stale bump through a
+reviewed PR so Auto Release can propose a fresh version from the current
+source. Release retries use the existing version tag. The tag workflow
+also owns the release commit's container images. Scheduled and manually
+dispatched branch runs still build and validate both architectures when
+main is on a version bump. To republish the versioned images, dispatch
+Docker on the release tag. Docker runs the same tagged-source check as
+Release before it publishes a tag's images, so a tag that Release would
+refuse publishes no image either. An image that was already published
+stays in the registry; removing it is a separate registry step.
 
 A maintainer listed in `REVIEWED_RELEASE_AUTHORS` in
 `scripts/release_source.py` may also open the stable proposal from
